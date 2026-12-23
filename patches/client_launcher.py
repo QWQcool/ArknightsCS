@@ -84,12 +84,55 @@ def main() -> int:
     no_illust_fallback = "--no_illust_fallback" in argv
     self_test_illust = "--self_test_illust" in argv
 
-    forwarded = [a for a in argv if a not in ("--no_cli", "--no_illust_fallback", "--self_test_illust")]
+    server_host: str | None = None
+    server_port: int | None = None
+    forwarded: list[str] = []
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg in ("--no_cli", "--no_illust_fallback", "--self_test_illust"):
+            i += 1
+            continue
+        if arg == "--server_host":
+            if i + 1 >= len(argv) or not argv[i + 1].strip():
+                raise SystemExit("error: --server_host requires a non-empty value")
+            server_host = argv[i + 1].strip()
+            i += 2
+            continue
+        if arg == "--server_port":
+            if i + 1 >= len(argv):
+                raise SystemExit("error: --server_port requires an integer in 1..65535")
+            try:
+                parsed_port = int(argv[i + 1])
+            except ValueError as exc:
+                raise SystemExit(
+                    f"error: invalid --server_port value: {argv[i + 1]!r}"
+                ) from exc
+            if not (1 <= parsed_port <= 65535):
+                raise SystemExit(
+                    f"error: --server_port must be in 1..65535, got {parsed_port}"
+                )
+            server_port = parsed_port
+            i += 2
+            continue
+        forwarded.append(arg)
+        i += 1
+
     sys.argv = ["main", *forwarded]
 
     import openbachelorc.config as ob_config
     import openbachelorc.inject as ob_inject
     import openbachelorc.main as ob_main
+
+    if server_host:
+        ob_config.config["host"] = server_host
+    if server_port is not None:
+        ob_config.config["port"] = server_port
+    if server_host or server_port is not None:
+        print(
+            f"info: using overridden server target http://{ob_config.config['host']}:{ob_config.config['port']}",
+            flush=True,
+        )
 
     orig_start_game = ob_inject.start_game
 
