@@ -1,0 +1,10 @@
+[submodule "server"]
+	path = server
+	url = https://github.com/pfyy/OpenBachelorS.git
+	ignore = dirty
+[submodule "client"]
+	path = client
+	url = https://github.com/pfyy/OpenBachelorC.git
+[submodule "plugins/roguelike"]
+	path = plugins/roguelike
+	url = https://github.com/DDD27433/openbachelors-roguelike.git
