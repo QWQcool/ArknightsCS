@@ -1,25 +1,36 @@
 param(
     [switch]$NoProxy,
-    [switch]$DumpJson
+    [switch]$DumpJson,
+    [switch]$NoCli,
+    [switch]$NoIllustFallback,
+    [switch]$SelfTestIllust
 )
 
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
 $ClientDir = Join-Path $Root "client"
-$MainExe = Join-Path $ClientDir ".venv\Scripts\main.exe"
+$VenvPy = Join-Path $ClientDir ".venv\Scripts\python.exe"
+$LauncherPy = Join-Path $Root "patches\client_launcher.py"
 
-if (-not (Test-Path $MainExe)) {
-    throw "client/.venv/Scripts/main.exe not found. Run .\scripts\setup.ps1 first."
+if (-not (Test-Path $VenvPy)) {
+    throw "client/.venv/Scripts/python.exe not found. Run .\scripts\setup.ps1 first."
+}
+
+if (-not (Test-Path $LauncherPy)) {
+    throw "patches/client_launcher.py not found."
 }
 
 $argsList = @("--attach_pc")
 if ($NoProxy) { $argsList += "--no_proxy" }
 if ($DumpJson) { $argsList += "--dump_json" }
+if ($NoCli) { $argsList += "--no_cli" }
+if ($NoIllustFallback) { $argsList += "--no_illust_fallback" }
+if ($SelfTestIllust) { $argsList += "--self_test_illust" }
 
 Write-Host "==> Launching OpenBachelorC (Windows PC attach mode)..." -ForegroundColor Cyan
 Push-Location $ClientDir
 try {
-    & $MainExe @argsList
+    & $VenvPy -u $LauncherPy @argsList
 } finally {
     Pop-Location
 }

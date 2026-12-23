@@ -25,8 +25,16 @@ SERVER_DATA_FILE = SERVER / "data" / "rlv2_data.json"
 PLUGIN_TESTS_DIR = PLUGIN / "tests"
 SERVER_TESTS_DIR = SERVER / "tests"
 PLAYER_DATA_FILE = SERVER / "src" / "openbachelors" / "util" / "player_data.py"
+BP_API_FILE = SERVER_BP_DIR / "bp_api.py"
+BP_CONFIG_FILE = SERVER_BP_DIR / "bp_config.py"
+BP_U8_FILE = SERVER_BP_DIR / "bp_u8.py"
+BP_PAY_FILE = SERVER_BP_DIR / "bp_pay.py"
 
 GUARD_MARKER = "if key not in base_dict:"
+BP_API_MARKER = b"/api/remote_config/1/prod/bilibili/Windows/network_config"
+BP_CONFIG_MARKER = b"/config/prod/b/network_config"
+BP_U8_MARKER = b'"access_key" in extension_obj'
+BP_PAY_MARKER = b"/pay/pollUnconfirmedOrders"
 
 
 def ensure_submodules() -> None:
@@ -112,6 +120,176 @@ def patch_player_data() -> str:
     return "patched"
 
 
+def patch_bp_api() -> str:
+    raw = BP_API_FILE.read_bytes()
+    if BP_API_MARKER in raw:
+        return "already patched"
+
+    nl = b"\r\n" if b"\r\n" in raw else b"\n"
+    replacements = [
+        (
+            nl.join(
+                [
+                    b'@router.get("/api/remote_config/1/prod/default/Windows/network_config")',
+                    b'@router.get("/api/remote_config/1/prod/default/Android/network_config")',
+                ]
+            ),
+            nl.join(
+                [
+                    b'@router.get("/api/remote_config/1/prod/default/Windows/network_config")',
+                    b'@router.get("/api/remote_config/1/prod/default/Android/network_config")',
+                    b'@router.get("/api/remote_config/1/prod/bilibili/Windows/network_config")',
+                    b'@router.get("/api/remote_config/1/prod/bilibili/Android/network_config")',
+                ]
+            ),
+        ),
+        (
+            nl.join(
+                [
+                    b'@router.get("/api/remote_config/1/prod/default/Windows/remote_config")',
+                    b'@router.get("/api/remote_config/1/prod/default/Android/remote_config")',
+                ]
+            ),
+            nl.join(
+                [
+                    b'@router.get("/api/remote_config/1/prod/default/Windows/remote_config")',
+                    b'@router.get("/api/remote_config/1/prod/default/Android/remote_config")',
+                    b'@router.get("/api/remote_config/1/prod/bilibili/Windows/remote_config")',
+                    b'@router.get("/api/remote_config/1/prod/bilibili/Android/remote_config")',
+                ]
+            ),
+        ),
+    ]
+    for old_block, new_block in replacements:
+        if old_block not in raw:
+            raise SystemExit(
+                f"Could not match expected route block in {BP_API_FILE}. "
+                "Upstream may have changed it; please inspect manually."
+            )
+        raw = raw.replace(old_block, new_block, 1)
+    BP_API_FILE.write_bytes(raw)
+    return "patched"
+
+
+def patch_bp_config() -> str:
+    raw = BP_CONFIG_FILE.read_bytes()
+    if BP_CONFIG_MARKER in raw:
+        return "already patched"
+
+    nl = b"\r\n" if b"\r\n" in raw else b"\n"
+    replacements = [
+        (
+            b'@router.get("/config/prod/official/network_config")',
+            nl.join(
+                [
+                    b'@router.get("/config/prod/official/network_config")',
+                    b'@router.get("/config/prod/b/network_config")',
+                ]
+            ),
+        ),
+        (
+            b'@router.get("/config/prod/official/remote_config")',
+            nl.join(
+                [
+                    b'@router.get("/config/prod/official/remote_config")',
+                    b'@router.get("/config/prod/b/remote_config")',
+                ]
+            ),
+        ),
+        (
+            b'@router.get("/config/prod/official/Android/version")',
+            nl.join(
+                [
+                    b'@router.get("/config/prod/official/Android/version")',
+                    b'@router.get("/config/prod/b/Android/version")',
+                ]
+            ),
+        ),
+        (
+            b'@router.get("/config/prod/official/Windows/version")',
+            nl.join(
+                [
+                    b'@router.get("/config/prod/official/Windows/version")',
+                    b'@router.get("/config/prod/b/Windows/version")',
+                ]
+            ),
+        ),
+    ]
+    for old_block, new_block in replacements:
+        if old_block not in raw:
+            raise SystemExit(
+                f"Could not match expected route block in {BP_CONFIG_FILE}. "
+                "Upstream may have changed it; please inspect manually."
+            )
+        raw = raw.replace(old_block, new_block, 1)
+    BP_CONFIG_FILE.write_bytes(raw)
+    return "patched"
+
+
+def patch_bp_u8() -> str:
+    raw = BP_U8_FILE.read_bytes()
+    if BP_U8_MARKER in raw:
+        return "already patched"
+
+    nl = b"\r\n" if b"\r\n" in raw else b"\n"
+    old_block = nl.join(
+        [
+            b'    extension_obj = json.loads(request_json["extension"])',
+            b'    if "code" in extension_obj:',
+            b'        code = extension_obj["code"]',
+            b'    elif "token" in extension_obj:',
+            b'        code = extension_obj["token"]',
+            b'    else:',
+            b'        code = ""',
+        ]
+    )
+    new_block = nl.join(
+        [
+            b'    raw_ext = request_json.get("extension")',
+            b'    extension_obj = json.loads(raw_ext) if isinstance(raw_ext, str) else (raw_ext or {})',
+            b'    if "code" in extension_obj:',
+            b'        code = extension_obj["code"]',
+            b'    elif "token" in extension_obj:',
+            b'        code = extension_obj["token"]',
+            b'    elif "uid" in extension_obj:',
+            b'        code = f"bili_{extension_obj[\'uid\']}"',
+            b'    elif "access_key" in extension_obj:',
+            b'        code = extension_obj["access_key"]',
+            b'    else:',
+            b'        code = "bili_default"',
+        ]
+    )
+    if old_block not in raw:
+        raise SystemExit(
+            f"Could not match expected extension parsing block in {BP_U8_FILE}. "
+            "Upstream may have changed it; please inspect manually."
+        )
+    BP_U8_FILE.write_bytes(raw.replace(old_block, new_block, 1))
+    return "patched"
+
+
+def patch_bp_pay() -> str:
+    raw = BP_PAY_FILE.read_bytes()
+    if BP_PAY_MARKER in raw:
+        return "already patched"
+
+    nl = b"\r\n" if b"\r\n" in raw else b"\n"
+    old_block = b'@router.post("/pay/getUnconfirmedOrderIdList")'
+    new_block = nl.join(
+        [
+            b'@router.post("/pay/getUnconfirmedOrderIdList")',
+            b'@router.post("/pay/pollUnconfirmedOrders")',
+        ]
+    )
+    if old_block not in raw:
+        raise SystemExit(
+            f"Could not match expected route decorator in {BP_PAY_FILE}. "
+            "Upstream may have changed it; please inspect manually."
+        )
+    BP_PAY_FILE.write_bytes(raw.replace(old_block, new_block, 1))
+    return "patched"
+
+
 def cmd_apply() -> int:
     ensure_submodules()
 
@@ -145,6 +323,12 @@ def cmd_apply() -> int:
     # 5. Guard recursive_delete in player_data.py
     status = patch_player_data()
     print(f"[player_data] recursive_delete {status}")
+
+    # 6. Bilibili channel compatibility routes & U8 token handling
+    print(f"[bp_api] bilibili routes {patch_bp_api()}")
+    print(f"[bp_config] bilibili routes {patch_bp_config()}")
+    print(f"[bp_u8] bilibili extension handling {patch_bp_u8()}")
+    print(f"[bp_pay] pollUnconfirmedOrders {patch_bp_pay()}")
     return 0
 
 
@@ -188,6 +372,22 @@ def cmd_check() -> int:
     )
     print(f"[{'OK' if pd_ok else 'FAIL'}] player_data.py recursive_delete guarded={pd_ok}")
     ok = ok and pd_ok
+
+    api_ok = BP_API_FILE.is_file() and BP_API_MARKER in BP_API_FILE.read_bytes()
+    print(f"[{'OK' if api_ok else 'FAIL'}] bp_api.py bilibili routes patched={api_ok}")
+    ok = ok and api_ok
+
+    cfg_ok = BP_CONFIG_FILE.is_file() and BP_CONFIG_MARKER in BP_CONFIG_FILE.read_bytes()
+    print(f"[{'OK' if cfg_ok else 'FAIL'}] bp_config.py bilibili routes patched={cfg_ok}")
+    ok = ok and cfg_ok
+
+    u8_ok = BP_U8_FILE.is_file() and BP_U8_MARKER in BP_U8_FILE.read_bytes()
+    print(f"[{'OK' if u8_ok else 'FAIL'}] bp_u8.py bilibili extension handling patched={u8_ok}")
+    ok = ok and u8_ok
+
+    pay_ok = BP_PAY_FILE.is_file() and BP_PAY_MARKER in BP_PAY_FILE.read_bytes()
+    print(f"[{'OK' if pay_ok else 'FAIL'}] bp_pay.py pollUnconfirmedOrders patched={pay_ok}")
+    ok = ok and pay_ok
 
     return 0 if ok else 1
 

@@ -1,0 +1,11 @@
+{
+    "enabled": true,
+    "default_fallback_e1": "arts/characters/char_002_amiya/illust_char_002_amiya_1",
+    "default_fallback_e2": "arts/characters/char_002_amiya/illust_char_002_amiya_2",
+    "custom_illust_dir": "assets/custom_illusts",
+    "missing_use_placeholder_png": false,
+    "placeholder_png": "_placeholder.png",
+    "overrides": {
+        "illust_char_618_acrbot_2": "_placeholder.png"
+    }
+}
