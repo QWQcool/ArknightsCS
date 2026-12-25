@@ -1,0 +1,5 @@
+build/
+ak_native.ini
+*.log
+ak_tools.ini
+dump.cs

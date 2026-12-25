@@ -15,9 +15,32 @@ ROOT = Path(__file__).resolve().parent.parent
 CLIENT_DIR = ROOT / "client"
 NATIVE_JS = CLIENT_DIR / "rel" / "native.js"
 FALLBACK_JS = Path(__file__).resolve().parent / "illust_fallback.js"
-FALLBACK_CFG = Path(__file__).resolve().parent / "illust_fallback.json"
+FALLBACK_CFG_PRIMARY = ROOT / "assets" / "custom_illusts" / "illust_fallback.json"
+FALLBACK_CFG_LEGACY = Path(__file__).resolve().parent / "illust_fallback.json"
+FALLBACK_CFG = FALLBACK_CFG_PRIMARY if FALLBACK_CFG_PRIMARY.is_file() else FALLBACK_CFG_LEGACY
 
 IL2CPP_MARKER = "globalThis.Il2Cpp=r;"
+
+
+def is_native_illust_fallback_active() -> bool:
+    """Detect whether ak_bootstrap.dll is installed beside Arknights.exe with illust fallback enabled."""
+    for txt in (ROOT / "ak_exe_filepath.txt", CLIENT_DIR / "ak_exe_filepath.txt"):
+        if not txt.is_file():
+            continue
+        exe_str = txt.read_text(encoding="utf-8").strip()
+        if not exe_str:
+            continue
+        game_dir = Path(exe_str).parent
+        if not (game_dir / "ak_bootstrap.dll").is_file():
+            return False
+        ini = game_dir / "ak_native.ini"
+        if ini.is_file():
+            for line in ini.read_text(encoding="utf-8", errors="ignore").splitlines():
+                s = line.strip().lower()
+                if s.startswith("enable_illust_fallback="):
+                    return s.split("=", 1)[1].strip() in ("1", "true", "yes")
+        return True
+    return False
 
 
 def build_combined_script() -> str:
@@ -30,8 +53,9 @@ def build_combined_script() -> str:
     return prefix + fallback_src
 
 
-def load_fallback_config(native_delay: int) -> dict:
-    with open(FALLBACK_CFG, encoding="utf-8") as f:
+def load_fallback_config(native_delay: int, cfg_path: Path | None = None) -> dict:
+    target = cfg_path or (FALLBACK_CFG_PRIMARY if FALLBACK_CFG_PRIMARY.is_file() else FALLBACK_CFG_LEGACY)
+    with open(target, encoding="utf-8") as f:
         cfg = json.load(f)
     rel_dir = cfg.get("custom_illust_dir", "assets/custom_illusts")
     abs_dir = Path(rel_dir)
@@ -97,8 +121,20 @@ def main() -> int:
         game = orig_start_game(emulator_id)
         game.illust_fallback_session = None
         game.illust_fallback_script = None
-        if not no_illust_fallback and FALLBACK_CFG.is_file() and FALLBACK_JS.is_file():
-            fb_cfg = load_fallback_config(ob_config.config.get("native_delay", 2000))
+        cfg_path = FALLBACK_CFG_PRIMARY if FALLBACK_CFG_PRIMARY.is_file() else FALLBACK_CFG_LEGACY
+        if (
+            not no_illust_fallback
+            and not self_test_illust
+            and is_native_illust_fallback_active()
+        ):
+            print(
+                "info: native ak_bootstrap.dll detected with enable_illust_fallback=1; "
+                "skipping Frida illust_fallback.js to avoid double-hooking",
+                flush=True,
+            )
+            return game
+        if not no_illust_fallback and cfg_path.is_file() and FALLBACK_JS.is_file():
+            fb_cfg = load_fallback_config(ob_config.config.get("native_delay", 2000), cfg_path)
             if fb_cfg["enabled"]:
                 script_src = build_combined_script()
                 session = game.device.attach(game.pid)

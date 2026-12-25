@@ -5,6 +5,7 @@ __pycache__/
 .venv/
 venv/
 env/
+.pytest_cache/
 
 # Editors & OS
 .vscode/
@@ -15,3 +16,27 @@ Thumbs.db
 # Logs & temp files
 *.log
 tmp/
+ak_exe_filepath.txt
+
+# Copyrighted official game data tables (synced locally via scripts/sync-gamedata.py)
+ak-server/res/excel/
+ak-server/res_en/
+ak-server/res_2461/
+
+# Server runtime saves, downloads, mods & snapshots
+ak-server/multi_sav/
+ak-server/save/
+ak-server/asset/
+ak-server/mod/
+ak-server/mod_windows/
+ak-server/tmp/
+
+# Native C++ build outputs & portable toolchains
+ak-native/build/
+tools/
+*.dll
+*.o
+*.obj
+*.pdb
+*.lib
+*.exp

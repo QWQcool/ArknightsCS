@@ -1,0 +1,465 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>RHODES ISLAND // ArknightsCS Web GM 控制台</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-badge" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2">
+            <polygon points="12,2 22,8.5 22,15.5 12,22 2,15.5 2,8.5" />
+            <circle cx="12" cy="12" r="3" />
+          </svg>
+        </div>
+        <div>
+          <div class="brand-title">ARKNIGHTSCS <span class="accent-cyan">WEB GM</span></div>
+          <div class="brand-sub">RHODES ISLAND TACTICAL ADMIN // PORT-ISOLATED LOCALHOST CONSOLE</div>
+        </div>
+      </div>
+
+      <div class="topbar-controls">
+        <div class="status-pills">
+          <span class="pill" id="pill-game-port">GAME :8443</span>
+          <span class="pill pill-cyan" id="pill-admin-port">ADMIN :8444</span>
+          <span class="pill pill-amber" id="pill-trainer-cnt">修改器 0 项</span>
+        </div>
+        <div class="player-picker">
+          <label for="player-select">存档玩家</label>
+          <select id="player-select"></select>
+          <button class="btn btn-ghost btn-sm" id="btn-refresh-all" title="刷新全部状态">刷新</button>
+        </div>
+      </div>
+    </header>
+
+    <nav class="tabbar" role="tablist">
+      <button class="tab active" data-tab="overview">总览与快捷</button>
+      <button class="tab" data-tab="rlv2-build">肉鸽构筑</button>
+      <button class="tab" data-tab="relics">藏品与套装</button>
+      <button class="tab" data-tab="snapshots">肉鸽 SL 快照</button>
+      <button class="tab" data-tab="special-ops">特殊干员（Touch/铁皮等）</button>
+      <button class="tab" data-tab="trainer">局内战斗修改器 &amp; 存档</button>
+    </nav>
+
+    <main class="content">
+      <!-- TAB 1: Overview & Global Config -->
+      <section class="tab-panel active" id="tab-overview">
+        <div class="kpi-grid">
+          <div class="kpi-card">
+            <div class="kpi-label">当前肉鸽状态</div>
+            <div class="kpi-value" id="ov-run-theme">未开局</div>
+            <div class="kpi-meta" id="ov-run-meta">等待进入集成战略</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">源石锭 / 希望</div>
+            <div class="kpi-value mono"><span id="ov-gold">0</span> <span class="muted">/</span> <span id="ov-hope" class="accent-cyan">0</span></div>
+            <div class="kpi-meta" id="ov-hp-meta">生命 0/0 · 护盾 0</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">藏品 / 队伍干员</div>
+            <div class="kpi-value mono"><span id="ov-relics">0</span> <span class="muted">/</span> <span id="ov-chars" class="accent-amber">0</span></div>
+            <div class="kpi-meta" id="ov-zone-meta">层数 Z0 · 编制 0</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">局内修改器 (ak_mod.dll)</div>
+            <div class="kpi-value mono accent-amber" id="ov-trainer-cnt">0 项开启</div>
+            <div class="kpi-meta" id="ov-trainer-rev">Revision #1</div>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-header">
+              <h2>一键快捷操作</h2>
+              <span class="tag">INSTANT GM</span>
+            </div>
+            <div class="quick-actions">
+              <button class="btn btn-cyan" id="qa-rich">源石锭 999 + 希望 99</button>
+              <button class="btn btn-amber" id="qa-tank">生命 50 + 护盾 50 + 编制 20</button>
+              <button class="btn btn-emerald" id="qa-max-squad">当前肉鸽全队精二满级专三</button>
+              <button class="btn btn-ghost" id="qa-quick-sl">立即保存手动 SL 快照</button>
+              <button class="btn btn-ghost" id="qa-king-hp1">国王套就绪（1血 + 30护盾）</button>
+              <button class="btn btn-ghost" id="qa-free-shop">当前商店 0 锭白嫖刷新</button>
+            </div>
+            <div class="note-box">
+              提示：所有肉鸽与干员修改会立即写入当前玩家存档的 <code>pending_delta</code>，客户端下次请求或重新同步时即刻生效。
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2>全局服务端开关</h2>
+              <span class="tag tag-amber">conf/config.json</span>
+            </div>
+            <div class="form-stack">
+              <label class="switch-row">
+                <div>
+                  <div class="switch-title">自动肉鸽 SL 快照 (auto_sl)</div>
+                  <div class="switch-desc">进入节点/开战前自动滚动保存最近 15 个快照</div>
+                </div>
+                <input type="checkbox" id="cfg-auto-sl" class="toggle-input" />
+              </label>
+
+              <label class="switch-row">
+                <div>
+                  <div class="switch-title">主仓库显示 30 名特殊干员 (include_special_ops_in_box)</div>
+                  <div class="switch-desc">关闭后隐藏模式限定干员，仍可在肉鸽 GM 一键注入</div>
+                </div>
+                <input type="checkbox" id="cfg-special-ops" class="toggle-input" />
+              </label>
+
+              <div class="field-row">
+                <label for="cfg-faketime">伪造时间戳 (faketime, -1 关闭)</label>
+                <input type="number" id="cfg-faketime" class="input mono" value="-1" />
+              </div>
+
+              <div class="field-row-2">
+                <div class="field-row">
+                  <label for="cfg-crisis-season">危机合约赛季 (crisis_v2_season)</label>
+                  <input type="text" id="cfg-crisis-season" class="input mono" placeholder="crisis_v2_season_5_1" />
+                </div>
+                <div class="field-row">
+                  <label for="cfg-tower-season">保全派驻赛季 (tower_season)</label>
+                  <input type="text" id="cfg-tower-season" class="input mono" placeholder="留空自动最新" />
+                </div>
+              </div>
+
+              <div class="card-actions">
+                <button class="btn btn-cyan" id="btn-save-config">保存并热重载配置</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 2: Roguelike Builder -->
+      <section class="tab-panel" id="tab-rlv2-build">
+        <div class="banner-warn hidden" id="rlv2-inactive-banner">
+          当前玩家没有进行中的集成战略对局。请先在游戏内开一局肉鸽，或点击右上角切换其他玩家存档。
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-header">
+              <h2>基础资源与难度修改</h2>
+              <span class="tag" id="build-theme-badge">--</span>
+            </div>
+            <div class="prop-grid">
+              <div class="field-row">
+                <label>源石锭 (gold)</label>
+                <input type="number" id="prop-gold" class="input mono" min="0" />
+              </div>
+              <div class="field-row">
+                <label>可用希望 (hope)</label>
+                <input type="number" id="prop-hope" class="input mono" min="0" />
+              </div>
+              <div class="field-row">
+                <label>当前生命 (hp_current)</label>
+                <input type="number" id="prop-hp-cur" class="input mono" min="0" />
+              </div>
+              <div class="field-row">
+                <label>生命上限 (hp_max)</label>
+                <input type="number" id="prop-hp-max" class="input mono" min="1" />
+              </div>
+              <div class="field-row">
+                <label>护盾值 (shield)</label>
+                <input type="number" id="prop-shield" class="input mono" min="0" />
+              </div>
+              <div class="field-row">
+                <label>编队上限 (capacity)</label>
+                <input type="number" id="prop-capacity" class="input mono" min="1" />
+              </div>
+              <div class="field-row">
+                <label>指挥等级 (level)</label>
+                <input type="number" id="prop-level" class="input mono" min="1" />
+              </div>
+              <div class="field-row">
+                <label>指挥经验 (exp)</label>
+                <input type="number" id="prop-exp" class="input mono" min="0" />
+              </div>
+              <div class="field-row">
+                <label>难度等级 (mode_grade)</label>
+                <input type="number" id="prop-grade" class="input mono" min="0" />
+              </div>
+            </div>
+            <div class="card-actions">
+              <button class="btn btn-cyan" id="btn-apply-props">应用属性修改</button>
+              <button class="btn btn-ghost" id="btn-fill-999">一键拉满数值</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2>主题专属机制资源</h2>
+              <span class="tag tag-amber">R2–R6 MODULES</span>
+            </div>
+            <div class="prop-grid">
+              <div class="field-row">
+                <label>水月·骰子数 (dice)</label>
+                <input type="number" id="mod-dice" class="input mono" min="0" placeholder="rogue_2" />
+              </div>
+              <div class="field-row">
+                <label>水月·灯火 (sanity)</label>
+                <input type="number" id="mod-sanity" class="input mono" min="0" placeholder="rogue_2" />
+              </div>
+              <div class="field-row">
+                <label>萨米·抗干扰 (anti_interference)</label>
+                <input type="number" id="mod-anti-inter" class="input mono" min="0" placeholder="rogue_3" />
+              </div>
+              <div class="field-row">
+                <label>萨米·坍缩值 (chaos, 0=清除)</label>
+                <input type="number" id="mod-chaos" class="input mono" min="0" placeholder="rogue_3" />
+              </div>
+              <div class="field-row">
+                <label>萨卡兹·构想数 (fragment_count)</label>
+                <input type="number" id="mod-fragment" class="input mono" min="0" placeholder="rogue_4" />
+              </div>
+              <div class="field-row">
+                <label>萨卡兹·灵感 (inspiration)</label>
+                <input type="number" id="mod-inspiration" class="input mono" min="0" placeholder="rogue_4" />
+              </div>
+              <div class="field-row">
+                <label>界园·通宝免费重投 (copper_refresh)</label>
+                <input type="number" id="mod-copper" class="input mono" min="0" placeholder="rogue_5" />
+              </div>
+              <div class="field-row">
+                <label>树海·行动力 (action_point)</label>
+                <input type="number" id="mod-ap" class="input mono" min="0" placeholder="rogue_6" />
+              </div>
+            </div>
+            <div class="card-actions">
+              <button class="btn btn-amber" id="btn-apply-module">写入主题机制</button>
+            </div>
+            <div class="mono muted small-meta" id="mod-summary-raw">当前模块: --</div>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-header">
+              <h2>招募券发放 &amp; 商店控制</h2>
+              <span class="tag">TICKETS &amp; SHOP</span>
+            </div>
+            <div class="prop-grid">
+              <div class="field-row">
+                <label>职业招募券</label>
+                <select id="ticket-prof" class="input">
+                  <option value="PIONEER">先锋 (PIONEER)</option>
+                  <option value="WARRIOR" selected>近卫 (WARRIOR)</option>
+                  <option value="TANK">重装 (TANK)</option>
+                  <option value="SNIPER">狙击 (SNIPER)</option>
+                  <option value="CASTER">术师 (CASTER)</option>
+                  <option value="MEDIC">医疗 (MEDIC)</option>
+                  <option value="SUPPORT">辅助 (SUPPORT)</option>
+                  <option value="SPECIAL">特种 (SPECIAL)</option>
+                  <option value="RANDOM">随机职业</option>
+                </select>
+              </div>
+              <div class="field-row">
+                <label>发放数量</label>
+                <input type="number" id="ticket-count" class="input mono" value="1" min="1" max="10" />
+              </div>
+            </div>
+            <div class="inline-checks">
+              <label><input type="checkbox" id="ticket-sp" checked /> 资深/直招精二 (_sp)</label>
+              <label><input type="checkbox" id="ticket-free" checked /> 0 希望临时招募 (FREE)</label>
+              <label><input type="checkbox" id="ticket-pending" checked /> 立即弹出招募待办</label>
+            </div>
+            <div class="card-actions">
+              <button class="btn btn-cyan" id="btn-grant-ticket">发放招募券</button>
+              <button class="btn btn-ghost" id="btn-shop-refresh">0 元免费刷新当前商店</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2>当前肉鸽小队</h2>
+              <button class="btn btn-emerald btn-sm" id="btn-squad-max-all">全员精二满级专三满模组</button>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>ID</th>
+                    <th>干员</th>
+                    <th>职业</th>
+                    <th>练度</th>
+                    <th>类型</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody id="rlv2-squad-tbody">
+                  <tr><td colspan="6" class="empty-cell">暂无干员</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 3: Relics & Presets -->
+      <section class="tab-panel" id="tab-relics">
+        <div class="card">
+          <div class="card-header">
+            <h2>一键主题强力套装</h2>
+            <div class="inline-group">
+              <label for="relic-theme-select">主题</label>
+              <select id="relic-theme-select" class="input input-sm">
+                <option value="rogue_1">rogue_1 傀影与猩红孤钻</option>
+                <option value="rogue_2">rogue_2 水月与深蓝之树</option>
+                <option value="rogue_3">rogue_3 探索者的银凇止境</option>
+                <option value="rogue_4">rogue_4 萨卡兹的无终奇语</option>
+                <option value="rogue_5" selected>rogue_5 岁的界园志异</option>
+                <option value="rogue_6">rogue_6 沉沦者的黑流树海</option>
+              </select>
+            </div>
+          </div>
+          <div class="preset-grid" id="preset-grid"></div>
+        </div>
+
+        <div class="grid-2-wide">
+          <div class="card">
+            <div class="card-header">
+              <h2>中文藏品 / 道具搜索库</h2>
+              <span class="tag mono" id="catalog-total-tag">0 条匹配</span>
+            </div>
+            <div class="search-bar">
+              <input type="text" id="catalog-search-input" class="input" placeholder="输入中文名称、效果关键词或 ID（如：国王、金酒、攻速、召唤物）..." />
+              <select id="catalog-kind-select" class="input input-sm">
+                <option value="relic">仅藏品</option>
+                <option value="ticket">招募券</option>
+                <option value="capsule">道具/机制物</option>
+                <option value="all">全部</option>
+              </select>
+              <button class="btn btn-cyan" id="btn-catalog-search">搜索</button>
+            </div>
+            <div class="catalog-list" id="catalog-list"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2>当前已持有藏品</h2>
+              <span class="tag tag-amber mono" id="owned-relics-cnt">0 件</span>
+            </div>
+            <div class="owned-list" id="owned-relics-list">
+              <div class="empty-cell">当前对局尚未持有藏品</div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 4: Roguelike SL Snapshots -->
+      <section class="tab-panel" id="tab-snapshots">
+        <div class="card">
+          <div class="card-header">
+            <h2>肉鸽进度快照 (Save / Load)</h2>
+            <div class="inline-group">
+              <span class="tag" id="sl-auto-status">自动 SL: 关</span>
+              <button class="btn btn-ghost btn-sm" id="btn-toggle-auto-sl">切换自动 SL</button>
+            </div>
+          </div>
+          <div class="search-bar">
+            <input type="text" id="snap-name-input" class="input" placeholder="输入快照备注名称（例如：5层BOSS前 / 商店大采购前）..." />
+            <button class="btn btn-cyan" id="btn-create-snap">保存当前进度快照</button>
+          </div>
+          <div class="snap-list" id="snap-list">
+            <div class="empty-cell">暂无快照记录</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 5: Special Operators -->
+      <section class="tab-panel" id="tab-special-ops">
+        <div class="card">
+          <div class="card-header">
+            <h2>30 名限定 / 精英 / 预备干员（isNotObtainable）</h2>
+            <span class="tag tag-amber" id="special-ops-total">共 30 名</span>
+          </div>
+          <p class="muted desc-p">
+            支持一键以 <strong>0 希望 (FREE) + 精二满级满技能</strong> 状态直接注入当前肉鸽小队（如 6★ Touch、Sharp、Pith、Stormeye、郁金香、Mechanist、Raidian、Misery 与“暴躁铁皮”）。
+          </p>
+          <div id="special-ops-groups"></div>
+        </div>
+      </section>
+
+      <!-- TAB 6: Battle Trainer & Player Save -->
+      <section class="tab-panel" id="tab-trainer">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2>局内实时战斗修改器 (与 C++ ak_mod.dll 共享状态)</h2>
+              <div class="muted small-meta" id="trainer-meta">Revision #1 · 待消费指令: 0</div>
+            </div>
+            <div class="inline-group">
+              <button class="btn btn-rose btn-sm" data-trainer-cmd="kill_all_enemies">清场秒杀全敌</button>
+              <button class="btn btn-emerald btn-sm" data-trainer-cmd="win_battle">直接战斗胜利</button>
+              <button class="btn btn-cyan btn-sm" data-trainer-cmd="reload_illusts">重载自定义立绘</button>
+              <button class="btn btn-ghost btn-sm" id="btn-trainer-reset">全部重置</button>
+            </div>
+          </div>
+
+          <div class="slider-row">
+            <div class="slider-card">
+              <div class="slider-head">
+                <label for="tr-damage-mult">伤害倍率 (damage_mult)</label>
+                <span class="mono accent-amber" id="tr-damage-val">1.0x</span>
+              </div>
+              <input type="range" id="tr-damage-mult" min="0.5" max="50" step="0.5" value="1" />
+            </div>
+            <div class="slider-card">
+              <div class="slider-head">
+                <label for="tr-speed-mult">局内倍速 (speed_mult)</label>
+                <span class="mono accent-cyan" id="tr-speed-val">1.0x</span>
+              </div>
+              <input type="range" id="tr-speed-mult" min="0.5" max="10" step="0.5" value="1" />
+            </div>
+          </div>
+
+          <div class="trainer-toggle-grid" id="trainer-toggle-grid"></div>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-header">
+              <h2>全仓库干员练度编辑</h2>
+              <span class="tag">BOX GM</span>
+            </div>
+            <div class="search-bar">
+              <input type="text" id="box-search-input" class="input" placeholder="搜索干员中文名 / ID（如：阿米娅、维什戴尔、char_002）..." />
+              <button class="btn btn-cyan" id="btn-box-search">查询</button>
+            </div>
+            <div class="box-list" id="box-chars-list">
+              <div class="empty-cell">输入关键词搜索仓库干员</div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2>完整存档导出 / 导入</h2>
+              <span class="tag tag-amber">SAVE I/O</span>
+            </div>
+            <div class="card-actions" style="margin-bottom:12px;">
+              <button class="btn btn-cyan" id="btn-export-save">导出当前玩家存档 JSON</button>
+              <label class="btn btn-ghost file-btn">
+                选择 JSON 文件导入
+                <input type="file" id="import-file-input" accept=".json,application/json" hidden />
+              </label>
+            </div>
+            <textarea id="save-json-textarea" class="textarea mono" rows="9" placeholder="导出的 JSON 会显示在此处，也可直接粘贴存档 JSON 点击下方按钮导入..."></textarea>
+            <div class="card-actions">
+              <button class="btn btn-amber" id="btn-import-save">导入文本框中的存档 JSON</button>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <div class="toast-container" id="toast-container"></div>
+  <script src="/app.js"></script>
+</body>
+</html>

@@ -5,11 +5,11 @@ param(
 
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
-$ServerDir = Join-Path $Root "server"
+$ServerDir = Join-Path $Root "ak-server"
 $VenvPy = Join-Path $ServerDir ".venv\Scripts\python.exe"
 
 if (-not (Test-Path $VenvPy)) {
-    throw "server/.venv not found. Run .\scripts\setup.ps1 first."
+    throw "ak-server/.venv not found. Run .\scripts\setup.ps1 first."
 }
 
 if ($Port -ne 31416) {

@@ -1,0 +1,6 @@
+LIBRARY ak_bootstrap
+EXPORTS
+    _ak_bootstrap_init
+    AkBoot_RequestReload
+    AkBoot_IsLoaded
+    AkBoot_GetAbiVersion

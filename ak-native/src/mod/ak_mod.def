@@ -1,0 +1,8 @@
+LIBRARY ak_mod
+EXPORTS
+    AkMod_Init
+    AkMod_Tick
+    AkMod_OnGameThread
+    AkMod_DrawTabs
+    AkMod_Shutdown
+    AkMod_OnFrame

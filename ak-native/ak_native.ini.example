@@ -1,0 +1,26 @@
+# ArknightsCS Native Dual-DLL Configuration (ak_native.ini)
+# Place this file next to ak_bootstrap.dll (or in %AK_NATIVE_DIR% / game CWD).
+
+[native]
+# Local private-server game endpoint (:8443) and isolated Admin/GM API (:8444)
+server_url = http://127.0.0.1:8443
+admin_url = http://127.0.0.1:8444
+
+# Custom PNG overrides & illust_fallback.json directory (relative to base_dir or absolute)
+custom_illust_dir = assets/custom_illusts
+
+# Hot-reloadable feature DLL path (press Ctrl+Shift+R or click Reload in UI)
+mod_dll_path = ak_mod.dll
+
+# Set enable_imgui = 0 to run completely headless (skips DX11 Present hook)
+# while still loading ak_mod.dll for Web-GM (:8444) sync and native hooks.
+enable_imgui = 1
+enable_net_redirect = 1
+enable_illust_fallback = 1
+enable_battle_trainer = 1
+
+# Milliseconds to wait after GameAssembly.dll loads before installing IL2CPP hooks.
+native_delay_ms = 1500
+
+# Panel toggle hotkey: VK code (0x2D = INSERT, 0x70 = F1, etc.) or name (INSERT, F1..F12, HOME, END)
+toggle_key = INSERT

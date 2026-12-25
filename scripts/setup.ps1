@@ -1,29 +1,14 @@
 param(
     [switch]$SkipServer,
+    [switch]$SkipGamedata,
+    [switch]$SkipNative,
     [switch]$SkipClient
 )
 
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
-$ServerDir = Join-Path $Root "server"
+$ServerDir = Join-Path $Root "ak-server"
 $ClientDir = Join-Path $Root "client"
-$PluginReadme = Join-Path $Root "plugins\roguelike\README.md"
-
-# 1. Initialize submodules if any are missing
-if (-not (Test-Path (Join-Path $ServerDir "pyproject.toml")) -or
-    -not (Test-Path (Join-Path $ClientDir "pyproject.toml")) -or
-    -not (Test-Path $PluginReadme)) {
-    Write-Host "==> Initializing submodules..." -ForegroundColor Cyan
-    git -C $Root submodule update --init --recursive
-    if ($LASTEXITCODE -ne 0) { throw "git submodule update failed" }
-}
-
-# 2. Apply roguelike plugin & compatibility patches
-if (-not $SkipServer) {
-    Write-Host "==> Applying roguelike & compatibility patches..." -ForegroundColor Cyan
-    python (Join-Path $Root "patches\apply_patches.py")
-    if ($LASTEXITCODE -ne 0) { throw "apply_patches.py failed" }
-}
 
 function Setup-Venv([string]$Dir, [string]$Label) {
     $VenvDir = Join-Path $Dir ".venv"
@@ -39,8 +24,6 @@ function Setup-Venv([string]$Dir, [string]$Label) {
     Write-Host "==> Installing $Label dependencies (pip install -e .)..." -ForegroundColor Cyan
     Push-Location $Dir
     try {
-        & $VenvPy -m pip install --upgrade pip
-        if ($LASTEXITCODE -ne 0) { throw "pip upgrade failed in $Dir" }
         & $VenvPy -m pip install -e .
         if ($LASTEXITCODE -ne 0) { throw "pip install -e . failed in $Dir" }
     } finally {
@@ -48,14 +31,39 @@ function Setup-Venv([string]$Dir, [string]$Label) {
     }
 }
 
-# 3. Server venv
+# 1. Self-maintained ak-server venv
 if (-not $SkipServer) {
-    Setup-Venv -Dir $ServerDir -Label "server"
+    Setup-Venv -Dir $ServerDir -Label "ak-server"
 }
 
-# 4. Client venv
+# 2. Sync official excel tables if missing
+if (-not $SkipGamedata) {
+    $ExcelCheck = Join-Path $ServerDir "res\excel\character_table.json"
+    if (-not (Test-Path $ExcelCheck)) {
+        Write-Host "==> ak-server/res/excel missing; syncing from community gamedata mirror..." -ForegroundColor Cyan
+        python (Join-Path $Root "scripts\sync-gamedata.py") --from-github --update-version
+        if ($LASTEXITCODE -ne 0) { throw "sync-gamedata.py failed" }
+    } else {
+        python (Join-Path $Root "scripts\sync-gamedata.py") --check
+        if ($LASTEXITCODE -ne 0) { throw "sync-gamedata.py --check failed" }
+    }
+}
+
+# 3. Build native C++ Dual-DLL (ak_bootstrap.dll + ak_mod.dll)
+if (-not $SkipNative) {
+    Write-Host "==> Building ak-native Dual-DLL (ak_bootstrap.dll + ak_mod.dll)..." -ForegroundColor Cyan
+    & (Join-Path $Root "scripts\build-native.ps1")
+    if ($LASTEXITCODE -ne 0) { throw "build-native.ps1 failed" }
+}
+
+# 4. Optional OpenBachelorC client submodule (for local proxy launch)
 if (-not $SkipClient) {
+    if (-not (Test-Path (Join-Path $ClientDir "pyproject.toml"))) {
+        Write-Host "==> Initializing client submodule..." -ForegroundColor Cyan
+        git -C $Root submodule update --init --recursive client
+        if ($LASTEXITCODE -ne 0) { throw "git submodule update client failed" }
+    }
     Setup-Venv -Dir $ClientDir -Label "client"
 }
 
-Write-Host "==> Setup complete!" -ForegroundColor Green
+Write-Host "==> ArknightsCS setup complete!" -ForegroundColor Green

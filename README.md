@@ -1,140 +1,131 @@
 # ArknightsCS
 
-面向 **Windows PC** 的《明日方舟》本地私服与集成战略（肉鸽）增强整合工作区，采用 **Git Submodules** 统一管理服务端、客户端启动器与肉鸽增强补丁：
+面向 **Windows PC**（支持官服与 **B 服 PC 客户端**）的《明日方舟》自主维护本地私服、六期集成战略（肉鸽）深度增强、隔离 Web GM 控制台与原生 C++ 双 DLL 游戏内中文 ImGui 伴侣工作区。
 
 ```text
 ArknightsCS/
-├── server/               # submodule -> pfyy/OpenBachelorS（主服务端，含 res/excel 数据表）
-├── client/               # submodule -> pfyy/OpenBachelorC（PC/安卓客户端启动器与 Frida 代理）
-├── plugins/roguelike/    # submodule -> DDD27433/openbachelors-roguelike（六主题肉鸽增强补丁）
-├── patches/
-│   ├── apply_patches.py  # 幂等补丁脚本：肉鸽模块、bp_rlv2 去重、player_data 兼容、B 服路由与支付接口
-│   ├── client_launcher.py # PC 启动器包装：挂载运行时立绘兜底脚本（不修改 client/ 子模块）
-│   ├── illust_fallback.js # Frida Hook：缺失立绘回退阿米娅 + 支持本地 .png 动态替换
-│   └── illust_fallback.json # 立绘兜底与自定义覆盖映射配置
-├── assets/
-│   └── custom_illusts/   # 本地自定义立绘 .png 目录（内置 _placeholder.png 占位图）
-└── scripts/
-    ├── setup.ps1         # 初始化 submodules、打补丁、创建 server/.venv 与 client/.venv
-    ├── update.ps1        # 重置补丁 -> 拉取上游更新 -> 重新应用补丁
-    ├── start-server.ps1  # 启动本地服务端（默认 127.0.0.1:8443）
-    ├── setup-pc.ps1      # 首次为官服/B 服 PC 客户端打本地补丁（支持 -ExePath，自动备份 .bak）
-    ├── start-client-pc.ps1 # 以 Windows PC 附加模式启动 OpenBachelorC（支持 -NoCli / -SelfTestIllust）
-    ├── restore-pc.ps1    # 还原官服/B 服 PC 客户端 DLL
-    ├── generate-placeholder-illust.py # 纯标准库生成 1024×1024 透明底占位立绘 PNG
-    └── test-roguelike.ps1  # 临时起服并运行肉鸽模拟测试
+├── ak-server/                         # 自主维护服务端（合并 OpenBachelorS + 六期肉鸽 + B 服兼容 + Admin/GM）
+│   ├── src/openbachelors/
+│   │   ├── bp/                        # 主业务蓝图、六期肉鸽 (bp_rlv2.py + r*.py)、B 服与支付路由
+│   │   ├── admin/                     # 隔离端口 :8444 肉鸽构筑器、藏品预设、30 特殊干员入队、SL 快照、状态同步
+│   │   └── admin_app.py               # 独立管理端 FastAPI 应用（严禁挂载到游戏端口 :8443）
+│   ├── web-gm/                        # 100% 离线暗黑工业风 6 页 Web GM 单页控制台（零 CDN）
+│   ├── conf/ & data/                  # 服务配置与非版权模板
+│   ├── res/excel/                     # (.gitignore) 版权数据表，通过 scripts/sync-gamedata.py 本地同步
+│   └── tests/                         # 六期肉鸽模拟测试 + test_admin_rlv2.py 无头回归测试
+├── ak-native/                         # 基于 il2cpp-mod-template 改造的方案 C 改良双 DLL（MIT / 开源 C++20）
+│   ├── src/bootstrap/                 # ak_bootstrap.dll：系统加载器壳、DX11 ImGui 1.91.0、exit_guard、Shadow Copy 热重载
+│   ├── src/mod/                       # ak_mod.dll：非阻塞 WinHTTP :8444 联动、原生立绘兜底/PNG 替换、6 页中文 ImGui、IL2CPP 工具箱
+│   ├── il2cpp_core/                   # 纯导出 IL2CPP 反射层（零硬编码偏移）
+│   ├── third_party/imgui/             # Dear ImGui 1.91.0（DX11 + 完整中文字体支持）
+│   └── build.ps1                      # 增量构建 ak_bootstrap.dll 与 ak_mod.dll（自动调用便携 Zig 0.17.0 或 MinGW-w64）
+├── assets/custom_illusts/             # 本地自定义立绘 .png 目录（内置 1024×1024 透明底 _placeholder.png 与 illust_fallback.json）
+├── docs/
+│   ├── special_operators_audit.md     # 30 名模式限定特殊干员（6★ Touch / 暴躁铁皮 / 暮落等）全量审计
+│   └── ak_native_extension_guide.md   # ak-native 双 DLL 架构、热重载与扩展指南
+├── patches/                           # Frida 侧客户端包装与立绘兜底（仅 -Mode Frida 时启用）
+├── client/                            # submodule -> pfyy/OpenBachelorC（保留作为 PC 本地代理启动基线）
+├── scripts/
+│   ├── setup.ps1                      # 一键安装 ak-server/.venv、同步数据表、编译 ak-native、初始化 client
+│   ├── sync-gamedata.py               # 独立拉取最新官服 res/excel 数据表并同步官方版本号
+│   ├── setup-toolchain.ps1            # 自动探测本地 Zig 0.17.0 / MinGW-w64，缺失时下载便携 Zig 至 tools/
+│   ├── build-native.ps1               # 一键编译 ak_bootstrap.dll + ak_mod.dll（支持 -Target Mod 增量重编）
+│   ├── start-server.ps1               # 启动游戏服 (:8443) + 隔离 Web GM (:8444)
+│   ├── setup-pc.ps1 / restore-pc.ps1  # 注入/还原 PC 客户端（支持 -Mode Both|Frida|Native 与 -ExePath / -DisableImgui）
+│   ├── start-pc.ps1 / start-client-pc.ps1 # 一键启服+启动游戏 / 仅启动客户端
+│   ├── test-roguelike.ps1 / test-all.ps1  # 肉鸽回归与 M0-M3 全量自动化验收
+│   └── generate-placeholder-illust.py # 纯 Python 标准库生成 _placeholder.png
+├── start-pc.bat / restore-pc.bat      # Windows 一键双击启动 / 还原原版客户端
+└── NOTICE.md                          # 上游作者授权声明与各开源组件许可证归属
 ```
 
-> 本仓库本身**不包含、不分发**任何上游源码与游戏版权数据，仅通过 Submodules 引用各上游仓库，并提供幂等集成脚本与兼容修复。
+> 本仓库**不包含、不分发**任何游戏客户端本体、编译产物 `.dll` 或鹰角网络版权数据表（`ak-server/res/excel/` 已 `.gitignore`，由 `scripts/sync-gamedata.py` 在本机自行同步）。各上游授权与协议详见 [NOTICE.md](NOTICE.md)。
 
-## 环境要求
+---
 
-- Windows 10 / 11
-- Python **3.12**（已加入 `PATH`）
-- Git
-- 《明日方舟》官方 Windows PC 客户端（`Arknights.exe`）
+## 核心特性
+
+### 1. 自主维护服务端（`ak-server/`，独立数据表更新）
+- 收编整合主服务端与六期集成战略（傀影 / 水月 / 探索者 / 萨卡兹 / 岁界园 / 黑流树海）完整逻辑，彻底摆脱上游补丁脚本。
+- 同时兼容 **官服** 与 **B 服 Windows PC 客户端**（内置 `/api/remote_config/1/prod/bilibili/...`、`/config/prod/b/...`、B 服 U8 `extension` 解析与 `POST /pay/pollUnconfirmedOrders`）。
+- **30 名特殊模式干员归一化**：解禁 `char_512_aprot`（暮落），按 `potentialRanks` 自动钳制潜能避免 UI 越界，保持基建过滤防崩溃，并支持通过 `include_special_ops_in_box` 实时切换常规干员栏显隐；肉鸽内支持 `type: "FREE"` 0 人口满配精二临时招募。
+- **独立数据更新**：运行 `python scripts/sync-gamedata.py --from-github --update-version` 即可离线脱离上游自动追平最新干员表与版本号。
+
+### 2. 隔离 Web GM 控制台 & 肉鸽爽玩修改器（`http://127.0.0.1:8444`）
+- **端口隔离**：游戏端口 `:8443` 严格拒绝所有 `/api/admin/*` 请求，管理端独立运行在 `127.0.0.1:8444`，100% 离线单页（零外部 CDN）。
+- **肉鸽构筑器**：实时修改当前局源石锭、希望、生命/上限、护盾、编队上限、难度（0~18）及各主题专属资源（骰子/理智/抗干扰/构想/铜钱/行动力）；一键全队满级精二专三、发任意职业招募券、免费刷新商店。
+- **藏品百科 & 爽玩套装预设**：按中文/ID 模糊检索全部六期藏品，支持动态解析主题藏品的一键套装预设（**国王套 / 攻速爆表 / 无限印钞 / 全员神装 / 召唤流**）。
+- **30 名特殊干员一键入队**：按 `6★ 精英`（6★ Touch / Sharp / Pith / Stormeye / 郁金香 / Mechanist / Raidian / Misery）、`5★ 精英`、`高危 NPC`（暴躁铁皮 / 领主·Sharp / 盟约·辅助干员）、`预备干员` 分组，一键免费精二塞入当前肉鸽队。
+- **肉鸽 SL 存档快照**：随时命名保存/一键回滚 `rlv2.current` 快照，支持开启 `auto_sl` 在 `moveTo` / `moveAndBattleStart` 前自动滚动保留最近 15 份节点存档。
+
+### 3. 原生 C++ 方案 C 改良双 DLL（`ak-native/`）
+- **`ak_bootstrap.dll` + `ak_mod.dll`**：由系统加载器随 `hgdownloadsdk.dll` 导入表启动（零手动映射限制、零外部 MinGW/GCC 动态运行库依赖），通过 Shadow Copy 副本加载支持游戏内 **`Ctrl+Shift+R` 秒级热重载 `ak_mod.dll`**。
+- **游戏内 6 页中文 ImGui 菜单（`Insert` 开关）**：总览与联动 / 肉鸽构筑 / 藏品与套装 / 特殊干员 & SL / 立绘替换 / 内置 IL2CPP 工具箱（类浏览器、对象检查、方法调用、字段监视、热键、Dumper）——全部通过后台非阻塞 WinHTTP 线程直连 `:8444`，绝不卡顿渲染线程。
+- **原生立绘兜底与本地 PNG 替换**：当“暴躁铁皮”（`char_618_acrbot`）等特殊干员在客户端 AB 清单中缺失立绘时，自动回退至 **阿米娅**（`char_002_amiya` 精一/精二）防止换装页 `NullReferenceException` 卡死，并支持在 [assets/custom_illusts/](assets/custom_illusts/) 放入 `<illustId>.png` 或 `<charId>.png` 运行时替换贴图（内置 `1024×1024` 透明底 `_placeholder.png`，默认映射给 `illust_char_618_acrbot_2`）。
+- **ACE / DX11 安全降级开关**：若本机环境不希望使用游戏内 DX11 覆盖层，可在游戏目录 `ak_native.ini` 中将 `enable_imgui=0`（或安装时传 `-DisableImgui`），即可完全跳过 DX11 Hook，继续通过浏览器 `http://127.0.0.1:8444` 使用全部肉鸽构筑/SL/特殊干员功能。
+
+---
 
 ## 快速上手（Windows PC）
 
-### 1. 克隆仓库（含子模块）
-
+### 1. 克隆并一键初始化
 ```powershell
 git clone --recursive https://github.com/QWQcool/ArknightsCS.git
 cd ArknightsCS
-```
-
-### 2. 一键安装环境与补丁
-
-```powershell
 .\scripts\setup.ps1
 ```
+`setup.ps1` 会自动创建 `ak-server/.venv`、同步官服数据表（如缺失）、自动检测或下载便携 Zig 0.17.0 工具链并编译 `ak_bootstrap.dll` + `ak_mod.dll`，同时准备 `client/.venv`。
 
-该脚本会自动：
-1. 检查并初始化 `server`、`client`、`plugins/roguelike` 三个子模块
-2. 执行 `patches/apply_patches.py` 集成肉鸽增强补丁与上游兼容修复
-3. 分别创建隔离虚拟环境 `server/.venv` 与 `client/.venv` 并安装依赖（无需全局安装 `pipx` / `poetry`）
-
-### 3. 首次为 Windows PC 客户端打补丁（支持官服 / B 服）
-
+### 2. 为官服 / B 服 PC 客户端打补丁（可逆，自动备份 `.bak`）
 ```powershell
-# 弹窗选择 Arknights.exe
-.\scripts\setup-pc.ps1
-
-# 或直接指定路径（免弹窗）
+# 默认 -Mode Both：本地代理 + 原生 C++ ImGui/肉鸽联动/立绘兜底（弹窗选 Arknights.exe 或传 -ExePath）
 .\scripts\setup-pc.ps1 -ExePath "D:\path\to\Arknights\Arknights.exe"
+
+# 如仅需无 DX11 覆盖层的纯网页 GM 模式，可加 -DisableImgui
+.\scripts\setup-pc.ps1 -ExePath "D:\path\to\Arknights\Arknights.exe" -DisableImgui
+
+# 也可按需切换纯 Frida 代理 (-Mode Frida) 或纯原生 DLL (-Mode Native)
 ```
+> 随时还原原版客户端：先关闭游戏，双击 `restore-pc.bat` 或运行 `.\scripts\restore-pc.ps1` 即可从 `hgdownloadsdk.dll.bak` 干净还原。
 
-在弹窗或 `-ExePath` 中指定你的 `Arknights.exe`（已同时兼容官服与 **B 服 PC 客户端**）。脚本会注入 `frida-gadget` 并把原始 DLL 备份为 `*.bak`。
+### 3. 一键启动游玩
+- **双击 `start-pc.bat`** 或运行：
+  ```powershell
+  .\scripts\start-pc.ps1
+  ```
+- 也可分终端启动：
+  ```powershell
+  # 终端 1：游戏服 http://127.0.0.1:8443 + 隔离 Web GM http://127.0.0.1:8444
+  .\scripts\start-server.ps1
 
-> 提示：PC 支持在 `OpenBachelorC` 上游标记为 **Experimental**。需要切回原版客户端时，先关闭游戏再运行 `.\scripts\restore-pc.ps1` 即可从 `.bak` 还原。
+  # 终端 2：拉起 PC 客户端
+  .\scripts\start-client-pc.ps1
+  ```
+- 进入游戏后：
+  - 按 **`Insert`** 开关游戏内中文 ImGui 肉鸽/GM 菜单；
+  - 按 **`Ctrl+Shift+R`** 在不关游戏的情况下热重载重新编译后的 `ak_mod.dll`；
+  - 浏览器打开 **`http://127.0.0.1:8444`** 随时使用完整离线 Web GM 控制台。
 
-### 4. 启动服务端与客户端
+---
 
-打开**终端 1** 启动本地服务端：
+## 数据同步与全量自检
 
 ```powershell
-.\scripts\start-server.ps1
-# Swagger 接口文档: http://127.0.0.1:8443/docs
+# 同步最新官服数据表与官方 Android/Windows 版本号
+python scripts/sync-gamedata.py --from-github --update-version
+
+# 仅增量重编 ak_mod.dll（配合游戏内 Ctrl+Shift+R 热重载）
+.\scripts\build-native.ps1 -Target Mod
+
+# 运行 M0-M3 全量自动化验收（数据表校验 + 原生双 DLL 编译与 PE 校验 + Admin/SL/Web GM pytest + 肉鸽模拟测试）
+.\scripts\test-all.ps1
 ```
 
-打开**终端 2** 启动 PC 客户端启动器：
+## 端口说明
 
-```powershell
-.\scripts\start-client-pc.ps1
-# 可选参数：-NoCli（非交互日志模式）、-NoIllustFallback（禁用立绘兜底）、-SelfTestIllust（自检立绘 Hook）
-```
+| 服务 | 地址 | 说明 |
+| :--- | :--- | :--- |
+| `ak-server` 游戏服 | `http://127.0.0.1:8443` | 主协议服务与 Swagger (`/docs`)，严格拒绝 `/api/admin/*` |
+| `ak-server` 管理端 / Web GM | `http://127.0.0.1:8444` | 隔离肉鸽构筑器、SL 快照、特殊干员入队、Web GM 与 `ak_mod.dll` 联动 |
 
-### 运行时立绘兜底与本地 PNG 替换
-
-部分特殊模式 NPC 干员（如“暴躁铁皮” `char_618_acrbot`）在官方客户端资源清单中缺少精一/精二立绘，直接打开换装界面会抛出 `NullReferenceException` 导致 UI 卡死。
-
-`start-client-pc.ps1` 通过 [client_launcher.py](patches/client_launcher.py) 自动挂载 [illust_fallback.js](patches/illust_fallback.js)（配置见 [illust_fallback.json](patches/illust_fallback.json)）：
-- 任意干员立绘在客户端资源清单中缺失时，自动回退到 **阿米娅**（`char_002_amiya`，精一 `_1` / 精二 `_2`），防止卡死。
-- 支持直接将 `<illustId>.png` 或 `<charId>.png` 放入 [assets/custom_illusts/](assets/custom_illusts/) 运行时覆盖贴图（无需重打包 AB）。
-- 已内置 `1024×1024` 透明底占位图 `assets/custom_illusts/_placeholder.png`，默认已映射给 `illust_char_618_acrbot_2`。
-
-## 肉鸽增强与本地自检
-
-```powershell
-# 运行默认冒烟测试（rogue_1 全流程 + rogue_5 界园铜钱/树洞/代理人）
-.\scripts\test-roguelike.ps1
-
-# 运行全部 10 个测试脚本（六主题 + 四个网格/机制专项）
-.\scripts\test-roguelike.ps1 -All
-```
-
-> 说明：本仓库不自动下载 `openbachelors-roguelike` Release 中的可选拓扑数据包 `official-topology-data.zip`。未配置该数据时，`rogue_3` / `rogue_6` 会走内置深层模板/构筑库回退生成，运行 `-All` 时少量针对官方节点数量/类型的断言会提示失败，属预期现象。
-
-## 补丁管理与同步上游
-
-```powershell
-# 检查当前补丁状态
-python patches/apply_patches.py --check
-
-# 手动重置补丁 / 重新应用补丁
-python patches/apply_patches.py --reset
-python patches/apply_patches.py
-
-# 一键拉取上游子模块更新并自动重打补丁
-.\scripts\update.ps1
-```
-
-`patches/apply_patches.py` 包含五项幂等处理：
-1. 动态检测并移除 `plugins/roguelike/src/openbachelors/bp/bp_rlv2.py` 前半段意外重复拼接的死代码（如上游已修复则自动跳过），并同步 `r*.py`、`rlv2_data.json` 与 `tests/dev_sim*.py` 至 `server/`。
-2. 为 `server/src/openbachelors/util/player_data.py` 中的 `recursive_delete()` 增加缺失键防御判断，修复肉鸽 `/rlv2/recruitChar` 对新增嵌套键调用 `.copy()` 时触发的 `KeyError`。
-3. `bp_api.py` / `bp_config.py`：新增 B 服通道配置与版本路由（`/api/remote_config/1/prod/bilibili/...`、`/config/prod/b/...`）。
-4. `bp_u8.py`：兼容 B 服登录 `extension` 中的 `uid` / `access_key` 字段解析。
-5. `bp_pay.py`：新增 `POST /pay/pollUnconfirmedOrders` 路由避免客户端 404。
-
-## 后续扩展预留
-
-- **MuMu 12 模拟器 / 免 Root 安卓机**：后续可按需添加子模块 `https://github.com/pfyy/OpenBachelorG.git`（用于打包内置 Frida Gadget 的共存版 APK）。
-- **多人联机 / 破冰会话服务器**：后续可按需添加子模块 `https://github.com/pfyy/OpenBachelorSS.git`（Go，约 26 KB，对应 `server/conf/config.json` 中的 `multiplayer_addr` / `icebreaker_addr`）。
-
-## 致谢与声明
-
-- [pfyy/OpenBachelorS](https://github.com/pfyy/OpenBachelorS) — 主服务端框架
-- [pfyy/OpenBachelorC](https://github.com/pfyy/OpenBachelorC) — 客户端启动器与注入工具
-- [DDD27433/openbachelors-roguelike](https://github.com/DDD27433/openbachelors-roguelike) — 集成战略（肉鸽）深度增强补丁（GPL-3.0）
-
-本项目仅用于个人学习与机制研究，禁止商用。各子模块权利归各自原作者所有，游戏内容与数据版权归鹰角网络所有。
+更多架构细节与扩展开发请查阅 [docs/ak_native_extension_guide.md](docs/ak_native_extension_guide.md) 与 [docs/special_operators_audit.md](docs/special_operators_audit.md)。
