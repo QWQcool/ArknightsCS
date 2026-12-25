@@ -32,7 +32,8 @@ ArknightsCS/
 │   ├── build-native.ps1               # 一键编译 ak_bootstrap.dll + ak_mod.dll（支持 -Target Mod 增量重编）
 │   ├── start-server.ps1               # 启动游戏服 (:8443) + 隔离 Web GM (:8444)
 │   ├── setup-pc.ps1 / restore-pc.ps1  # 注入/还原 PC 客户端（支持 -Mode Both|Frida|Native 与 -ExePath / -DisableImgui）
-│   ├── start-pc.ps1 / start-client-pc.ps1 # 一键启服+启动游戏 / 仅启动客户端
+│   ├── launch-pc.ps1 / start-pc.ps1   # 智能一键启动器（自动发现游戏路径/UAC 提权/端口冲突回退/-CheckOnly）
+│   ├── start-client-pc.ps1            # 仅启动 PC 客户端（支持 -ServerHost / -ServerPort）
 │   ├── test-roguelike.ps1 / test-all.ps1  # 肉鸽回归与 M0-M3 全量自动化验收
 │   └── generate-placeholder-illust.py # 纯 Python 标准库生成 _placeholder.png
 ├── start-pc.bat / restore-pc.bat      # Windows 一键双击启动 / 还原原版客户端
@@ -89,9 +90,15 @@ cd ArknightsCS
 > 随时还原原版客户端：先关闭游戏，双击 `restore-pc.bat` 或运行 `.\scripts\restore-pc.ps1` 即可从 `hgdownloadsdk.dll.bak` 干净还原。
 
 ### 3. 一键启动游玩
-- **双击 `start-pc.bat`** 或运行：
+- **双击 `start-pc.bat`** 或运行智能启动器（自动检测 `Arknights.exe`、校验数据表与双 DLL、必要时 UAC 提权补丁、端口冲突自动回退并同步 `ak_native.ini`）：
   ```powershell
-  .\scripts\start-pc.ps1
+  .\scripts\launch-pc.ps1
+
+  # 仅做环境/补丁/端口无侵入自检
+  .\scripts\launch-pc.ps1 -CheckOnly
+
+  # 保持服务端窗口常驻 / 禁用游戏内 DX11 覆盖层
+  .\scripts\launch-pc.ps1 -KeepServer -DisableImgui
   ```
 - 也可分终端启动：
   ```powershell

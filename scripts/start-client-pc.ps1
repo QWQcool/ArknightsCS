@@ -3,7 +3,9 @@ param(
     [switch]$DumpJson,
     [switch]$NoCli,
     [switch]$NoIllustFallback,
-    [switch]$SelfTestIllust
+    [switch]$SelfTestIllust,
+    [string]$ServerHost = "",
+    [int]$ServerPort = 0
 )
 
 $ErrorActionPreference = "Stop"
@@ -26,6 +28,8 @@ if ($DumpJson) { $argsList += "--dump_json" }
 if ($NoCli) { $argsList += "--no_cli" }
 if ($NoIllustFallback) { $argsList += "--no_illust_fallback" }
 if ($SelfTestIllust) { $argsList += "--self_test_illust" }
+if (-not [string]::IsNullOrWhiteSpace($ServerHost)) { $argsList += @("--server_host", $ServerHost) }
+if ($ServerPort -gt 0) { $argsList += @("--server_port", "$ServerPort") }
 
 Write-Host "==> Launching OpenBachelorC (Windows PC attach mode)..." -ForegroundColor Cyan
 Push-Location $ClientDir
