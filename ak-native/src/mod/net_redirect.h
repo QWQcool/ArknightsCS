@@ -14,6 +14,7 @@ namespace ak::net_redirect {
 struct Status {
     bool        enabled = false;
     bool        hooks_installed = false;
+    int         hook_count = 0;
     std::string server_url;
     uint64_t    redirected_count = 0;
     std::string last_original_url;

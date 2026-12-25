@@ -439,19 +439,53 @@
 
           <div class="card">
             <div class="card-header">
-              <h2>完整存档导出 / 导入</h2>
+              <h2>智能存档导入 / 导出 (支持 B服 / 官服)</h2>
               <span class="tag tag-amber">SAVE I/O</span>
             </div>
-            <div class="card-actions" style="margin-bottom:12px;">
-              <button class="btn btn-cyan" id="btn-export-save">导出当前玩家存档 JSON</button>
-              <label class="btn btn-ghost file-btn">
-                选择 JSON 文件导入
+            <div class="small-meta muted" style="margin-top:0;margin-bottom:10px;">
+              自动识别：B服/官服 <code>syncData</code> · 森空岛 <code>player/info</code> · MAA 导出 JSON · 私服存档 JSON · 原始 delta；导入前自动备份可一键回滚。
+            </div>
+            <div class="field-row-2" style="margin-bottom:10px;">
+              <div class="field-row">
+                <label for="import-mode-select">导入模式</label>
+                <select id="import-mode-select" class="input">
+                  <option value="strict">strict（忠实还原 B服/官服 盒）</option>
+                  <option value="merge">merge（保留私服全图鉴 + 同步练度）</option>
+                </select>
+              </div>
+              <div class="field-row">
+                <label for="import-target-player">目标玩家槽位 (留空=当前玩家)</label>
+                <input type="text" id="import-target-player" class="input mono" placeholder="如 bili_7029781" />
+              </div>
+            </div>
+            <div class="inline-checks" style="margin-top:0;margin-bottom:10px;">
+              <label><input type="checkbox" data-import-sec="chars" checked />干员练度</label>
+              <label><input type="checkbox" data-import-sec="profile" checked />博士资料</label>
+              <label><input type="checkbox" data-import-sec="squads" checked />编队</label>
+              <label><input type="checkbox" data-import-sec="skins" checked />皮肤</label>
+              <label><input type="checkbox" data-import-sec="stages" />关卡进度</label>
+              <label><input type="checkbox" data-import-sec="inventory" />仓库物品</label>
+              <label><input type="checkbox" data-import-sec="rlv2" />肉鸽进度</label>
+            </div>
+            <div class="card-actions" style="margin-bottom:10px;">
+              <button class="btn btn-cyan btn-sm" id="btn-export-save">导出当前存档</button>
+              <label class="btn btn-ghost btn-sm file-btn">
+                读取 JSON 文件
                 <input type="file" id="import-file-input" accept=".json,application/json" hidden />
               </label>
+              <button class="btn btn-ghost btn-sm" id="btn-preview-import">解析预览</button>
             </div>
-            <textarea id="save-json-textarea" class="textarea mono" rows="9" placeholder="导出的 JSON 会显示在此处，也可直接粘贴存档 JSON 点击下方按钮导入..."></textarea>
+            <textarea id="save-json-textarea" class="textarea mono" rows="7" placeholder="导出的 JSON 会显示在此处，也可粘贴 B服/官服 syncData、森空岛 player/info 或 MAA JSON..."></textarea>
+            <div id="import-preview-box" class="note-box hidden" style="margin-top:10px;"></div>
             <div class="card-actions">
-              <button class="btn btn-amber" id="btn-import-save">导入文本框中的存档 JSON</button>
+              <button class="btn btn-amber" id="btn-import-save">确认导入 (自动备份)</button>
+            </div>
+            <div class="inline-group" style="margin-top:12px;">
+              <select id="import-backup-select" class="input input-sm mono" style="flex:1;">
+                <option value="">(暂无导入备份)</option>
+              </select>
+              <button class="btn btn-ghost btn-sm" id="btn-refresh-backups">刷新备份</button>
+              <button class="btn btn-rose btn-sm" id="btn-restore-backup">回滚所选备份</button>
             </div>
           </div>
         </div>

@@ -22,12 +22,14 @@ ArknightsCS/
 ├── assets/custom_illusts/             # 本地自定义立绘 .png 目录（内置 1024×1024 透明底 _placeholder.png 与 illust_fallback.json）
 ├── docs/
 │   ├── special_operators_audit.md     # 30 名模式限定特殊干员（6★ Touch / 暴躁铁皮 / 暮落等）全量审计
+│   ├── gamedata_sync_and_analysis_methodology.md  # 数据同步、差异分析、官服追平 SOP 与存档导入指南
 │   └── ak_native_extension_guide.md   # ak-native 双 DLL 架构、热重载与扩展指南
 ├── patches/                           # Frida 侧客户端包装与立绘兜底（仅 -Mode Frida 时启用）
 ├── client/                            # submodule -> pfyy/OpenBachelorC（保留作为 PC 本地代理启动基线）
 ├── scripts/
 │   ├── setup.ps1                      # 一键安装 ak-server/.venv、同步数据表、编译 ak-native、初始化 client
-│   ├── sync-gamedata.py               # 独立拉取最新官服 res/excel 数据表并同步官方版本号
+│   ├── sync-gamedata.py               # 独立拉取最新官服 res/excel 数据表、版本检查(--check-live)与变更分析(--analyze)
+│   ├── import-save.py                 # 离线智能存档导入/预览/备份回滚 CLI（支持 B服/官服/森空岛/MAA）
 │   ├── setup-toolchain.ps1            # 自动探测本地 Zig 0.17.0 / MinGW-w64，缺失时下载便携 Zig 至 tools/
 │   ├── build-native.ps1               # 一键编译 ak_bootstrap.dll + ak_mod.dll（支持 -Target Mod 增量重编）
 │   ├── start-server.ps1               # 启动游戏服 (:8443) + 隔离 Web GM (:8444)
@@ -50,7 +52,8 @@ ArknightsCS/
 - 收编整合主服务端与六期集成战略（傀影 / 水月 / 探索者 / 萨卡兹 / 岁界园 / 黑流树海）完整逻辑，彻底摆脱上游补丁脚本。
 - 同时兼容 **官服** 与 **B 服 Windows PC 客户端**（内置 `/api/remote_config/1/prod/bilibili/...`、`/config/prod/b/...`、B 服 U8 `extension` 解析与 `POST /pay/pollUnconfirmedOrders`）。
 - **30 名特殊模式干员归一化**：解禁 `char_512_aprot`（暮落），按 `potentialRanks` 自动钳制潜能避免 UI 越界，保持基建过滤防崩溃，并支持通过 `include_special_ops_in_box` 实时切换常规干员栏显隐；肉鸽内支持 `type: "FREE"` 0 人口满配精二临时招募。
-- **独立数据更新**：运行 `python scripts/sync-gamedata.py --from-github --update-version` 即可离线脱离上游自动追平最新干员表与版本号。
+- **独立数据更新与变更分析**：运行 `python scripts/sync-gamedata.py --from-github --update-version --analyze` 即可离线脱离上游自动追平最新干员表与版本号，并输出新旧差异报告（详见 [docs/gamedata_sync_and_analysis_methodology.md](docs/gamedata_sync_and_analysis_methodology.md)）。
+- **智能多格式存档导入（支持 B 服 / 官服）**：支持自动识别官服/B服 `/account/syncData`、森空岛 `player/info`、MAA 干员导出 JSON、私服存档 JSON 与原始 delta，提供 `strict`（忠实还原）/ `merge`（保留全图鉴+同步练度）、解析预览与导入前自动备份回滚（Web GM 与 `scripts/import-save.py` 均可用）。
 
 ### 2. 隔离 Web GM 控制台 & 肉鸽爽玩修改器（`http://127.0.0.1:8444`）
 - **端口隔离**：游戏端口 `:8443` 严格拒绝所有 `/api/admin/*` 请求，管理端独立运行在 `127.0.0.1:8444`，100% 离线单页（零外部 CDN）。
@@ -63,6 +66,8 @@ ArknightsCS/
 - **`ak_bootstrap.dll` + `ak_mod.dll`**：由系统加载器随 `hgdownloadsdk.dll` 导入表启动（零手动映射限制、零外部 MinGW/GCC 动态运行库依赖），通过 Shadow Copy 副本加载支持游戏内 **`Ctrl+Shift+R` 秒级热重载 `ak_mod.dll`**。
 - **游戏内 6 页中文 ImGui 菜单（`Insert` 开关）**：总览与联动 / 肉鸽构筑 / 藏品与套装 / 特殊干员 & SL / 立绘替换 / 内置 IL2CPP 工具箱（类浏览器、对象检查、方法调用、字段监视、热键、Dumper）——全部通过后台非阻塞 WinHTTP 线程直连 `:8444`，绝不卡顿渲染线程。
 - **原生立绘兜底与本地 PNG 替换**：当“暴躁铁皮”（`char_618_acrbot`）等特殊干员在客户端 AB 清单中缺失立绘时，自动回退至 **阿米娅**（`char_002_amiya` 精一/精二）防止换装页 `NullReferenceException` 卡死，并支持在 [assets/custom_illusts/](assets/custom_illusts/) 放入 `<illustId>.png` 或 `<charId>.png` 运行时替换贴图（内置 `1024×1024` 透明底 `_placeholder.png`，默认映射给 `illust_char_618_acrbot_2`）。
+- **Wave 2 纯原生网络重定向（去 Frida）**：`ak_bootstrap.dll` 内置 `Qt5Network.dll` + `libcurl.dll` 早期 inline detour，`ak_mod.dll` 内置 `UnityWebRequest.InternalSetUrl` 与证书校验旁路钩子，使用 `-Mode Native` 时自动启用 `enable_net_redirect=1` 脱离 Frida。
+- **M4 局内 IL2CPP 战斗训练器**：与 `:8444` `TrainerState` 及游戏内 ImGui 面板双向联动，通过纯反射 IL2CPP detour 提供零费用/无限部署/全地形部署/零再部署冷却/无限技力与弹药/无敌/秒杀/伤害倍率/倍速/全图射程/对空/全图视野/自动开技能及 `kill_all_enemies`、`win_battle` 即时指令。
 - **ACE / DX11 安全降级开关**：若本机环境不希望使用游戏内 DX11 覆盖层，可在游戏目录 `ak_native.ini` 中将 `enable_imgui=0`（或安装时传 `-DisableImgui`），即可完全跳过 DX11 Hook，继续通过浏览器 `http://127.0.0.1:8444` 使用全部肉鸽构筑/SL/特殊干员功能。
 
 ---
@@ -118,8 +123,14 @@ cd ArknightsCS
 ## 数据同步与全量自检
 
 ```powershell
-# 同步最新官服数据表与官方 Android/Windows 版本号
-python scripts/sync-gamedata.py --from-github --update-version
+# 只读检查本地 vs 官服/B服/GitHub 镜像新鲜度
+ak-server\.venv\Scripts\python.exe scripts\sync-gamedata.py --check --check-live
+
+# 同步最新官服数据表与官方 Android/Windows 版本号并生成变更差异报告
+ak-server\.venv\Scripts\python.exe scripts\sync-gamedata.py --from-github --update-version --analyze
+
+# 离线预览/导入 B服或官服存档 JSON（支持 syncData / 森空岛 / MAA / 私服导出）
+ak-server\.venv\Scripts\python.exe scripts\import-save.py --file my_bili_save.json --player bili_7029781 --mode strict --preview
 
 # 仅增量重编 ak_mod.dll（配合游戏内 Ctrl+Shift+R 热重载）
 .\scripts\build-native.ps1 -Target Mod
@@ -135,4 +146,4 @@ python scripts/sync-gamedata.py --from-github --update-version
 | `ak-server` 游戏服 | `http://127.0.0.1:8443` | 主协议服务与 Swagger (`/docs`)，严格拒绝 `/api/admin/*` |
 | `ak-server` 管理端 / Web GM | `http://127.0.0.1:8444` | 隔离肉鸽构筑器、SL 快照、特殊干员入队、Web GM 与 `ak_mod.dll` 联动 |
 
-更多架构细节与扩展开发请查阅 [docs/ak_native_extension_guide.md](docs/ak_native_extension_guide.md) 与 [docs/special_operators_audit.md](docs/special_operators_audit.md)。
+更多架构细节、数据同步方法论与扩展开发请查阅 [docs/gamedata_sync_and_analysis_methodology.md](docs/gamedata_sync_and_analysis_methodology.md)、[docs/ak_native_extension_guide.md](docs/ak_native_extension_guide.md) 与 [docs/special_operators_audit.md](docs/special_operators_audit.md)。

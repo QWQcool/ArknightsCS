@@ -113,6 +113,7 @@
           loadSpecialOps();
         } else if (target === "trainer") {
           loadTrainer();
+          loadImportBackups();
         }
       });
     });
@@ -819,15 +820,105 @@
     }
   }
 
+  function getImportSections() {
+    const sections = {};
+    document.querySelectorAll("[data-import-sec]").forEach((el) => {
+      sections[el.dataset.importSec] = !!el.checked;
+    });
+    return sections;
+  }
+
+  function renderImportPreview(prev) {
+    const box = $("import-preview-box");
+    if (!box) return;
+    box.classList.remove("hidden");
+    const chanMap = { bilibili: "B服", official: "官服", private: "私服存档", unknown: "未标注" };
+    const warnHtml = (prev.warnings && prev.warnings.length)
+      ? `<div style="margin-top:6px;color:#fbbf24;">告警 (${prev.warnings.length}): ${esc(prev.warnings.slice(0, 5).join(" | "))}</div>`
+      : "";
+    box.innerHTML =
+      `<div><b>格式</b>: <code>${esc(prev.format)}</code> · <b>渠道</b>: ${esc(chanMap[prev.channel] || prev.channel)} · <b>推荐模式</b>: <code>${esc(prev.recommended_mode)}</code></div>` +
+      `<div><b>博士</b>: ${esc(prev.nickname || "-")} (Lv.${esc(prev.level ?? "-")} · UID ${esc(prev.uid || "-")}) · <b>干员</b>: ${esc(prev.char_count)} · <b>皮肤</b>: ${esc(prev.skin_count)} · <b>编队</b>: ${esc(prev.squad_count)} · <b>关卡</b>: ${esc(prev.stage_count)} · <b>肉鸽</b>: ${prev.has_rlv2 ? "有" : "无"}</div>` +
+      warnHtml;
+  }
+
+  async function previewImportFromText(rawText) {
+    try {
+      const parsed = JSON.parse(rawText);
+      const mode = $("import-mode-select") ? $("import-mode-select").value : "strict";
+      const prev = await api("/api/admin/player/import/preview", {
+        method: "POST",
+        body: { data: parsed, mode, sections: getImportSections() },
+      });
+      renderImportPreview(prev);
+      toast(`解析成功: ${prev.format} (${prev.char_count} 名干员)`, "ok");
+    } catch (e) {
+      toast(`预览失败: ${e.message}`, "err");
+    }
+  }
+
+  async function loadImportBackups() {
+    const sel = $("import-backup-select");
+    if (!sel) return;
+    try {
+      const targetPid = ($("import-target-player") && $("import-target-player").value.trim()) || state.playerId;
+      const data = await api(`/api/admin/player/import/backups${qp({ player_id: targetPid })}`);
+      const list = data.backups || [];
+      if (!list.length) {
+        sel.innerHTML = `<option value="">(暂无导入备份)</option>`;
+        return;
+      }
+      sel.innerHTML = list
+        .map((b) => `<option value="${esc(b.id)}">${esc(b.id)} · ${esc(fmtTime(b.created_at))} · ${esc(b.reason)}</option>`)
+        .join("");
+    } catch (e) {
+      sel.innerHTML = `<option value="">(读取备份失败)</option>`;
+    }
+  }
+
+  async function restoreSelectedBackup() {
+    const sel = $("import-backup-select");
+    const bakId = sel ? sel.value : "";
+    if (!bakId) {
+      toast("请先选择要回滚的备份", "err");
+      return;
+    }
+    const targetPid = ($("import-target-player") && $("import-target-player").value.trim()) || state.playerId;
+    try {
+      await api(`/api/admin/player/import/backups/${encodeURIComponent(bakId)}/restore${qp({ player_id: targetPid })}`, {
+        method: "POST",
+      });
+      toast(`已回滚至备份 ${bakId}`, "ok");
+      await refreshAll();
+      await loadImportBackups();
+    } catch (e) {
+      toast(`回滚失败: ${e.message}`, "err");
+    }
+  }
+
   async function importSaveFromText(rawText) {
     try {
       const parsed = JSON.parse(rawText);
-      await api("/api/admin/player/import", {
+      const mode = $("import-mode-select") ? $("import-mode-select").value : "strict";
+      const targetPid = ($("import-target-player") && $("import-target-player").value.trim()) || state.playerId;
+      const res = await api("/api/admin/player/import", {
         method: "POST",
-        body: { player_id: state.playerId, data: parsed },
+        body: {
+          player_id: state.playerId,
+          target_player_id: targetPid || undefined,
+          mode,
+          sections: getImportSections(),
+          create_backup: true,
+          data: parsed,
+        },
       });
-      toast("存档导入成功！正在刷新状态...", "ok");
+      const warnSuffix = (res.warnings && res.warnings.length) ? `（告警 ${res.warnings.length} 条）` : "";
+      toast(`导入成功 [${res.format}/${res.mode}] -> ${res.player_id}${warnSuffix}`, "ok");
+      if (targetPid && targetPid !== state.playerId) {
+        state.playerId = targetPid;
+      }
       await refreshAll();
+      await loadImportBackups();
     } catch (e) {
       toast(`导入失败: ${e.message}`, "err");
     }
@@ -930,6 +1021,22 @@
       if (e.key === "Enter") searchBoxChars();
     });
     $("btn-export-save").addEventListener("click", exportSave);
+    if ($("btn-preview-import")) {
+      $("btn-preview-import").addEventListener("click", () => {
+        const raw = $("save-json-textarea").value.trim();
+        if (!raw) {
+          toast("请先粘贴或读取存档 JSON", "err");
+          return;
+        }
+        previewImportFromText(raw);
+      });
+    }
+    if ($("btn-refresh-backups")) {
+      $("btn-refresh-backups").addEventListener("click", loadImportBackups);
+    }
+    if ($("btn-restore-backup")) {
+      $("btn-restore-backup").addEventListener("click", restoreSelectedBackup);
+    }
     $("btn-import-save").addEventListener("click", () => {
       const raw = $("save-json-textarea").value.trim();
       if (!raw) {
@@ -943,8 +1050,9 @@
       if (!file) return;
       const reader = new FileReader();
       reader.onload = () => {
-        $("save-json-textarea").value = String(reader.result || "");
-        importSaveFromText(String(reader.result || ""));
+        const text = String(reader.result || "");
+        $("save-json-textarea").value = text;
+        previewImportFromText(text);
       };
       reader.readAsText(file, "utf-8");
       e.target.value = "";

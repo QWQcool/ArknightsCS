@@ -172,6 +172,7 @@ if ($Target -eq "All" -or $Target -eq "Bootstrap") {
     $bootUnits = [ordered]@{
         "boot_main"       = "src/bootstrap/boot_main.cpp"
         "boot_config"     = "src/bootstrap/boot_config.cpp"
+        "boot_detour"     = "src/bootstrap/boot_detour.cpp"
         "qt_net_hook"     = "src/bootstrap/qt_net_hook.cpp"
         "mod_loader"      = "src/bootstrap/mod_loader.cpp"
         "exit_guard"      = "src/bootstrap/exit_guard.cpp"

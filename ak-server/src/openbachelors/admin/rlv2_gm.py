@@ -28,6 +28,12 @@ from ..util import faketime as faketime_mod
 from ..util.const_json_loader import const_json_loader
 from ..util.helper import get_char_num_id, get_username_by_token, is_char_id
 from ..util.player_data import PlayerData
+from .save_importer import (
+    apply_save_import,
+    list_import_backups,
+    preview_save_import,
+    restore_import_backup,
+)
 from .snapshots import is_rlv2_active, replace_overlay_dict
 
 VALID_PROFESSIONS: tuple[str, ...] = (
@@ -1590,42 +1596,19 @@ def export_player_save(player_data: PlayerData, player_id: str) -> dict[str, Any
     }
 
 
-def import_player_save(player_data: PlayerData, payload: dict[str, Any]) -> dict[str, Any]:
-    if "delta" in payload and isinstance(payload["delta"], dict):
-        delta = payload["delta"]
-        mod = delta.get("modified")
-        dele = delta.get("deleted")
-        if not isinstance(mod, dict) or not isinstance(dele, dict):
-            raise ValueError("Invalid delta payload: modified/deleted must be objects")
-        player_data.sav_delta_json.modified_dict = deepcopy(mod)
-        player_data.sav_delta_json.deleted_dict = deepcopy(dele)
-
-        pending = payload.get("pending_delta")
-        if isinstance(pending, dict):
-            p_mod = pending.get("modified")
-            p_del = pending.get("deleted")
-            player_data.sav_pending_delta_json.modified_dict = (
-                deepcopy(p_mod) if isinstance(p_mod, dict) else {}
-            )
-            player_data.sav_pending_delta_json.deleted_dict = (
-                deepcopy(p_del) if isinstance(p_del, dict) else {}
-            )
-        else:
-            player_data.sav_pending_delta_json.reset()
-
-        if isinstance(payload.get("extra"), dict):
-            player_data.extra_save.save_obj = deepcopy(payload["extra"])
-    elif "modified" in payload and "deleted" in payload:
-        if not isinstance(payload["modified"], dict) or not isinstance(
-            payload["deleted"], dict
-        ):
-            raise ValueError("Invalid raw delta payload")
-        player_data.sav_delta_json.modified_dict = deepcopy(payload["modified"])
-        player_data.sav_delta_json.deleted_dict = deepcopy(payload["deleted"])
-        player_data.sav_pending_delta_json.reset()
-    else:
-        raise ValueError(
-            "Unsupported save import format (expected openbachelors_player_export_v1 or {modified, deleted})"
-        )
-
-    return {"ok": True, "imported": True}
+def import_player_save(
+    player_data: PlayerData,
+    payload: dict[str, Any] | list[Any],
+    player_id: str = "default",
+    mode: str = "strict",
+    sections: dict[str, bool] | None = None,
+    create_backup: bool = True,
+) -> dict[str, Any]:
+    return apply_save_import(
+        player_data=player_data,
+        player_id=player_id,
+        payload=payload,
+        mode=mode,
+        sections=sections,
+        create_backup=create_backup,
+    )

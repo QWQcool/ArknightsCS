@@ -2,29 +2,37 @@
 """Sync Arknights official gamedata (ak-server/res/excel/) and live version configs.
 
 Keeps copyrighted Hypergryph excel tables out of git while letting users refresh
-game data and official Windows/Android versions with a single command.
+game data, check live official freshness, and analyze update diffs with one command.
 
 Usage:
     python scripts/sync-gamedata.py --check
-    python scripts/sync-gamedata.py --from-dir "D:\\path\\to\\excel"
-    python scripts/sync-gamedata.py --from-github
+    python scripts/sync-gamedata.py --check --check-live
+    python scripts/sync-gamedata.py --from-dir "D:\\path\\to\\excel" --analyze
+    python scripts/sync-gamedata.py --from-github --update-version --analyze
     python scripts/sync-gamedata.py --update-version
+    python scripts/sync-gamedata.py --analyze
 """
 from __future__ import annotations
 
 import argparse
-import io
+from datetime import datetime, timezone
 import json
 import shutil
+import subprocess
 import sys
+import tempfile
 import urllib.request
 import zipfile
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
 SERVER_DIR = ROOT / "ak-server"
 EXCEL_DIR = SERVER_DIR / "res" / "excel"
 CONF_DIR = SERVER_DIR / "conf"
+TMP_DIR = SERVER_DIR / "tmp"
+BASELINE_PATH = TMP_DIR / "gamedata_baseline.json"
+DIFF_REPORT_PATH = TMP_DIR / "gamedata_diff_report.md"
 
 REQUIRED_TABLES = [
     "character_table.json",
@@ -55,60 +63,225 @@ REQUIRED_TABLES = [
     "special_operator_table.json",
 ]
 
-GITHUB_SOURCES = [
+# Preferred order: string-enum JSON-only sparse clone / archive first.
+# IMPORTANT: Do NOT use yuanyan3060/ArknightsGameResource directly because it
+# serializes C# enums as integers (e.g. rarity=5, type=1, modeId=0), whereas
+# ak-server / OpenBachelorS requires string enums ("TIER_6", "RELIC", "NORMAL").
+GIT_SPARSE_SOURCES = [
     (
-        "yuanyan3060/ArknightsGameResource",
-        "https://github.com/yuanyan3060/ArknightsGameResource/archive/refs/heads/main.zip",
-        "gamedata/excel/",
+        "pfyy/OpenBachelorS (sparse res/excel)",
+        "https://github.com/pfyy/OpenBachelorS.git",
+        "master",
+        "res/excel",
     ),
     (
-        "Kengxxiao/ArknightsGameData",
+        "Kengxxiao/ArknightsGameData (sparse zh_CN/gamedata/excel)",
+        "https://github.com/Kengxxiao/ArknightsGameData.git",
+        "master",
+        "zh_CN/gamedata/excel",
+    ),
+]
+
+GITHUB_ZIP_SOURCES = [
+    (
+        "Kengxxiao/ArknightsGameData (zip)",
         "https://github.com/Kengxxiao/ArknightsGameData/archive/refs/heads/master.zip",
         "zh_CN/gamedata/excel/",
+    ),
+    (
+        "pfyy/OpenBachelorS (zip)",
+        "https://github.com/pfyy/OpenBachelorS/archive/refs/heads/master.zip",
+        "res/excel/",
     ),
 ]
 
 VERSION_ENDPOINTS = {
     "cn_android": "https://ak-conf.hypergryph.com/config/prod/official/Android/version",
     "cn_windows": "https://ak-conf.hypergryph.com/config/prod/official/Windows/version",
+    "cn_b_windows": "https://ak-conf.hypergryph.com/config/prod/b/Windows/version",
     "cn_network": "https://ak-conf.hypergryph.com/config/prod/official/network_config",
 }
 
+GITHUB_API_COMMITS = {
+    "pfyy/OpenBachelorS": "https://api.github.com/repos/pfyy/OpenBachelorS/commits?per_page=1",
+    "Kengxxiao/ArknightsGameData": "https://api.github.com/repos/Kengxxiao/ArknightsGameData/commits?per_page=1",
+}
 
-def fetch_json(url: str, timeout: int = 20) -> dict | None:
+
+def fetch_json(url: str, timeout: int = 20) -> Any | None:
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "ArknightsCS/1.0"})
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
     except Exception as exc:
-        print(f"[warn] failed to fetch {url}: {exc}")
+        print(f"[warn] failed to fetch {url}: {exc}", flush=True)
         return None
+
+
+def _read_json_safe(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _read_data_version(excel_dir: Path) -> str:
+    vt = excel_dir / "data_version.txt"
+    if not vt.is_file():
+        return "unknown"
+    return vt.read_text(encoding="utf-8", errors="ignore").strip().replace("\r\n", "\n").replace("\n", " | ")
 
 
 def cmd_check() -> int:
     if not EXCEL_DIR.is_dir():
-        print(f"[FAIL] excel directory missing: {EXCEL_DIR}")
-        print("Run: python scripts/sync-gamedata.py --from-github  (or --from-dir <path>)")
+        print(f"[FAIL] excel directory missing: {EXCEL_DIR}", flush=True)
+        print("Run: python scripts/sync-gamedata.py --from-github  (or --from-dir <path>)", flush=True)
         return 1
 
     missing = [name for name in REQUIRED_TABLES if not (EXCEL_DIR / name).is_file()]
     total_json = len(list(EXCEL_DIR.rglob("*.json")))
-    ver_txt = EXCEL_DIR / "data_version.txt"
-    ver_info = ver_txt.read_text(encoding="utf-8", errors="ignore").strip().replace("\n", " | ") if ver_txt.is_file() else "unknown"
+    ver_info = _read_data_version(EXCEL_DIR)
 
     if missing:
-        print(f"[FAIL] missing {len(missing)} required tables in {EXCEL_DIR}: {', '.join(missing[:10])}")
+        print(f"[FAIL] missing {len(missing)} required tables in {EXCEL_DIR}: {', '.join(missing[:10])}", flush=True)
         return 1
 
-    print(f"[OK] ak-server/res/excel ready ({total_json} JSON tables, required {len(REQUIRED_TABLES)}/{len(REQUIRED_TABLES)})")
-    print(f"[OK] data_version: {ver_info}")
+    # Schema guard: reject integer-enum dumps (e.g. yuanyan3060/ArknightsGameResource)
+    ct = _read_json_safe(EXCEL_DIR / "character_table.json")
+    sample_char = ct.get("char_002_amiya") or next((v for k, v in ct.items() if k.startswith("char_") and isinstance(v, dict)), None)
+    if isinstance(sample_char, dict) and not isinstance(sample_char.get("rarity"), str):
+        print(
+            f"[FAIL] incompatible enum schema in character_table.json: rarity={sample_char.get('rarity')!r} "
+            f"(expected string like 'TIER_6'; use pfyy/OpenBachelorS or Kengxxiao/ArknightsGameData)",
+            flush=True,
+        )
+        return 1
+    rl = _read_json_safe(EXCEL_DIR / "roguelike_topic_table.json")
+    details = rl.get("details") or {}
+    sample_theme = details.get("rogue_1") or next((v for v in details.values() if isinstance(v, dict)), None)
+    if isinstance(sample_theme, dict):
+        items = sample_theme.get("items") or {}
+        sample_item = next((v for v in items.values() if isinstance(v, dict)), None)
+        if isinstance(sample_item, dict) and not isinstance(sample_item.get("type"), str):
+            print(
+                f"[FAIL] incompatible enum schema in roguelike_topic_table.json: item.type={sample_item.get('type')!r} "
+                f"(expected string like 'HP'/'RELIC')",
+                flush=True,
+            )
+            return 1
+        init_list = sample_theme.get("init") or []
+        if init_list and isinstance(init_list[0], dict) and not isinstance(init_list[0].get("modeId"), str):
+            print(
+                f"[FAIL] incompatible enum schema in roguelike_topic_table.json: init[0].modeId={init_list[0].get('modeId')!r} "
+                f"(expected string like 'NORMAL')",
+                flush=True,
+            )
+            return 1
+
+    print(f"[OK] ak-server/res/excel ready ({total_json} JSON tables, required {len(REQUIRED_TABLES)}/{len(REQUIRED_TABLES)}, string-enum schema verified)", flush=True)
+    print(f"[OK] data_version: {ver_info}", flush=True)
     for fname in ("version.json", "version_windows.json"):
         vp = CONF_DIR / fname
         if vp.is_file():
-            data = json.loads(vp.read_text(encoding="utf-8"))
+            data = _read_json_safe(vp)
             v = data.get("version", {})
-            print(f"[OK] conf/{fname}: clientVersion={v.get('clientVersion')} resVersion={v.get('resVersion')}")
+            extra = f" funcVer={data.get('funcVer')}" if "funcVer" in data else ""
+            print(f"[OK] conf/{fname}: clientVersion={v.get('clientVersion')} resVersion={v.get('resVersion')}{extra}", flush=True)
     return 0
+
+
+def cmd_check_live() -> int:
+    print("==> Checking live Hypergryph endpoints & community gamedata mirrors...", flush=True)
+    local_android = _read_json_safe(CONF_DIR / "version.json")
+    local_win = _read_json_safe(CONF_DIR / "version_windows.json")
+    la_ver = local_android.get("version") or {}
+    lw_ver = local_win.get("version") or {}
+
+    live_android = fetch_json(VERSION_ENDPOINTS["cn_android"], timeout=12)
+    live_win = fetch_json(VERSION_ENDPOINTS["cn_windows"], timeout=12)
+    live_b_win = fetch_json(VERSION_ENDPOINTS["cn_b_windows"], timeout=12)
+    live_net = fetch_json(VERSION_ENDPOINTS["cn_network"], timeout=12)
+
+    live_func_ver = None
+    if isinstance(live_net, dict) and isinstance(live_net.get("content"), str):
+        try:
+            nc = json.loads(live_net["content"])
+            live_func_ver = nc.get("funcVer") or (max(nc.get("configs", {}).keys()) if nc.get("configs") else None)
+        except Exception:
+            pass
+
+    stale = False
+    if isinstance(live_android, dict):
+        match = (
+            la_ver.get("clientVersion") == live_android.get("clientVersion")
+            and la_ver.get("resVersion") == live_android.get("resVersion")
+        )
+        if not match:
+            stale = True
+        print(
+            f"[{'OK' if match else 'STALE'}] Android official: "
+            f"local=({la_ver.get('clientVersion')}, {la_ver.get('resVersion')}) vs "
+            f"live=({live_android.get('clientVersion')}, {live_android.get('resVersion')})",
+            flush=True,
+        )
+    if isinstance(live_win, dict):
+        match = (
+            lw_ver.get("clientVersion") == live_win.get("clientVersion")
+            and lw_ver.get("resVersion") == live_win.get("resVersion")
+        )
+        if not match:
+            stale = True
+        print(
+            f"[{'OK' if match else 'STALE'}] Windows official: "
+            f"local=({lw_ver.get('clientVersion')}, {lw_ver.get('resVersion')}) vs "
+            f"live=({live_win.get('clientVersion')}, {live_win.get('resVersion')})",
+            flush=True,
+        )
+    if isinstance(live_b_win, dict):
+        b_match_off = isinstance(live_win, dict) and (live_b_win.get("resVersion") == live_win.get("resVersion"))
+        print(
+            f"[{'OK' if b_match_off else 'DIFF'}] Windows Bilibili: "
+            f"live=({live_b_win.get('clientVersion')}, {live_b_win.get('resVersion')})"
+            f" ({'same as official' if b_match_off else 'differs from official'})",
+            flush=True,
+        )
+    if live_func_ver:
+        match = local_android.get("funcVer") == live_func_ver
+        if not match:
+            stale = True
+        print(
+            f"[{'OK' if match else 'STALE'}] funcVer: local={local_android.get('funcVer')} vs live={live_func_ver}",
+            flush=True,
+        )
+
+    for label, api_url in GITHUB_API_COMMITS.items():
+        data = fetch_json(api_url, timeout=12)
+        if isinstance(data, list) and data:
+            c = data[0]
+            sha = str(c.get("sha") or "")[:7]
+            dt = str((c.get("commit") or {}).get("committer", {}).get("date") or "")
+            msg = str((c.get("commit") or {}).get("message") or "").splitlines()[0]
+            print(f"[MIRROR] {label}: {sha} ({dt}) {msg}", flush=True)
+
+    print(f"[SUMMARY] local_data_version={_read_data_version(EXCEL_DIR)} stale={stale}", flush=True)
+    return 0
+
+
+def _copy_excel_tree(src_dir: Path) -> int:
+    EXCEL_DIR.mkdir(parents=True, exist_ok=True)
+    copied = 0
+    for item in src_dir.rglob("*"):
+        if not item.is_file():
+            continue
+        rel = item.relative_to(src_dir)
+        dst = EXCEL_DIR / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(item, dst)
+        copied += 1
+    return copied
 
 
 def cmd_from_dir(src_dir: Path) -> int:
@@ -121,58 +294,113 @@ def cmd_from_dir(src_dir: Path) -> int:
     ]
     resolved = next((p for p in candidates if (p / "character_table.json").is_file()), None)
     if resolved is None:
-        print(f"[FAIL] could not find character_table.json under {src_dir}")
+        print(f"[FAIL] could not find character_table.json under {src_dir}", flush=True)
         return 1
 
-    EXCEL_DIR.mkdir(parents=True, exist_ok=True)
-    copied = 0
-    for item in resolved.rglob("*"):
-        if not item.is_file():
-            continue
-        rel = item.relative_to(resolved)
-        dst = EXCEL_DIR / rel
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(item, dst)
-        copied += 1
-
-    print(f"[OK] synced {copied} files from {resolved} -> {EXCEL_DIR}")
+    copied = _copy_excel_tree(resolved)
+    print(f"[OK] synced {copied} files from {resolved} -> {EXCEL_DIR}", flush=True)
     return cmd_check()
 
 
-def cmd_from_github() -> int:
-    EXCEL_DIR.mkdir(parents=True, exist_ok=True)
-    last_err = None
-    for label, url, sub_prefix in GITHUB_SOURCES:
-        print(f"==> Downloading gamedata archive from {label}...")
+def _try_git_sparse_clone(label: str, repo_url: str, branch: str, sub_path: str) -> tuple[bool, str]:
+    git_exe = shutil.which("git")
+    if not git_exe:
+        return False, "git not found"
+    print(f"==> Trying sparse clone from {label}...", flush=True)
+    with tempfile.TemporaryDirectory(prefix="akcs_gd_") as td:
+        clone_dir = Path(td) / "repo"
         try:
+            r1 = subprocess.run(
+                [git_exe, "clone", "--depth", "1", "--filter=blob:none", "--sparse", "--branch", branch, repo_url, str(clone_dir)],
+                capture_output=True,
+                text=True,
+                timeout=180,
+            )
+            if r1.returncode != 0:
+                return False, (r1.stderr or r1.stdout).strip()[:240]
+            r2 = subprocess.run(
+                [git_exe, "-C", str(clone_dir), "sparse-checkout", "set", "--no-cone", f"/{sub_path}/**"],
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            if r2.returncode != 0:
+                return False, (r2.stderr or r2.stdout).strip()[:240]
+            src_excel = clone_dir / sub_path
+            if not (src_excel / "character_table.json").is_file():
+                # Retry standard cone sparse-checkout
+                r2b = subprocess.run(
+                    [git_exe, "-C", str(clone_dir), "sparse-checkout", "set", sub_path],
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                )
+                if r2b.returncode != 0 or not (src_excel / "character_table.json").is_file():
+                    return False, f"sparse checkout missing {sub_path}/character_table.json"
+            copied = _copy_excel_tree(src_excel)
+            if copied < 20:
+                return False, f"only {copied} files copied"
+            print(f"[OK] synced {copied} files via sparse clone from {label} -> {EXCEL_DIR}", flush=True)
+            return True, ""
+        except Exception as exc:
+            return False, str(exc)
+
+
+def _try_streamed_zip(label: str, url: str, sub_prefix: str) -> tuple[bool, str]:
+    print(f"==> Downloading gamedata archive from {label} (streamed to disk)...", flush=True)
+    tmp_zip_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(prefix="akcs_gd_", suffix=".zip", delete=False) as tf:
+            tmp_zip_path = Path(tf.name)
             req = urllib.request.Request(url, headers={"User-Agent": "ArknightsCS/1.0"})
             with urllib.request.urlopen(req, timeout=180) as resp:
-                raw = resp.read()
-            with zipfile.ZipFile(io.BytesIO(raw)) as zf:
-                extracted = 0
-                for info in zf.infolist():
-                    if info.is_dir():
-                        continue
-                    norm = info.filename.replace("\\", "/")
-                    idx = norm.find(sub_prefix)
-                    if idx == -1:
-                        continue
-                    rel = norm[idx + len(sub_prefix) :]
-                    if not rel or ".." in Path(rel).parts:
-                        continue
-                    dst = EXCEL_DIR / rel
-                    dst.parent.mkdir(parents=True, exist_ok=True)
-                    dst.write_bytes(zf.read(info.filename))
-                    extracted += 1
-            if extracted > 20:
-                print(f"[OK] extracted {extracted} files from {label} -> {EXCEL_DIR}")
-                return cmd_check()
-            last_err = f"archive from {label} contained only {extracted} matching files"
-        except Exception as exc:
-            last_err = str(exc)
-            print(f"[warn] {label} failed: {exc}")
+                shutil.copyfileobj(resp, tf, length=1024 * 1024)
+        EXCEL_DIR.mkdir(parents=True, exist_ok=True)
+        extracted = 0
+        with zipfile.ZipFile(tmp_zip_path) as zf:
+            for info in zf.infolist():
+                if info.is_dir():
+                    continue
+                norm = info.filename.replace("\\", "/")
+                idx = norm.find(sub_prefix)
+                if idx == -1:
+                    continue
+                rel = norm[idx + len(sub_prefix) :]
+                if not rel or ".." in Path(rel).parts:
+                    continue
+                dst = EXCEL_DIR / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                with zf.open(info) as src_f, open(dst, "wb") as dst_f:
+                    shutil.copyfileobj(src_f, dst_f)
+                extracted += 1
+        if extracted > 20:
+            print(f"[OK] extracted {extracted} files from {label} -> {EXCEL_DIR}", flush=True)
+            return True, ""
+        return False, f"archive contained only {extracted} matching files"
+    except Exception as exc:
+        return False, str(exc)
+    finally:
+        if tmp_zip_path is not None:
+            tmp_zip_path.unlink(missing_ok=True)
 
-    print(f"[FAIL] all GitHub sources failed ({last_err})")
+
+def cmd_from_github() -> int:
+    last_err = None
+    for label, repo_url, branch, sub_path in GIT_SPARSE_SOURCES:
+        ok, err = _try_git_sparse_clone(label, repo_url, branch, sub_path)
+        if ok:
+            return cmd_check()
+        last_err = err
+        print(f"[warn] {label} failed: {err}", flush=True)
+
+    for label, url, sub_prefix in GITHUB_ZIP_SOURCES:
+        ok, err = _try_streamed_zip(label, url, sub_prefix)
+        if ok:
+            return cmd_check()
+        last_err = err
+        print(f"[warn] {label} failed: {err}", flush=True)
+
+    print(f"[FAIL] all GitHub sources failed ({last_err})", flush=True)
     return 1
 
 
@@ -181,46 +409,277 @@ def cmd_update_version() -> int:
     android_ver = fetch_json(VERSION_ENDPOINTS["cn_android"])
     net_cfg = fetch_json(VERSION_ENDPOINTS["cn_network"])
     win_ver = fetch_json(VERSION_ENDPOINTS["cn_windows"])
+    b_win_ver = fetch_json(VERSION_ENDPOINTS["cn_b_windows"])
 
     v_path = CONF_DIR / "version.json"
     if v_path.is_file():
-        v_obj = json.loads(v_path.read_text(encoding="utf-8"))
-        if android_ver and "resVersion" in android_ver and "clientVersion" in android_ver:
+        v_obj = _read_json_safe(v_path)
+        if isinstance(android_ver, dict) and "resVersion" in android_ver and "clientVersion" in android_ver:
             v_obj["version"] = android_ver
             changed += 1
-        if net_cfg and "content" in net_cfg:
+        if isinstance(net_cfg, dict) and isinstance(net_cfg.get("content"), str):
             content = json.loads(net_cfg["content"])
             configs = content.get("configs") or {}
-            if configs:
+            if content.get("funcVer"):
+                v_obj["funcVer"] = content["funcVer"]
+                changed += 1
+            elif configs:
                 v_obj["funcVer"] = max(configs.keys())
                 changed += 1
         v_path.write_text(json.dumps(v_obj, ensure_ascii=False, indent=4), encoding="utf-8")
-        print(f"[OK] updated {v_path}: {v_obj.get('version')} funcVer={v_obj.get('funcVer')}")
+        print(f"[OK] updated {v_path}: {v_obj.get('version')} funcVer={v_obj.get('funcVer')}", flush=True)
 
     vw_path = CONF_DIR / "version_windows.json"
-    if vw_path.is_file() and win_ver and "resVersion" in win_ver and "clientVersion" in win_ver:
-        vw_obj = json.loads(vw_path.read_text(encoding="utf-8"))
+    if vw_path.is_file() and isinstance(win_ver, dict) and "resVersion" in win_ver and "clientVersion" in win_ver:
+        vw_obj = _read_json_safe(vw_path)
         vw_obj["version"] = win_ver
         vw_path.write_text(json.dumps(vw_obj, ensure_ascii=False, indent=4), encoding="utf-8")
         changed += 1
-        print(f"[OK] updated {vw_path}: {vw_obj.get('version')}")
+        print(f"[OK] updated {vw_path}: {vw_obj.get('version')}", flush=True)
+
+    if isinstance(b_win_ver, dict) and isinstance(win_ver, dict):
+        same = b_win_ver.get("resVersion") == win_ver.get("resVersion")
+        print(f"[INFO] Bilibili Windows resVersion={b_win_ver.get('resVersion')} ({'matches official' if same else 'differs from official'})", flush=True)
 
     if changed == 0:
-        print("[warn] no version files updated (offline or endpoint unreachable)")
+        print("[warn] no version files updated (offline or endpoint unreachable)", flush=True)
         return 1
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Snapshot & Diff Analyzer (--analyze)
+# ---------------------------------------------------------------------------
+
+
+def build_gamedata_snapshot(excel_dir: Path, conf_dir: Path) -> dict[str, Any]:
+    v_android = _read_json_safe(conf_dir / "version.json")
+    v_win = _read_json_safe(conf_dir / "version_windows.json")
+
+    ct = _read_json_safe(excel_dir / "character_table.json")
+    chars: dict[str, str] = {}
+    special_ops: dict[str, str] = {}
+    for cid, cdef in ct.items():
+        if not cid.startswith("char_") or not isinstance(cdef, dict):
+            continue
+        name = str(cdef.get("name") or cid)
+        chars[cid] = name
+        if cdef.get("isNotObtainable"):
+            special_ops[cid] = name
+
+    st = _read_json_safe(excel_dir / "skin_table.json")
+    skins = sorted((st.get("charSkins") or {}).keys())
+    buildin_evolve = st.get("buildinEvolveMap") or {}
+    missing_e2_special = [
+        cid for cid in sorted(special_ops.keys())
+        if "2" not in (buildin_evolve.get(cid) or {}) and len((ct.get(cid) or {}).get("phases") or []) >= 3
+    ]
+
+    ut = _read_json_safe(excel_dir / "uniequip_table.json")
+    equips = sorted((ut.get("equipDict") or {}).keys())
+
+    stg = _read_json_safe(excel_dir / "stage_table.json")
+    stages = sorted((stg.get("stages") or {}).keys())
+
+    act = _read_json_safe(excel_dir / "activity_table.json")
+    activities = sorted((act.get("basicInfo") or {}).keys())
+
+    cpt = _read_json_safe(excel_dir / "char_patch_table.json")
+    patch_tmpls: dict[str, list[str]] = {}
+    for base_cid, info in (cpt.get("infos") or {}).items():
+        if isinstance(info, dict):
+            patch_tmpls[str(base_cid)] = sorted(str(x) for x in (info.get("tmplIds") or []))
+
+    rl = _read_json_safe(excel_dir / "roguelike_topic_table.json")
+    rl_themes: dict[str, int] = {}
+    for tid, tdef in (rl.get("details") or {}).items():
+        if isinstance(tdef, dict):
+            items = tdef.get("items") or {}
+            relic_cnt = sum(1 for v in items.values() if isinstance(v, dict) and v.get("type") == "RELIC")
+            rl_themes[str(tid)] = relic_cnt
+
+    cr = _read_json_safe(excel_dir / "crisis_v2_table.json")
+    tw = _read_json_safe(excel_dir / "climb_tower_table.json")
+    missing_tables = [name for name in REQUIRED_TABLES if not (excel_dir / name).is_file()]
+
+    return {
+        "captured_at": datetime.now(timezone.utc).isoformat(),
+        "data_version": _read_data_version(excel_dir),
+        "android_version": v_android.get("version") or {},
+        "windows_version": v_win.get("version") or {},
+        "func_ver": v_android.get("funcVer"),
+        "crisis_v2_season": v_android.get("crisis_v2_season"),
+        "tower_season": v_android.get("tower_season"),
+        "chars": chars,
+        "special_ops": special_ops,
+        "missing_e2_special_ops": missing_e2_special,
+        "skins": skins,
+        "equips": equips,
+        "stages": stages,
+        "activities": activities,
+        "patch_tmpls": patch_tmpls,
+        "rlv2_themes": rl_themes,
+        "crisis_v2_seasons_available": sorted((cr.get("seasonList") or {}).keys()) if isinstance(cr.get("seasonList"), dict) else [],
+        "tower_seasons_available": sorted((tw.get("seasonInfos") or {}).keys()) if isinstance(tw.get("seasonInfos"), dict) else [],
+        "missing_required_tables": missing_tables,
+    }
+
+
+def diff_gamedata_snapshots(old_snap: dict[str, Any], new_snap: dict[str, Any]) -> dict[str, Any]:
+    old_chars = old_snap.get("chars") or {}
+    new_chars = new_snap.get("chars") or {}
+    old_spec = old_snap.get("special_ops") or {}
+    new_spec = new_snap.get("special_ops") or {}
+    old_skins = set(old_snap.get("skins") or [])
+    new_skins = set(new_snap.get("skins") or [])
+    old_equips = set(old_snap.get("equips") or [])
+    new_equips = set(new_snap.get("equips") or [])
+    old_stages = set(old_snap.get("stages") or [])
+    new_stages = set(new_snap.get("stages") or [])
+    old_acts = set(old_snap.get("activities") or [])
+    new_acts = set(new_snap.get("activities") or [])
+    old_rl = old_snap.get("rlv2_themes") or {}
+    new_rl = new_snap.get("rlv2_themes") or {}
+
+    rl_deltas: dict[str, int] = {}
+    for tid, cnt in new_rl.items():
+        if tid in old_rl and int(cnt) != int(old_rl[tid]):
+            rl_deltas[tid] = int(cnt) - int(old_rl[tid])
+
+    version_changed = (
+        old_snap.get("android_version") != new_snap.get("android_version")
+        or old_snap.get("windows_version") != new_snap.get("windows_version")
+        or old_snap.get("func_ver") != new_snap.get("func_ver")
+        or old_snap.get("data_version") != new_snap.get("data_version")
+    )
+    client_changed = (
+        (old_snap.get("android_version") or {}).get("clientVersion")
+        != (new_snap.get("android_version") or {}).get("clientVersion")
+        or (old_snap.get("windows_version") or {}).get("clientVersion")
+        != (new_snap.get("windows_version") or {}).get("clientVersion")
+    )
+
+    return {
+        "old_data_version": old_snap.get("data_version"),
+        "new_data_version": new_snap.get("data_version"),
+        "old_android_version": old_snap.get("android_version"),
+        "new_android_version": new_snap.get("android_version"),
+        "old_windows_version": old_snap.get("windows_version"),
+        "new_windows_version": new_snap.get("windows_version"),
+        "old_func_ver": old_snap.get("func_ver"),
+        "new_func_ver": new_snap.get("func_ver"),
+        "version_changed": version_changed,
+        "client_version_changed": client_changed,
+        "added_chars": {k: new_chars[k] for k in sorted(set(new_chars) - set(old_chars))},
+        "removed_chars": {k: old_chars[k] for k in sorted(set(old_chars) - set(new_chars))},
+        "added_special_ops": {k: new_spec[k] for k in sorted(set(new_spec) - set(old_spec))},
+        "added_skins": sorted(new_skins - old_skins),
+        "added_equips": sorted(new_equips - old_equips),
+        "added_stages_count": len(new_stages - old_stages),
+        "added_activities": sorted(new_acts - old_acts),
+        "added_rlv2_themes": sorted(set(new_rl) - set(old_rl)),
+        "rlv2_relic_deltas": rl_deltas,
+        "patch_tmpls_changed": old_snap.get("patch_tmpls") != new_snap.get("patch_tmpls"),
+        "missing_e2_special_ops": new_snap.get("missing_e2_special_ops") or [],
+        "missing_required_tables": new_snap.get("missing_required_tables") or [],
+    }
+
+
+def render_diff_markdown(diff: dict[str, Any]) -> str:
+    lines = [
+        "# ArknightsCS 数据表变更差异分析报告",
+        "",
+        f"- **生成时间**: {datetime.now(timezone.utc).isoformat()}",
+        f"- **data_version**: `{diff.get('old_data_version')}` → `{diff.get('new_data_version')}`",
+        f"- **Android 版本**: `{diff.get('old_android_version')}` → `{diff.get('new_android_version')}`",
+        f"- **Windows 版本**: `{diff.get('old_windows_version')}` → `{diff.get('new_windows_version')}`",
+        f"- **funcVer**: `{diff.get('old_func_ver')}` → `{diff.get('new_func_ver')}`",
+        f"- **客户端大版本变更 (需复查 DLL/IL2CPP 符号)**: {'⚠️ 是' if diff.get('client_version_changed') else '否'}",
+        "",
+        "## 关键审计面摘要",
+        "",
+        f"- 新增常规/特殊干员: **{len(diff.get('added_chars') or {})}** 名",
+        f"- 新增 `isNotObtainable` 特殊干员: **{len(diff.get('added_special_ops') or {})}** 名",
+        f"- 新增皮肤: **{len(diff.get('added_skins') or [])}** 款",
+        f"- 新增模组 (`uniequip`): **{len(diff.get('added_equips') or [])}** 个",
+        f"- 新增关卡: **{diff.get('added_stages_count', 0)}** 关",
+        f"- 新增活动: **{len(diff.get('added_activities') or [])}** 个",
+        f"- 新增肉鸽主题: **{diff.get('added_rlv2_themes') or []}**",
+        f"- 现有肉鸽藏品增减: **{diff.get('rlv2_relic_deltas') or {}}**",
+        f"- 阿米娅/异格形态表变化 (`char_patch_table`): {'⚠️ 是' if diff.get('patch_tmpls_changed') else '否'}",
+        f"- 缺少精二立绘的高危特殊干员: `{diff.get('missing_e2_special_ops') or []}`",
+        f"- 缺失必要数据表: `{diff.get('missing_required_tables') or []}`",
+        "",
+    ]
+    if diff.get("added_chars"):
+        lines.append("## 新增干员")
+        for cid, nm in diff["added_chars"].items():
+            tag = " [SPECIAL/isNotObtainable]" if cid in (diff.get("added_special_ops") or {}) else ""
+            lines.append(f"- `{cid}` {nm}{tag}")
+        lines.append("")
+    if diff.get("added_skins"):
+        lines.append("## 新增皮肤（前 30 项）")
+        for sid in diff["added_skins"][:30]:
+            lines.append(f"- `{sid}`")
+        lines.append("")
+    if diff.get("added_activities"):
+        lines.append("## 新增活动（前 30 项）")
+        for aid in diff["added_activities"][:30]:
+            lines.append(f"- `{aid}`")
+        lines.append("")
+    return "\n".join(lines) + "\n"
+
+
+def _save_snapshot(path: Path, snap: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(snap, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def cmd_analyze(pre_sync_snap: dict[str, Any] | None = None) -> int:
+    if not EXCEL_DIR.is_dir() or not (EXCEL_DIR / "character_table.json").is_file():
+        print(f"[FAIL] cannot analyze: missing {EXCEL_DIR / 'character_table.json'}", flush=True)
+        return 1
+
+    new_snap = build_gamedata_snapshot(EXCEL_DIR, CONF_DIR)
+    old_snap = pre_sync_snap
+    if old_snap is None and BASELINE_PATH.is_file():
+        old_snap = _read_json_safe(BASELINE_PATH)
+
+    if old_snap:
+        diff = diff_gamedata_snapshots(old_snap, new_snap)
+        md = render_diff_markdown(diff)
+        TMP_DIR.mkdir(parents=True, exist_ok=True)
+        DIFF_REPORT_PATH.write_text(md, encoding="utf-8")
+        print(
+            f"[OK] diff report written -> {DIFF_REPORT_PATH} "
+            f"(chars+={len(diff['added_chars'])}, special+={len(diff['added_special_ops'])}, "
+            f"skins+={len(diff['added_skins'])}, rl_themes+={diff['added_rlv2_themes']}, "
+            f"version_changed={diff['version_changed']})",
+            flush=True,
+        )
+    else:
+        print(f"[INFO] initialized baseline snapshot -> {BASELINE_PATH} (no prior baseline to diff)", flush=True)
+
+    _save_snapshot(BASELINE_PATH, new_snap)
     return 0
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true", help="verify required excel tables and versions")
+    parser.add_argument("--check-live", action="store_true", help="compare local versions against live official endpoints and mirrors")
+    parser.add_argument("--analyze", action="store_true", help="snapshot and diff gamedata tables into ak-server/tmp/gamedata_diff_report.md")
     parser.add_argument("--from-dir", type=Path, help="copy excel tables from an existing local directory")
     parser.add_argument("--from-github", action="store_true", help="download latest CN excel tables from community mirror")
     parser.add_argument("--update-version", action="store_true", help="fetch latest official CN Android/Windows versions")
     args = parser.parse_args()
 
-    if not any([args.check, args.from_dir, args.from_github, args.update_version]):
+    if not any([args.check, args.check_live, args.analyze, args.from_dir, args.from_github, args.update_version]):
         args.check = True
+
+    pre_snap: dict[str, Any] | None = None
+    if args.analyze and (args.from_dir or args.from_github) and (EXCEL_DIR / "character_table.json").is_file():
+        pre_snap = build_gamedata_snapshot(EXCEL_DIR, CONF_DIR)
 
     rc = 0
     if args.from_dir:
@@ -233,6 +692,12 @@ def main() -> int:
 
     if rc == 0 and args.check and not args.from_dir and not args.from_github:
         rc = cmd_check()
+
+    if rc == 0 and args.check_live:
+        rc = cmd_check_live()
+
+    if rc == 0 and args.analyze:
+        rc = cmd_analyze(pre_sync_snap=pre_snap)
 
     return rc
 

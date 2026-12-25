@@ -104,12 +104,13 @@ if need_native:
     shutil.copy2(boot_src, boot_dst)
     imp = pe.add_import("ak_bootstrap.dll")
     imp.add_entry("_ak_bootstrap_init")
+    enable_net_redirect = 1 if mode == "Native" else 0
     ini_text = (
         "[native]\n"
         "server_url=http://127.0.0.1:8443\n"
         "admin_url=http://127.0.0.1:8444\n"
         f"enable_imgui={enable_imgui}\n"
-        "enable_net_redirect=0\n"
+        f"enable_net_redirect={enable_net_redirect}\n"
         "enable_illust_fallback=1\n"
         "enable_battle_trainer=1\n"
         f"mod_dll_path={mod_src.resolve()}\n"

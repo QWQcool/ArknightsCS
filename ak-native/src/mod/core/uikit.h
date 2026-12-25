@@ -51,6 +51,17 @@ inline bool Primary(const char *label, const ImVec2 &size = ImVec2(0, 0))
     return r;
 }
 
+// 危险/强力操作按钮（如清场秒杀全敌）
+inline bool Danger(const char *label, const ImVec2 &size = ImVec2(0, 0))
+{
+    ImGui::PushStyleColor(ImGuiCol_Button,        ImVec4(0.58f, 0.16f, 0.22f, 1.00f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.72f, 0.22f, 0.29f, 1.00f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive,  ImVec4(0.46f, 0.12f, 0.17f, 1.00f));
+    const bool r = ImGui::Button(label, size);
+    ImGui::PopStyleColor(3);
+    return r;
+}
+
 // 次级按钮：正常灰，尺寸统一，避免一排按钮长短不一
 inline bool Secondary(const char *label, const ImVec2 &size = ImVec2(0, 0))
 {

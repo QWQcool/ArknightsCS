@@ -320,6 +320,19 @@ void DrawOverviewTab()
         }
         ui::GridEnd();
     }
+
+    ImGui::Separator();
+    bool netEn = netSt.enabled;
+    if (ImGui::Checkbox("Wave 2 原生网络重定向 (去 Frida)", &netEn))
+        ak::net_redirect::SetEnabled(netEn);
+    ImGui::SameLine(0, 12);
+    ImGui::TextColored(netSt.hooks_installed ? ui::kOk : ui::kDim,
+                       "状态: %s (%d hooks, 重定向 %llu 次)",
+                       netSt.hooks_installed ? "Active" : "未激活",
+                       netSt.hook_count,
+                       (unsigned long long)netSt.redirected_count);
+    if (!netSt.last_rewritten_url.empty())
+        ImGui::TextDisabled("最近重定向: %s", netSt.last_rewritten_url.c_str());
 }
 
 // ============================================================================
@@ -1115,17 +1128,35 @@ void DrawTrainerSyncSubTab()
 
     ui::Dot(st.synced ? ui::kOk : ui::kWarn);
     ImGui::SameLine(0, 6);
-    ImGui::Text(":8444 TrainerState 双向同步 (rev=#%d | 待处理命令=%d | 已执行=%llu | 用户钩子=%s)",
-                st.revision, st.pending_count,
-                (unsigned long long)st.commands_executed,
-                ak::battle_trainer::HasUserHooks() ? "已注册" : "未注册");
-    ImGui::TextDisabled("供本地私服实验与自定义 user_hooks（RegisterUserTickHook / RegisterUserCommandHook）读取；与 Web-GM 双向同步。");
+    ImGui::Text(":8444 TrainerState 双向同步 (rev=#%d | IL2CPP 钩子=%d/%d | 战斗中=%s | 待处理=%d | 已执行=%llu)",
+                st.revision, st.active_hooks, st.total_hooks,
+                st.in_battle ? "是" : "否",
+                st.pending_count,
+                (unsigned long long)st.commands_executed);
+    if (!st.hook_summary.empty())
+        ImGui::TextDisabled("%s", st.hook_summary.c_str());
+    if (!st.last_error.empty())
+        ImGui::TextColored(ui::kWarn, "提示: %s", st.last_error.c_str());
 
     if (ui::Secondary("从 :8444 拉取"))
         ak::gm_store::SyncTrainerState(false);
     ImGui::SameLine();
     if (ui::Primary("推送当前状态到 :8444"))
         ak::gm_store::PushTrainerState(ak::battle_trainer::ToAdminJsonValue());
+    ImGui::SameLine();
+    if (ui::Danger("清场秒杀全敌"))
+    {
+        ak::json::Value p = ak::json::Value::MakeObject();
+        p["command"] = "kill_all_enemies";
+        ak::gm_store::PushTrainerState(p);
+    }
+    ImGui::SameLine();
+    if (ui::Primary("直接战斗胜利"))
+    {
+        ak::json::Value p = ak::json::Value::MakeObject();
+        p["command"] = "win_battle";
+        ak::gm_store::PushTrainerState(p);
+    }
     ImGui::SameLine();
     if (ui::Secondary("全部重置"))
     {
@@ -1135,7 +1166,7 @@ void DrawTrainerSyncSubTab()
         ak::gm_store::PushTrainerState(p);
     }
     ImGui::SameLine();
-    if (ui::Secondary("测试下发 reload_illusts"))
+    if (ui::Secondary("重载立绘"))
     {
         ak::json::Value p = ak::json::Value::MakeObject();
         p["command"] = "reload_illusts";

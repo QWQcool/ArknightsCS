@@ -26,6 +26,11 @@ from .rlv2_gm import (
     search_rlv2_catalog,
     update_admin_config,
 )
+from .save_importer import (
+    list_import_backups,
+    preview_save_import,
+    restore_import_backup,
+)
 from .snapshots import delete_snapshot, list_snapshots, restore_snapshot, save_snapshot
 from .special_ops import get_special_ops_catalog
 from .trainer_state import trainer_state_store
@@ -127,12 +132,22 @@ class PlayerCharEditReq(BaseModel):
 
 class PlayerImportReq(BaseModel):
     player_id: str | None = None
-    data: dict[str, Any] | None = None
+    target_player_id: str | None = None
+    mode: str = "strict"
+    sections: dict[str, bool] | None = None
+    create_backup: bool = True
+    data: dict[str, Any] | list[Any] | None = None
     delta: dict[str, Any] | None = None
     pending_delta: dict[str, Any] | None = None
     extra: dict[str, Any] | None = None
     modified: dict[str, Any] | None = None
     deleted: dict[str, Any] | None = None
+
+
+class PlayerImportPreviewReq(BaseModel):
+    mode: str = "strict"
+    sections: dict[str, bool] | None = None
+    data: dict[str, Any] | list[Any]
 
 
 class TrainerStateUpdateReq(BaseModel):
@@ -366,12 +381,60 @@ async def admin_player_export(player_id: str | None = Query(default=None)):
     return export_player_save(pd, pid)
 
 
+@router.post("/player/import/preview")
+async def admin_player_import_preview(req: PlayerImportPreviewReq):
+    try:
+        return preview_save_import(req.data, mode=req.mode, sections=req.sections)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.get("/player/import/backups")
+async def admin_player_import_backups(player_id: str | None = Query(default=None)):
+    pid, _ = await load_player_data(player_id)
+    return {"ok": True, "player_id": pid, "backups": list_import_backups(pid)}
+
+
+@router.post("/player/import/backups/{backup_id}/restore")
+async def admin_player_import_backup_restore(
+    backup_id: str,
+    player_id: str | None = Query(default=None),
+    req: SnapshotRestoreReq | None = None,
+):
+    target_pid = (req.player_id if req and req.player_id else None) or player_id
+    pid, pd = await load_player_data(target_pid)
+    try:
+        res = restore_import_backup(pd, pid, backup_id)
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    await pd.save()
+    return res
+
+
 @router.post("/player/import")
 async def admin_player_import(req: PlayerImportReq):
-    pid, pd = await load_player_data(req.player_id)
-    raw_payload = req.data if isinstance(req.data, dict) else req.model_dump(exclude_none=True)
+    eff_player_id = (
+        req.target_player_id.strip()
+        if req.target_player_id and req.target_player_id.strip()
+        else req.player_id
+    )
+    pid, pd = await load_player_data(eff_player_id)
+    raw_payload: Any = (
+        req.data
+        if req.data is not None
+        else req.model_dump(exclude_none=True, exclude={"player_id", "target_player_id", "mode", "sections", "create_backup"})
+    )
     try:
-        res = import_player_save(pd, raw_payload)
+        res = import_player_save(
+            pd,
+            raw_payload,
+            player_id=pid,
+            mode=req.mode,
+            sections=req.sections,
+            create_backup=req.create_backup,
+        )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     await pd.save()

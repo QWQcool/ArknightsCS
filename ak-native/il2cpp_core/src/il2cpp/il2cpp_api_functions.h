@@ -57,6 +57,7 @@ DO_API(bool, il2cpp_class_is_abstract, (Il2CppClass * klass));
 DO_API(bool, il2cpp_class_is_assignable_from, (Il2CppClass * klass, Il2CppClass * oklass));
 DO_API(uint32_t, il2cpp_class_get_flags, (Il2CppClass * klass));
 DO_API(Il2CppClass**, il2cpp_class_get_interfaces, (Il2CppClass * klass, void **iter));
+DO_API(Il2CppClass*, il2cpp_class_get_nested_types, (Il2CppClass * klass, void **iter));
 
 // method（补充：调用器必须知道每个参数的类型和名字）
 DO_API(Il2CppType*, il2cpp_method_get_param, (MethodInfo * method, uint32_t index));

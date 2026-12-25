@@ -58,9 +58,14 @@ struct TrainerState {
     bool        enabled           = true;
     bool        synced            = false;
     bool        il2cpp_ready      = false;
+    bool        hooks_installed   = false;
+    int32_t     active_hooks      = 0;
+    int32_t     total_hooks       = 0;
+    bool        in_battle         = false;
     int32_t     pending_count     = 0;
     uint64_t    commands_executed = 0;
     uint64_t    user_tick_count   = 0;
+    std::string hook_summary;
     std::string last_command;
     std::string last_error;
     std::vector<PendingCommand> recent_commands;

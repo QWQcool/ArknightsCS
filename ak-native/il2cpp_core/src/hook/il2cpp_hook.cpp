@@ -306,7 +306,8 @@ struct SavedPatch
     BYTE  orig[32];           // 原始字节（kLen <= 32，InstallDetour 已保证）
     bool  used;
 };
-SavedPatch g_saved[16] = {};
+static constexpr int kMaxSavedPatches = 64;
+SavedPatch g_saved[kMaxSavedPatches] = {};
 CRITICAL_SECTION g_savedLock;
 bool g_savedLockReady = false;
 
@@ -322,7 +323,7 @@ CRITICAL_SECTION *SavedLock()
 
 SavedPatch *FindSaved(void *target, void *detour)
 {
-    for (int i = 0; i < 16; ++i)
+    for (int i = 0; i < kMaxSavedPatches; ++i)
         if (g_saved[i].used && g_saved[i].target == target &&
             (detour == nullptr || g_saved[i].detour == detour))
             return &g_saved[i];
@@ -462,7 +463,7 @@ bool InstallDetour(void *target, void *detour, void **outTramp)
         SavedPatch *sp = FindSaved(target, nullptr);
         if (!sp)
         {
-            for (int i = 0; i < 16; ++i)
+            for (int i = 0; i < kMaxSavedPatches; ++i)
                 if (!g_saved[i].used) { sp = &g_saved[i]; break; }
         }
         if (!sp)
@@ -588,7 +589,7 @@ int RemoveAllDetours()
         void *t = nullptr;
         CRITICAL_SECTION *lk = SavedLock();
         EnterCriticalSection(lk);
-        for (int i = 0; i < 16; ++i)
+        for (int i = 0; i < kMaxSavedPatches; ++i)
             if (g_saved[i].used) { t = g_saved[i].target; break; }
         LeaveCriticalSection(lk);
         if (!t) break;
