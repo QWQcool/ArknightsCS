@@ -1,3 +1,5 @@
+import os
+
 from fastapi import APIRouter
 from fastapi import Request
 
@@ -40,7 +42,7 @@ async def app_v1_config(request: Request):
                 "enableAuthenticate": true,
                 "enableAntiAddiction": true,
                 "enableUnbindGrant": true,
-                "wechatAppId": "wx0ae7fb63d830f7c1",
+                "wechatAppId": os.getenv("AK_WECHAT_APP_ID", ""),
                 "alipayAppId": "2018091261385264",
                 "oneLoginAppId": "7af226e84f13f17bd256eca8e1e61b5a",
                 "enablePaidApp": false,
