@@ -18,19 +18,6 @@ extern void LogRaw(const char *fmt, ...);
 namespace
 {
 
-const char *const kTargetHosts[] = {
-    "ak-gs-gf.hypergryph.com",
-    "ak-as-gf.hypergryph.com",
-    "ak-gs-b.hypergryph.com",
-    "ak-as-b.hypergryph.com",
-    "ak-conf.hypergryph.com",
-    "as.hypergryph.com",
-    "gs.arknights.global",
-    "as.arknights.global",
-    "passport.arknights.global",
-    "ak-conf.arknights.global",
-};
-
 volatile LONG   g_enabled = 0;
 volatile LONG   g_qtFound = 0;
 volatile LONG   g_qtHooksInstalled = 0;
@@ -43,22 +30,42 @@ char            g_note[256] = "Wave 2 idle";
 bool            g_qtTried = false;
 bool            g_curlTried = false;
 
+bool EndsWithIgnoreCase(const char *s, size_t len, const char *suffix)
+{
+    size_t slen = strlen(suffix);
+    if (len < slen) return false;
+    return _strnicmp(s + (len - slen), suffix, slen) == 0;
+}
+
 bool RewriteUrl(const char *url, char *out, size_t outCap)
 {
     if (!url || !out || outCap == 0 || !g_targetServer[0])
         return false;
 
-    const char *sep = strstr(url, "://");
-    if (!sep) return false;
+    const char *hostStart = nullptr;
+    if (_strnicmp(url, "http://", 7) == 0)
+        hostStart = url + 7;
+    else if (_strnicmp(url, "https://", 8) == 0)
+        hostStart = url + 8;
+    else
+        return false;
 
-    const char *hostStart = sep + 3;
     const char *pathStart = strchr(hostStart, '/');
     if (!pathStart) pathStart = url + strlen(url);
     if (pathStart <= hostStart) return false;
 
     const char *hostEnd = pathStart;
-    const char *colon = (const char *)memchr(hostStart, ':', (size_t)(pathStart - hostStart));
-    if (colon) hostEnd = colon;
+    if (hostStart[0] == '[')
+    {
+        const char *rb = (const char *)memchr(hostStart, ']', (size_t)(pathStart - hostStart));
+        if (!rb) return false;
+        hostEnd = rb + 1;
+    }
+    else
+    {
+        const char *colon = (const char *)memchr(hostStart, ':', (size_t)(pathStart - hostStart));
+        if (colon) hostEnd = colon;
+    }
 
     size_t hostLen = (size_t)(hostEnd - hostStart);
     if (hostLen == 0 || hostLen >= 128) return false;
@@ -68,16 +75,18 @@ bool RewriteUrl(const char *url, char *out, size_t outCap)
         host[i] = (char)tolower((unsigned char)hostStart[i]);
     host[hostLen] = 0;
 
-    bool matched = false;
-    for (size_t i = 0; i < sizeof(kTargetHosts) / sizeof(kTargetHosts[0]); ++i)
+    // Never redirect loopback traffic or AntiCheatExpert endpoints
+    if (strcmp(host, "127.0.0.1") == 0 ||
+        strcmp(host, "localhost") == 0 ||
+        strcmp(host, "::1") == 0 ||
+        strcmp(host, "[::1]") == 0 ||
+        strcmp(host, "0.0.0.0") == 0 ||
+        strcmp(host, "anticheatexpert.com") == 0 ||
+        EndsWithIgnoreCase(host, hostLen, ".anticheatexpert.com") ||
+        EndsWithIgnoreCase(host, hostLen, ".ace.qq.com"))
     {
-        if (strcmp(host, kTargetHosts[i]) == 0)
-        {
-            matched = true;
-            break;
-        }
+        return false;
     }
-    if (!matched) return false;
 
     size_t baseLen = strlen(g_targetServer);
     while (baseLen > 0 && g_targetServer[baseLen - 1] == '/')
@@ -129,19 +138,17 @@ QNetReqCopyCtorFn g_reqCopyCtor = nullptr;
 QVoidDtorFn       g_reqDtor = nullptr;
 QNetReqGetUrlFn   g_reqGetUrl = nullptr;
 
+QUrlCtorQStrFn    g_origQUrlCtor = nullptr;
 QNetReqSetUrlFn   g_origSetUrl = nullptr;
 QNamCreateReqFn   g_origCreateReq = nullptr;
 QSslSetVerifyFn   g_origSetVerify = nullptr;
 
-bool ExtractQUrlUtf8(const void *qurl, char *out, size_t outCap)
+bool ExtractQStringUtf8(const void *qstr, char *out, size_t outCap)
 {
-    if (!qurl || !out || outCap == 0 || !g_qurlToString || !g_qstrToUtf8 || !g_qbaConstData ||
-        !g_qstrDtor || !g_qbaDtor)
+    if (!qstr || !out || outCap == 0 || !g_qstrToUtf8 || !g_qbaConstData || !g_qbaDtor)
         return false;
 
-    alignas(16) uint8_t qstr[64] = {};
     alignas(16) uint8_t qba[64] = {};
-    g_qurlToString(qurl, qstr, 0);
     g_qstrToUtf8(qstr, qba);
     const char *utf8 = g_qbaConstData(qba);
     bool ok = false;
@@ -155,6 +162,18 @@ bool ExtractQUrlUtf8(const void *qurl, char *out, size_t outCap)
         }
     }
     g_qbaDtor(qba);
+    return ok;
+}
+
+bool ExtractQUrlUtf8(const void *qurl, char *out, size_t outCap)
+{
+    if (!qurl || !out || outCap == 0 || !g_qurlToString || !g_qstrToUtf8 || !g_qbaConstData ||
+        !g_qstrDtor || !g_qbaDtor)
+        return false;
+
+    alignas(16) uint8_t qstr[64] = {};
+    g_qurlToString(qurl, qstr, 0);
+    bool ok = ExtractQStringUtf8(qstr, out, outCap);
     g_qstrDtor(qstr);
     return ok;
 }
@@ -169,9 +188,32 @@ bool TryRewriteQUrlToBuffer(const void *srcUrl, void *dstQUrlBuf, char *rewritte
 
     alignas(16) uint8_t qstr[64] = {};
     g_qstrFromUtf8(qstr, rewrittenBuf, (int)strlen(rewrittenBuf));
-    g_qurlCtor(dstQUrlBuf, qstr, 0 /* TolerantMode */);
+    (g_origQUrlCtor ? g_origQUrlCtor : g_qurlCtor)(dstQUrlBuf, qstr, 0 /* TolerantMode */);
     g_qstrDtor(qstr);
     return true;
+}
+
+void *DetourQUrlCtor(void *qurlThis, const void *qstrRef, int parsingMode)
+{
+    if (InterlockedCompareExchange(&g_enabled, 0, 0) && qstrRef && g_qstrToUtf8 && g_qbaConstData &&
+        g_qbaDtor && g_qstrFromUtf8 && g_qstrDtor && g_origQUrlCtor)
+    {
+        char origBuf[2048];
+        char rewritten[2048];
+        if (ExtractQStringUtf8(qstrRef, origBuf, sizeof(origBuf)) &&
+            RewriteUrl(origBuf, rewritten, sizeof(rewritten)))
+        {
+            alignas(16) uint8_t newQStr[64] = {};
+            g_qstrFromUtf8(newQStr, rewritten, (int)strlen(rewritten));
+            void *ret = g_origQUrlCtor(qurlThis, newQStr, parsingMode);
+            g_qstrDtor(newQStr);
+            InterlockedIncrement64(&g_redirectCount);
+            UpdateNote();
+            LogRaw("[qt_net] QUrl::QUrl %s -> %s", origBuf, rewritten);
+            return ret;
+        }
+    }
+    return g_origQUrlCtor(qurlThis, qstrRef, parsingMode);
 }
 
 void DetourQNetReqSetUrl(void *reqThis, const void *qurlRef)
@@ -267,6 +309,17 @@ void TryAttachQt5()
     }
 
     int installed = 0;
+    if (g_qurlCtor)
+    {
+        g_origQUrlCtor = (QUrlCtorQStrFn)BootDetour_Install((void *)g_qurlCtor, (void *)DetourQUrlCtor);
+        if (g_origQUrlCtor)
+        {
+            ++installed;
+            InterlockedIncrement(&g_hookCount);
+            LogRaw("[qt_net] hooked Qt5Core!QUrl::QUrl @ %p", (void *)g_qurlCtor);
+        }
+    }
+
     void *fnSetUrl = (void *)GetProcAddress(hQt5Net, "?setUrl@QNetworkRequest@@QEAAXAEBVQUrl@@@Z");
     if (fnSetUrl)
     {
@@ -301,6 +354,7 @@ void TryAttachQt5()
 // Group B: libcurl.dll curl_easy_setopt detour (U8SDK.dll / hgdownloadsdk.dll)
 // ============================================================================
 constexpr int kCurlOptUrl = 10002;
+constexpr int kCurlOptNoProxy = 10177;
 constexpr int kCurlOptSslVerifyPeer = 64;
 constexpr int kCurlOptSslVerifyHost = 81;
 
@@ -317,8 +371,9 @@ int DetourCurlEasySetOpt(void *curl, int option, uintptr_t arg)
         {
             InterlockedIncrement64(&g_redirectCount);
             UpdateNote();
-            LogRaw("[libcurl] CURLOPT_URL redirected -> %s", rewritten);
+            LogRaw("[libcurl] CURLOPT_URL %s -> %s", url, rewritten);
             int rc = g_origCurlSetOpt(curl, kCurlOptUrl, (uintptr_t)rewritten);
+            g_origCurlSetOpt(curl, kCurlOptNoProxy, (uintptr_t)"127.0.0.1,localhost");
             g_origCurlSetOpt(curl, kCurlOptSslVerifyPeer, 0);
             g_origCurlSetOpt(curl, kCurlOptSslVerifyHost, 0);
             return rc;
@@ -395,6 +450,7 @@ void AkQtNetHook_Shutdown()
 {
     int restored = BootDetour_RemoveAll();
     LogRaw("[qt_net] shutdown (restored %d early detour(s))", restored);
+    g_origQUrlCtor = nullptr;
     g_origSetUrl = nullptr;
     g_origCreateReq = nullptr;
     g_origSetVerify = nullptr;

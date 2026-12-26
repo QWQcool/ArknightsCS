@@ -22,35 +22,93 @@ std::mutex        g_mu;
 Status            g_status;
 std::atomic<bool> g_enabledFast{false};
 
-// Target hosts redirected to local ArknightsCS server (CN official + Bilibili + Global)
-const std::vector<std::string> &TargetHosts()
+bool StartsWithIgnoreCase(const std::string &s, const char *prefix)
 {
-    static const std::vector<std::string> kHosts = {
-        "ak-gs-gf.hypergryph.com",
-        "ak-as-gf.hypergryph.com",
-        "ak-gs-b.hypergryph.com",
-        "ak-as-b.hypergryph.com",
-        "ak-conf.hypergryph.com",
-        "as.hypergryph.com",
-        "gs.arknights.global",
-        "as.arknights.global",
-        "passport.arknights.global",
-        "ak-conf.arknights.global",
-    };
-    return kHosts;
+    size_t plen = strlen(prefix);
+    if (s.size() < plen) return false;
+    for (size_t i = 0; i < plen; ++i)
+    {
+        if (std::tolower((unsigned char)s[i]) != std::tolower((unsigned char)prefix[i]))
+            return false;
+    }
+    return true;
 }
 
-bool ExtractSchemeHostPort(const std::string &url, size_t &hostStart, size_t &pathStart)
+bool EndsWith(const std::string &s, const char *suffix)
 {
-    size_t sep = url.find("://");
-    if (sep == std::string::npos) return false;
-    hostStart = sep + 3;
-    pathStart = url.find('/', hostStart);
+    size_t slen = strlen(suffix);
+    if (s.size() < slen) return false;
+    return s.compare(s.size() - slen, slen, suffix) == 0;
+}
+
+bool ExtractHttpHostAndSuffix(const std::string &url, std::string &outHost, std::string &outSuffix)
+{
+    size_t hostStart = 0;
+    if (StartsWithIgnoreCase(url, "http://"))
+        hostStart = 7;
+    else if (StartsWithIgnoreCase(url, "https://"))
+        hostStart = 8;
+    else
+        return false;
+
+    size_t pathStart = url.find('/', hostStart);
     if (pathStart == std::string::npos) pathStart = url.size();
-    return pathStart > hostStart;
+    if (pathStart <= hostStart) return false;
+
+    size_t hostEnd = pathStart;
+    if (url[hostStart] == '[')
+    {
+        size_t rb = url.find(']', hostStart);
+        if (rb == std::string::npos || rb >= pathStart) return false;
+        hostEnd = rb + 1;
+    }
+    else
+    {
+        size_t colon = url.find(':', hostStart);
+        if (colon != std::string::npos && colon < pathStart)
+            hostEnd = colon;
+    }
+
+    outHost = url.substr(hostStart, hostEnd - hostStart);
+    std::transform(outHost.begin(), outHost.end(), outHost.begin(),
+                   [](unsigned char c) { return (char)std::tolower(c); });
+    outSuffix = (pathStart < url.size()) ? url.substr(pathStart) : "";
+    return !outHost.empty();
 }
 
-MethodInfo *FindConcreteMethod(Il2CppClass *klass, const char *name, int argc)
+Il2CppClass *FindNestedClass(Il2CppClass *parent, const char *nestedName)
+{
+    if (!parent || !nestedName) return nullptr;
+    Il2CppApi &api = ir::Api();
+    if (!api.il2cpp_class_get_nested_types || !api.il2cpp_class_get_name)
+        return nullptr;
+    void *iter = nullptr;
+    while (Il2CppClass *nt = api.il2cpp_class_get_nested_types(parent, &iter))
+    {
+        const char *nm = api.il2cpp_class_get_name(nt);
+        if (nm && strcmp(nm, nestedName) == 0)
+            return nt;
+    }
+    return nullptr;
+}
+
+bool ParamTypeNameEquals(MethodInfo *mi, uint32_t idx, const char *expectedName)
+{
+    if (!expectedName) return true;
+    Il2CppApi &api = ir::Api();
+    if (!api.il2cpp_method_get_param || !api.il2cpp_class_from_type || !api.il2cpp_class_get_name)
+        return false;
+    Il2CppType *pt = api.il2cpp_method_get_param(mi, idx);
+    if (!pt) return false;
+    Il2CppClass *pc = api.il2cpp_class_from_type(pt);
+    if (!pc) return false;
+    const char *nm = api.il2cpp_class_get_name(pc);
+    return nm && strcmp(nm, expectedName) == 0;
+}
+
+MethodInfo *FindOverload(Il2CppClass *klass, const char *name, int argc,
+                         int wantInstance /* -1=any, 0=static, 1=instance */,
+                         const char *p0Name = nullptr, const char *p1Name = nullptr)
 {
     if (!klass || !name) return nullptr;
     Il2CppApi &api = ir::Api();
@@ -70,49 +128,77 @@ MethodInfo *FindConcreteMethod(Il2CppClass *klass, const char *name, int argc)
             continue;
         if (((MethodInfoHeader *)mi)->methodPointer == nullptr)
             continue;
+        if (wantInstance >= 0 && api.il2cpp_method_is_instance)
+        {
+            bool isInst = api.il2cpp_method_is_instance(mi);
+            if ((wantInstance == 1) != isInst) continue;
+        }
+        if (p0Name && !ParamTypeNameEquals(mi, 0, p0Name)) continue;
+        if (p1Name && !ParamTypeNameEquals(mi, 1, p1Name)) continue;
         return mi;
     }
     return nullptr;
 }
 
-// ---- IL2CPP detour trampolines (trailing MethodInfo* matches Unity x64 ABI) ----
-using SetUrlInstFn     = void (*)(void *self, Il2CppString *url, const MethodInfo *method);
-using CertValidateFn   = bool (*)(void *self, void *certData, const MethodInfo *method);
-using CheckDomainFn    = bool (*)(Il2CppString *host, const MethodInfo *method);
+Il2CppString *TryRewriteIl2CppUrl(Il2CppString *urlObj, const char *tag)
+{
+    if (!g_enabledFast.load(std::memory_order_relaxed) || !urlObj)
+        return urlObj;
+    std::string orig = ir::DotNetStringToUtf8((Il2CppObject *)urlObj);
+    std::string rewritten;
+    if (!orig.empty() && RewriteUrlIfMatched(orig, rewritten) && ir::Api().il2cpp_string_new)
+    {
+        Il2CppString *newStr = ir::Api().il2cpp_string_new(rewritten.c_str());
+        if (newStr)
+        {
+            Log("[net_redirect] %s %s -> %s", tag, orig.c_str(), rewritten.c_str());
+            return newStr;
+        }
+    }
+    return urlObj;
+}
 
-SetUrlInstFn   g_origInternalSetUrl = nullptr;
-CertValidateFn g_origValidateCert = nullptr;
-CertValidateFn g_origInlandCertValid = nullptr;
-CheckDomainFn  g_origCheckDomainProtected = nullptr;
+// ---- IL2CPP detour trampolines (trailing MethodInfo* matches Unity x64 ABI) ----
+using SetUrlInstFn      = void (*)(void *self, Il2CppString *url, const MethodInfo *method);
+using UwrGetStrFn       = Il2CppObject *(*)(Il2CppString *url, const MethodInfo *method);
+using UwrCtorStrStrFn   = void (*)(void *self, Il2CppString *url, Il2CppString *verb, const MethodInfo *method);
+using BcIsValidFn       = bool (*)(void *self, void *uri, void *certs, const MethodInfo *method);
+using CertValidateFn    = bool (*)(void *self, void *certData, const MethodInfo *method);
+using CheckDomainFn     = bool (*)(Il2CppString *host, const MethodInfo *method);
+using VerifyRsaStaticFn = bool (*)(Il2CppString *a, Il2CppString *b, Il2CppString *c, const MethodInfo *method);
+using VerifyRsaInstFn   = bool (*)(void *self, Il2CppString *a, Il2CppString *b, Il2CppString *c, const MethodInfo *method);
+using RsaVerifyHashFn   = bool (*)(void *self, void *rgbHash, Il2CppString *str, void *rgbSig, const MethodInfo *method);
+
+SetUrlInstFn      g_origInternalSetUrl = nullptr;
+UwrGetStrFn       g_origUwrGet = nullptr;
+UwrCtorStrStrFn   g_origUwrCtor = nullptr;
+BcIsValidFn       g_origBcIsValid = nullptr;
+CertValidateFn    g_origInlandCertValid = nullptr;
+CheckDomainFn     g_origCheckDomainProtected = nullptr;
+VerifyRsaStaticFn g_origVerifyMd5RsaStatic = nullptr;
+VerifyRsaInstFn   g_origVerifyMd5RsaInst = nullptr;
+RsaVerifyHashFn   g_origRsaVerifyHash = nullptr;
 
 void DetourInternalSetUrl(void *self, Il2CppString *urlObj, const MethodInfo *method)
 {
-    if (g_enabledFast.load(std::memory_order_relaxed) && urlObj)
-    {
-        std::string orig = ir::DotNetStringToUtf8((Il2CppObject *)urlObj);
-        std::string rewritten;
-        if (!orig.empty() && RewriteUrlIfMatched(orig, rewritten))
-        {
-            if (ir::Api().il2cpp_string_new)
-            {
-                Il2CppString *newStr = ir::Api().il2cpp_string_new(rewritten.c_str());
-                if (newStr)
-                {
-                    Log("[net_redirect] UnityWebRequest -> %s", rewritten.c_str());
-                    g_origInternalSetUrl(self, newStr, method);
-                    return;
-                }
-            }
-        }
-    }
-    g_origInternalSetUrl(self, urlObj, method);
+    g_origInternalSetUrl(self, TryRewriteIl2CppUrl(urlObj, "InternalSetUrl"), method);
 }
 
-bool DetourValidateCertificate(void *self, void *certData, const MethodInfo *method)
+Il2CppObject *DetourUwrGet(Il2CppString *urlObj, const MethodInfo *method)
+{
+    return g_origUwrGet(TryRewriteIl2CppUrl(urlObj, "UnityWebRequest.Get"), method);
+}
+
+void DetourUwrCtor(void *self, Il2CppString *urlObj, Il2CppString *verb, const MethodInfo *method)
+{
+    g_origUwrCtor(self, TryRewriteIl2CppUrl(urlObj, "UnityWebRequest.ctor"), verb, method);
+}
+
+bool DetourBcIsValid(void *self, void *uri, void *certs, const MethodInfo *method)
 {
     if (g_enabledFast.load(std::memory_order_relaxed))
-        return true;
-    return g_origValidateCert ? g_origValidateCert(self, certData, method) : true;
+        return certs != nullptr;
+    return g_origBcIsValid ? g_origBcIsValid(self, uri, certs, method) : (certs != nullptr);
 }
 
 bool DetourInlandCertValid(void *self, void *certData, const MethodInfo *method)
@@ -127,6 +213,27 @@ bool DetourCheckDomainProtected(Il2CppString *host, const MethodInfo *method)
     if (g_enabledFast.load(std::memory_order_relaxed))
         return false;
     return g_origCheckDomainProtected ? g_origCheckDomainProtected(host, method) : false;
+}
+
+bool DetourVerifyMd5RsaStatic(Il2CppString *a, Il2CppString *b, Il2CppString *c, const MethodInfo *method)
+{
+    if (g_enabledFast.load(std::memory_order_relaxed))
+        return true;
+    return g_origVerifyMd5RsaStatic ? g_origVerifyMd5RsaStatic(a, b, c, method) : true;
+}
+
+bool DetourVerifyMd5RsaInst(void *self, Il2CppString *a, Il2CppString *b, Il2CppString *c, const MethodInfo *method)
+{
+    if (g_enabledFast.load(std::memory_order_relaxed))
+        return true;
+    return g_origVerifyMd5RsaInst ? g_origVerifyMd5RsaInst(self, a, b, c, method) : true;
+}
+
+bool DetourRsaVerifyHash(void *self, void *rgbHash, Il2CppString *str, void *rgbSig, const MethodInfo *method)
+{
+    if (g_enabledFast.load(std::memory_order_relaxed))
+        return true;
+    return g_origRsaVerifyHash ? g_origRsaVerifyHash(self, rgbHash, str, rgbSig, method) : true;
 }
 
 } // namespace
@@ -159,69 +266,155 @@ bool Init(const AkConfig *cfg)
 
     int count = 0;
 
-    // 1. UnityEngine.Networking.UnityWebRequest::InternalSetUrl (fallback set_url)
-    if (Il2CppClass *uwrCls = ir::FindClass("UnityEngine.Networking.UnityWebRequest"))
+    Il2CppClass *uwrCls = ir::FindClass("UnityEngine.Networking.UnityWebRequest");
+    // 1. UnityWebRequest::InternalSetUrl(string) (fallback set_url(string))
+    if (MethodInfo *mi = FindOverload(uwrCls, "InternalSetUrl", 1, 1, "String"))
     {
-        MethodInfo *miUrl = FindConcreteMethod(uwrCls, "InternalSetUrl", 1);
-        if (!miUrl) miUrl = FindConcreteMethod(uwrCls, "set_url", 1);
-        if (miUrl)
-        {
-            void *addr = ((MethodInfoHeader *)miUrl)->methodPointer;
-            g_origInternalSetUrl = (SetUrlInstFn)ih::Detour(addr, (void *)DetourInternalSetUrl);
-            if (g_origInternalSetUrl)
-            {
-                ++count;
-                Log("[net_redirect] hooked UnityWebRequest::InternalSetUrl @ %p", addr);
-            }
-        }
+        void *addr = ((MethodInfoHeader *)mi)->methodPointer;
+        g_origInternalSetUrl = (SetUrlInstFn)ih::Detour(addr, (void *)DetourInternalSetUrl);
+        if (g_origInternalSetUrl) { ++count; Log("[net_redirect] hooked UnityWebRequest::InternalSetUrl(string) @ %p", addr); }
+        else Log("[net_redirect] skip UnityWebRequest::InternalSetUrl(string) (detour failed @ %p)", addr);
+    }
+    else if (MethodInfo *miFb = FindOverload(uwrCls, "set_url", 1, 1, "String"))
+    {
+        void *addr = ((MethodInfoHeader *)miFb)->methodPointer;
+        g_origInternalSetUrl = (SetUrlInstFn)ih::Detour(addr, (void *)DetourInternalSetUrl);
+        if (g_origInternalSetUrl) { ++count; Log("[net_redirect] hooked UnityWebRequest::set_url(string) @ %p", addr); }
+        else Log("[net_redirect] skip UnityWebRequest::set_url(string) (detour failed @ %p)", addr);
+    }
+    else
+    {
+        Log("[net_redirect] skip UnityWebRequest::InternalSetUrl(string) (not found)");
     }
 
-    // 2. UnityEngine.Networking.CertificateHandler::ValidateCertificate
-    if (Il2CppClass *certCls = ir::FindClass("UnityEngine.Networking.CertificateHandler"))
+    // 2. UnityWebRequest::Get(string) (static)
+    if (MethodInfo *mi = FindOverload(uwrCls, "Get", 1, 0, "String"))
     {
-        MethodInfo *miVal = FindConcreteMethod(certCls, "ValidateCertificate", 1);
-        if (miVal)
-        {
-            void *addr = ((MethodInfoHeader *)miVal)->methodPointer;
-            g_origValidateCert = (CertValidateFn)ih::Detour(addr, (void *)DetourValidateCertificate);
-            if (g_origValidateCert)
-            {
-                ++count;
-                Log("[net_redirect] hooked CertificateHandler::ValidateCertificate @ %p", addr);
-            }
-        }
+        void *addr = ((MethodInfoHeader *)mi)->methodPointer;
+        g_origUwrGet = (UwrGetStrFn)ih::Detour(addr, (void *)DetourUwrGet);
+        if (g_origUwrGet) { ++count; Log("[net_redirect] hooked UnityWebRequest::Get(string) @ %p", addr); }
+        else Log("[net_redirect] skip UnityWebRequest::Get(string) (detour failed @ %p)", addr);
+    }
+    else
+    {
+        Log("[net_redirect] skip UnityWebRequest::Get(string) (not found)");
     }
 
-    // 3. Torappu.Network.Certificate.TorappuInlandCertValidator::CheckIfCertValid
+    // 3. UnityWebRequest::.ctor(string, string) (instance)
+    if (MethodInfo *mi = FindOverload(uwrCls, ".ctor", 2, 1, "String", "String"))
+    {
+        void *addr = ((MethodInfoHeader *)mi)->methodPointer;
+        g_origUwrCtor = (UwrCtorStrStrFn)ih::Detour(addr, (void *)DetourUwrCtor);
+        if (g_origUwrCtor) { ++count; Log("[net_redirect] hooked UnityWebRequest::.ctor(string,string) @ %p", addr); }
+        else Log("[net_redirect] skip UnityWebRequest::.ctor(string,string) (detour failed @ %p)", addr);
+    }
+    else
+    {
+        Log("[net_redirect] skip UnityWebRequest::.ctor(string,string) (not found)");
+    }
+
+    Il2CppClass *factoryCls = ir::FindClass("Torappu.Network.Certificate.CertificateHandlerFactory");
+    // 4. CertificateHandlerFactory.BouncyCastleCertVerifyer::IsValid(Uri, X509CertificateStructure[])
+    if (Il2CppClass *bcCls = FindNestedClass(factoryCls, "BouncyCastleCertVerifyer"))
+    {
+        if (MethodInfo *mi = FindOverload(bcCls, "IsValid", 2, 1, "Uri", nullptr))
+        {
+            void *addr = ((MethodInfoHeader *)mi)->methodPointer;
+            g_origBcIsValid = (BcIsValidFn)ih::Detour(addr, (void *)DetourBcIsValid);
+            if (g_origBcIsValid) { ++count; Log("[net_redirect] hooked BouncyCastleCertVerifyer::IsValid @ %p", addr); }
+            else Log("[net_redirect] skip BouncyCastleCertVerifyer::IsValid (detour failed @ %p)", addr);
+        }
+        else
+        {
+            Log("[net_redirect] skip BouncyCastleCertVerifyer::IsValid (method not found)");
+        }
+    }
+    else
+    {
+        Log("[net_redirect] skip BouncyCastleCertVerifyer::IsValid (nested class not found)");
+    }
+
+    // 5. Torappu.Network.Certificate.TorappuInlandCertValidator::CheckIfCertValid
     if (Il2CppClass *inlandCls = ir::FindClass("Torappu.Network.Certificate.TorappuInlandCertValidator"))
     {
-        MethodInfo *miCheck = FindConcreteMethod(inlandCls, "CheckIfCertValid", 1);
-        if (miCheck)
+        if (MethodInfo *mi = FindOverload(inlandCls, "CheckIfCertValid", 1, 1))
         {
-            void *addr = ((MethodInfoHeader *)miCheck)->methodPointer;
+            void *addr = ((MethodInfoHeader *)mi)->methodPointer;
             g_origInlandCertValid = (CertValidateFn)ih::Detour(addr, (void *)DetourInlandCertValid);
-            if (g_origInlandCertValid)
-            {
-                ++count;
-                Log("[net_redirect] hooked TorappuInlandCertValidator::CheckIfCertValid @ %p", addr);
-            }
+            if (g_origInlandCertValid) { ++count; Log("[net_redirect] hooked TorappuInlandCertValidator::CheckIfCertValid @ %p", addr); }
+            else Log("[net_redirect] skip TorappuInlandCertValidator::CheckIfCertValid (detour failed @ %p)", addr);
+        }
+        else
+        {
+            Log("[net_redirect] skip TorappuInlandCertValidator::CheckIfCertValid (not found)");
         }
     }
-
-    // 4. Torappu.Network.Certificate.CertificateHandlerFactory::CheckDomainProtected
-    if (Il2CppClass *factoryCls = ir::FindClass("Torappu.Network.Certificate.CertificateHandlerFactory"))
+    else
     {
-        MethodInfo *miDom = FindConcreteMethod(factoryCls, "CheckDomainProtected", 1);
-        if (miDom)
+        Log("[net_redirect] skip TorappuInlandCertValidator::CheckIfCertValid (class not found)");
+    }
+
+    // 6. Torappu.Network.Certificate.CertificateHandlerFactory::CheckDomainProtected
+    if (MethodInfo *mi = FindOverload(factoryCls, "CheckDomainProtected", 1, -1))
+    {
+        void *addr = ((MethodInfoHeader *)mi)->methodPointer;
+        g_origCheckDomainProtected = (CheckDomainFn)ih::Detour(addr, (void *)DetourCheckDomainProtected);
+        if (g_origCheckDomainProtected) { ++count; Log("[net_redirect] hooked CertificateHandlerFactory::CheckDomainProtected @ %p", addr); }
+        else Log("[net_redirect] skip CertificateHandlerFactory::CheckDomainProtected (detour failed @ %p)", addr);
+    }
+    else
+    {
+        Log("[net_redirect] skip CertificateHandlerFactory::CheckDomainProtected (not found)");
+    }
+
+    // 7. Torappu.CryptUtils::VerifySignMD5RSA(string, string, string)
+    if (Il2CppClass *cryptCls = ir::FindClass("Torappu.CryptUtils"))
+    {
+        if (MethodInfo *mi = FindOverload(cryptCls, "VerifySignMD5RSA", 3, -1, "String", "String"))
         {
-            void *addr = ((MethodInfoHeader *)miDom)->methodPointer;
-            g_origCheckDomainProtected = (CheckDomainFn)ih::Detour(addr, (void *)DetourCheckDomainProtected);
-            if (g_origCheckDomainProtected)
+            void *addr = ((MethodInfoHeader *)mi)->methodPointer;
+            bool isInst = ir::Api().il2cpp_method_is_instance && ir::Api().il2cpp_method_is_instance(mi);
+            if (isInst)
             {
-                ++count;
-                Log("[net_redirect] hooked CertificateHandlerFactory::CheckDomainProtected @ %p", addr);
+                g_origVerifyMd5RsaInst = (VerifyRsaInstFn)ih::Detour(addr, (void *)DetourVerifyMd5RsaInst);
+                if (g_origVerifyMd5RsaInst) { ++count; Log("[net_redirect] hooked CryptUtils::VerifySignMD5RSA(inst) @ %p", addr); }
+                else Log("[net_redirect] skip CryptUtils::VerifySignMD5RSA(inst) (detour failed @ %p)", addr);
+            }
+            else
+            {
+                g_origVerifyMd5RsaStatic = (VerifyRsaStaticFn)ih::Detour(addr, (void *)DetourVerifyMd5RsaStatic);
+                if (g_origVerifyMd5RsaStatic) { ++count; Log("[net_redirect] hooked CryptUtils::VerifySignMD5RSA(static) @ %p", addr); }
+                else Log("[net_redirect] skip CryptUtils::VerifySignMD5RSA(static) (detour failed @ %p)", addr);
             }
         }
+        else
+        {
+            Log("[net_redirect] skip CryptUtils::VerifySignMD5RSA (not found)");
+        }
+    }
+    else
+    {
+        Log("[net_redirect] skip CryptUtils::VerifySignMD5RSA (class not found)");
+    }
+
+    // 8. System.Security.Cryptography.RSACryptoServiceProvider::VerifyHash(byte[], string, byte[])
+    if (Il2CppClass *rsaCls = ir::FindClass("System.Security.Cryptography.RSACryptoServiceProvider"))
+    {
+        if (MethodInfo *mi = FindOverload(rsaCls, "VerifyHash", 3, 1, nullptr, "String"))
+        {
+            void *addr = ((MethodInfoHeader *)mi)->methodPointer;
+            g_origRsaVerifyHash = (RsaVerifyHashFn)ih::Detour(addr, (void *)DetourRsaVerifyHash);
+            if (g_origRsaVerifyHash) { ++count; Log("[net_redirect] hooked RSACryptoServiceProvider::VerifyHash @ %p", addr); }
+            else Log("[net_redirect] skip RSACryptoServiceProvider::VerifyHash (detour failed @ %p)", addr);
+        }
+        else
+        {
+            Log("[net_redirect] skip RSACryptoServiceProvider::VerifyHash (not found)");
+        }
+    }
+    else
+    {
+        Log("[net_redirect] skip RSACryptoServiceProvider::VerifyHash (class not found)");
     }
 
     {
@@ -232,7 +425,7 @@ bool Init(const AkConfig *cfg)
             g_status.last_error = "No Wave 2 IL2CPP hooks installed";
         else
             g_status.last_error.clear();
-        Log("[net_redirect] Wave 2 initialized (%d/4 IL2CPP hook(s) active, target=%s)",
+        Log("[net_redirect] Wave 2 initialized (%d/8 IL2CPP hook(s) active, target=%s)",
             count, g_status.server_url.c_str());
     }
     return count > 0;
@@ -244,9 +437,14 @@ void Shutdown()
     std::lock_guard<std::mutex> lk(g_mu);
     // Individual detours are restored centrally by il2cpp::hook::RemoveAllDetours()
     g_origInternalSetUrl = nullptr;
-    g_origValidateCert = nullptr;
+    g_origUwrGet = nullptr;
+    g_origUwrCtor = nullptr;
+    g_origBcIsValid = nullptr;
     g_origInlandCertValid = nullptr;
     g_origCheckDomainProtected = nullptr;
+    g_origVerifyMd5RsaStatic = nullptr;
+    g_origVerifyMd5RsaInst = nullptr;
+    g_origRsaVerifyHash = nullptr;
     g_status.hooks_installed = false;
     g_status.hook_count = 0;
     g_status.enabled = false;
@@ -282,25 +480,20 @@ bool RewriteUrlIfMatched(const std::string &url, std::string &outUrl)
     if (!g_status.enabled || g_status.server_url.empty())
         return false;
 
-    size_t hostStart = 0, pathStart = 0;
-    if (!ExtractSchemeHostPort(url, hostStart, pathStart))
+    std::string host, suffix;
+    if (!ExtractHttpHostAndSuffix(url, host, suffix))
         return false;
 
-    std::string hostPort = url.substr(hostStart, pathStart - hostStart);
-    std::string host = hostPort;
-    size_t colon = host.find(':');
-    if (colon != std::string::npos) host.resize(colon);
-    std::transform(host.begin(), host.end(), host.begin(),
-                   [](unsigned char c) { return (char)std::tolower(c); });
-
-    bool matched = false;
-    for (const auto &h : TargetHosts())
+    // Never redirect loopback traffic or AntiCheatExpert endpoints
+    if (host == "127.0.0.1" || host == "localhost" || host == "::1" ||
+        host == "[::1]" || host == "0.0.0.0" ||
+        host == "anticheatexpert.com" ||
+        EndsWith(host, ".anticheatexpert.com") ||
+        EndsWith(host, ".ace.qq.com"))
     {
-        if (host == h) { matched = true; break; }
+        return false;
     }
-    if (!matched) return false;
 
-    std::string suffix = (pathStart < url.size()) ? url.substr(pathStart) : "";
     outUrl = g_status.server_url + suffix;
     ++g_status.redirected_count;
     g_status.last_original_url = url;

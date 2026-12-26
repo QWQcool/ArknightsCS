@@ -183,8 +183,9 @@ static LONG CALLBACK VectoredHandler(EXCEPTION_POINTERS *ep)
             Log("[guard] 已忽略已知噪声：ArknightsBase+0x1D6512E 写 NULL（游戏自处理的每帧异常）");
         return EXCEPTION_CONTINUE_SEARCH;   // 直接放行，不写 crash log、不占名额
     }
-    // 只关心"致命"的那几类。C++ 异常（0xE06D7363）托管侧会自己处理，
-    // 但落到这里说明已经在 native 边界上炸了 —— 值得记一笔。
+    // 只关心"致命"的那几类。已处理的 first-chance C++ 异常（0xE06D7363）在
+    // 游戏/SDK/IL2CPP 启动期很常见，不应抢占 crash log 名额；真正未处理的
+    // 异常仍会落入 UnhandledFilter (UEF) 写盘。
     switch (r->ExceptionCode)
     {
     case EXCEPTION_ACCESS_VIOLATION:
@@ -192,7 +193,6 @@ static LONG CALLBACK VectoredHandler(EXCEPTION_POINTERS *ep)
     case EXCEPTION_STACK_OVERFLOW:
     case EXCEPTION_INT_DIVIDE_BY_ZERO:
     case EXCEPTION_PRIV_INSTRUCTION:
-    case 0xE06D7363:
         WriteCrashDump("VEH",
                        r->ExceptionCode,
                        r->ExceptionAddress,
