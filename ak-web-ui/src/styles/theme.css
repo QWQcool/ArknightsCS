@@ -1,0 +1,511 @@
+@import "tailwindcss";
+
+@custom-variant endfield (&:where([data-theme="endfield-light"], [data-theme="endfield-light"] *));
+
+/* ==========================================================================
+   RHODES ISLAND PRTS DARK (Default) & ARKNIGHTS: ENDFIELD COLD-WHITE THEME
+   100% Offline Architectural Industrial Design System — Zero External URLs
+   ========================================================================== */
+
+:root,
+[data-theme="prts-dark"] {
+  color-scheme: dark;
+
+  --font-sans: "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", system-ui, -apple-system, sans-serif;
+  --font-mono: "Cascadia Code", "JetBrains Mono", "Fira Code", Consolas, "Courier New", monospace;
+
+  /* Core Architectural Surfaces (90% Monochrome Restraint) */
+  --bg-canvas: #090a0d;
+  --bg-rail: #0d0f14;
+  --bg-panel: #111318;
+  --bg-elevated: #171a21;
+  --bg-hover: #1f242e;
+  --bg-inset: #0a0c10;
+  --bg-overlay: rgba(6, 7, 10, 0.78);
+
+  /* Razor 1px Hairline Borders */
+  --border-subtle: #1c2029;
+  --border-default: #252a35;
+  --border-strong: #384050;
+
+  /* Typography Hierarchy */
+  --text-primary: #f3f5f8;
+  --text-secondary: #b4bcc9;
+  --text-muted: #808998;
+  --text-dim: #555e6e;
+
+  /* Focal Signals — Rhodes Caution Yellow + PRTS Ice Cyan */
+  --accent-yellow: #ffe600;
+  --accent-yellow-dim: #f5d000;
+  --accent-yellow-soft: rgba(255, 230, 0, 0.11);
+  --accent-yellow-border: rgba(255, 230, 0, 0.42);
+  --accent-yellow-ink: #090a0d;
+
+  --accent-cyan: #18b8e8;
+  --accent-cyan-soft: rgba(24, 184, 232, 0.12);
+  --accent-cyan-border: rgba(24, 184, 232, 0.4);
+
+  --accent-emerald: #19c37d;
+  --accent-emerald-soft: rgba(25, 195, 125, 0.12);
+  --accent-emerald-border: rgba(25, 195, 125, 0.38);
+
+  --accent-crimson: #e53945;
+  --accent-crimson-soft: rgba(229, 57, 69, 0.13);
+  --accent-crimson-border: rgba(229, 57, 69, 0.44);
+
+  --accent-amber: #f59e0b;
+  --accent-amber-soft: rgba(245, 158, 11, 0.12);
+  --accent-amber-border: rgba(245, 158, 11, 0.4);
+
+  /* Operator Rarity Rails */
+  --rarity-6-start: #ff7a18;
+  --rarity-6-end: #ffd24c;
+  --rarity-5: #f5c518;
+  --rarity-npc: #e53945;
+  --rarity-reserve: #18b8e8;
+
+  /* Semantic Active & Inverted States */
+  --active-bg: #181c24;
+  --active-text: #f3f5f8;
+  --active-sub: #ffe600;
+  --active-bar: #ffe600;
+
+  --cta-bg: #ffe600;
+  --cta-hover: #f5d000;
+  --cta-text: #090a0d;
+
+  --inverted-bg: #f3f5f8;
+  --inverted-text: #090a0d;
+
+  /* Backdrop Texture & Shadow */
+  --dot-grid-color: rgba(255, 255, 255, 0.045);
+  --panel-shadow: 0 1px 0 rgba(255, 255, 255, 0.025) inset;
+  --reticle-color: rgba(255, 230, 0, 0.55);
+
+  /* Tactical Workbench / Map Canvas Tokens (Dark) */
+  --canvas-bg: #080a0e;
+  --canvas-grid: rgba(148, 163, 184, 0.09);
+  --tile-road-bg: #181c25;
+  --tile-road-border: #2a3140;
+  --tile-wall-bg: #2c3445;
+  --tile-wall-top: #3c465c;
+  --tile-wall-shadow: #12161f;
+  --tile-forbidden-bg: #11141b;
+  --tile-forbidden-stripe: rgba(148, 163, 184, 0.16);
+  --tile-start-bg: #45141b;
+  --tile-start-border: #e53945;
+  --tile-end-bg: #0f3244;
+  --tile-end-border: #18b8e8;
+  --tile-hole-bg: #050608;
+  --tile-healing-bg: #103226;
+  --tile-healing-border: #19c37d;
+  --tile-gazebo-bg: #3b2b10;
+  --tile-gazebo-border: #f59e0b;
+  --tile-fence-bg: #252834;
+}
+
+[data-theme="endfield-light"] {
+  color-scheme: light;
+
+  /* Arknights: Endfield Cold-White Industrial Paper */
+  --bg-canvas: #eceef2;
+  --bg-rail: #f5f6f8;
+  --bg-panel: #ffffff;
+  --bg-elevated: #f5f6f8;
+  --bg-hover: #e5e8ef;
+  --bg-inset: #e3e7ee;
+  --bg-overlay: rgba(14, 17, 22, 0.52);
+
+  /* Crisp Architectural Hairlines */
+  --border-subtle: #e2e6ed;
+  --border-default: #cfd5df;
+  --border-strong: #adb6c5;
+
+  /* High-Contrast Obsidian Ink */
+  --text-primary: #0e1116;
+  --text-secondary: #37404e;
+  --text-muted: #5a6473;
+  --text-dim: #838e9e;
+
+  /* Endfield Caution Yellow + Cold Steel Cyan */
+  --accent-yellow: #ffe600;
+  --accent-yellow-dim: #e5cc00;
+  --accent-yellow-soft: rgba(245, 208, 0, 0.22);
+  --accent-yellow-border: rgba(180, 148, 0, 0.55);
+  --accent-yellow-ink: #0e1116;
+
+  --accent-cyan: #0284c7;
+  --accent-cyan-soft: rgba(2, 132, 199, 0.1);
+  --accent-cyan-border: rgba(2, 132, 199, 0.36);
+
+  --accent-emerald: #0d9460;
+  --accent-emerald-soft: rgba(13, 148, 96, 0.1);
+  --accent-emerald-border: rgba(13, 148, 96, 0.35);
+
+  --accent-crimson: #d92638;
+  --accent-crimson-soft: rgba(217, 38, 56, 0.1);
+  --accent-crimson-border: rgba(217, 38, 56, 0.38);
+
+  --accent-amber: #c97704;
+  --accent-amber-soft: rgba(201, 119, 4, 0.12);
+  --accent-amber-border: rgba(201, 119, 4, 0.38);
+
+  /* Operator Rarity Rails */
+  --rarity-6-start: #ea580c;
+  --rarity-6-end: #f59e0b;
+  --rarity-5: #d99a00;
+  --rarity-npc: #d92638;
+  --rarity-reserve: #0284c7;
+
+  /* Iconic Endfield Active Look: Stark Obsidian Black + White Text + Yellow Bar */
+  --active-bg: #0e1116;
+  --active-text: #ffffff;
+  --active-sub: #ffe600;
+  --active-bar: #ffe600;
+
+  --cta-bg: #0e1116;
+  --cta-hover: #212733;
+  --cta-text: #ffffff;
+
+  --inverted-bg: #0e1116;
+  --inverted-text: #ffffff;
+
+  /* Backdrop Texture & Shadow */
+  --dot-grid-color: rgba(14, 17, 22, 0.075);
+  --panel-shadow: 0 1px 2px rgba(14, 17, 22, 0.04);
+  --reticle-color: rgba(14, 17, 22, 0.45);
+
+  /* Tactical Workbench / Map Canvas Tokens (Light Industrial) */
+  --canvas-bg: #dfe3eb;
+  --canvas-grid: rgba(14, 17, 22, 0.08);
+  --tile-road-bg: #f4f6f9;
+  --tile-road-border: #c5ccd8;
+  --tile-wall-bg: #aeb7c6;
+  --tile-wall-top: #cbd2de;
+  --tile-wall-shadow: #7a8599;
+  --tile-forbidden-bg: #d4dae4;
+  --tile-forbidden-stripe: rgba(14, 17, 22, 0.14);
+  --tile-start-bg: #fbd5d8;
+  --tile-start-border: #d92638;
+  --tile-end-bg: #cde9f8;
+  --tile-end-border: #0284c7;
+  --tile-hole-bg: #242a35;
+  --tile-healing-bg: #cef3e2;
+  --tile-healing-border: #0d9460;
+  --tile-gazebo-bg: #fae9c3;
+  --tile-gazebo-border: #c97704;
+  --tile-fence-bg: #cfd5df;
+}
+
+/* ==========================================================================
+   Base Document Styles (Layered so Tailwind v4 @layer utilities always win)
+   ========================================================================== */
+
+@layer base {
+  *,
+  *::before,
+  *::after {
+    box-sizing: border-box;
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    padding: 0;
+  }
+
+  body {
+    font-family: var(--font-sans);
+    font-size: 13px;
+    line-height: 1.5;
+    color: var(--text-primary);
+    background-color: var(--bg-canvas);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    overflow: hidden;
+  }
+
+  button,
+  input,
+  select,
+  textarea {
+    font-family: inherit;
+    color: inherit;
+  }
+
+  code,
+  pre {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+/* ==========================================================================
+   Architectural Signature Components & Form Controls (Layered)
+   ========================================================================== */
+
+@layer components {
+  .ak-mono {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .ak-dot-grid {
+    background-color: var(--bg-canvas);
+    background-image: radial-gradient(var(--dot-grid-color) 1px, transparent 0);
+    background-size: 22px 22px;
+  }
+
+  .ak-chamfer {
+    clip-path: polygon(0 0, calc(100% - 10px) 0, 100% 10px, 100% 100%, 0 100%);
+  }
+
+  .ak-chamfer-sm {
+    clip-path: polygon(0 0, calc(100% - 6px) 0, 100% 6px, 100% 100%, 0 100%);
+  }
+
+  .ak-chamfer-both {
+    clip-path: polygon(0 0, calc(100% - 10px) 0, 100% 10px, 100% 100%, 10px 100%, 0 calc(100% - 10px));
+  }
+
+  .ak-panel {
+    background-color: var(--bg-panel);
+    border: 1px solid var(--border-default);
+    border-radius: 2px;
+    box-shadow: var(--panel-shadow);
+  }
+
+  .ak-reticle {
+    position: relative;
+  }
+
+  .ak-reticle::before,
+  .ak-reticle::after {
+    content: "";
+    position: absolute;
+    width: 9px;
+    height: 9px;
+    pointer-events: none;
+    z-index: 2;
+  }
+
+  .ak-reticle::before {
+    top: -1px;
+    left: -1px;
+    border-top: 2px solid var(--reticle-color);
+    border-left: 2px solid var(--reticle-color);
+  }
+
+  .ak-reticle::after {
+    right: -1px;
+    bottom: -1px;
+    border-right: 2px solid var(--reticle-color);
+    border-bottom: 2px solid var(--reticle-color);
+  }
+
+  .ak-hazard-bar {
+    height: 3px;
+    background: repeating-linear-gradient(
+      -45deg,
+      var(--accent-yellow) 0px,
+      var(--accent-yellow) 6px,
+      transparent 6px,
+      transparent 12px
+    );
+  }
+
+  .ak-hazard-subtle {
+    background-image: repeating-linear-gradient(
+      -45deg,
+      var(--tile-forbidden-stripe) 0px,
+      var(--tile-forbidden-stripe) 4px,
+      transparent 4px,
+      transparent 9px
+    );
+  }
+
+  /* Rarity Rails for Operator Cards */
+  .ak-rarity-rail-6 {
+    background: linear-gradient(180deg, var(--rarity-6-start), var(--rarity-6-end));
+  }
+
+  .ak-rarity-rail-5 {
+    background-color: var(--rarity-5);
+  }
+
+  .ak-rarity-rail-npc {
+    background-color: var(--rarity-npc);
+  }
+
+  .ak-rarity-rail-reserve {
+    background-color: var(--rarity-reserve);
+  }
+
+  /* Form Controls & Industrial Sliders */
+  .ak-input,
+  .ak-select,
+  .ak-textarea {
+    width: 100%;
+    background-color: var(--bg-elevated);
+    border: 1px solid var(--border-default);
+    border-radius: 2px;
+    color: var(--text-primary);
+    font-size: 13px;
+    transition: border-color 120ms ease, background-color 120ms ease;
+  }
+
+  .ak-input,
+  .ak-select {
+    height: 32px;
+    padding: 0 10px;
+  }
+
+  .ak-input-sm,
+  .ak-select-sm {
+    height: 28px;
+    padding: 0 8px;
+    font-size: 12px;
+  }
+
+  .ak-select {
+    padding-right: 24px;
+    cursor: pointer;
+  }
+
+  .ak-textarea {
+    padding: 8px 10px;
+    resize: vertical;
+    line-height: 1.5;
+  }
+
+  .ak-input::placeholder,
+  .ak-textarea::placeholder {
+    color: var(--text-dim);
+  }
+
+  .ak-input:hover:not(:disabled),
+  .ak-select:hover:not(:disabled),
+  .ak-textarea:hover:not(:disabled) {
+    border-color: var(--border-strong);
+  }
+
+  .ak-input:focus,
+  .ak-select:focus,
+  .ak-textarea:focus {
+    outline: none;
+    border-color: var(--accent-cyan);
+    background-color: var(--bg-panel);
+  }
+
+  .ak-input:disabled,
+  .ak-select:disabled,
+  .ak-textarea:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
+  /* Sharp Industrial Range Slider */
+  input[type="range"].ak-slider {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 100%;
+    height: 4px;
+    background: var(--border-default);
+    border-radius: 0;
+    outline: none;
+    cursor: pointer;
+  }
+
+  input[type="range"].ak-slider::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 12px;
+    height: 18px;
+    background: var(--accent-yellow);
+    border: 1px solid var(--bg-canvas);
+    border-radius: 1px;
+    cursor: pointer;
+    transition: transform 100ms ease, background-color 100ms ease;
+  }
+
+  [data-theme="endfield-light"] input[type="range"].ak-slider::-webkit-slider-thumb {
+    background: #0e1116;
+    border: 1px solid var(--accent-yellow);
+  }
+
+  input[type="range"].ak-slider::-webkit-slider-thumb:hover {
+    transform: scaleY(1.1);
+  }
+
+  input[type="range"].ak-slider::-moz-range-thumb {
+    width: 12px;
+    height: 18px;
+    background: var(--accent-yellow);
+    border: 1px solid var(--bg-canvas);
+    border-radius: 1px;
+    cursor: pointer;
+  }
+
+  [data-theme="endfield-light"] input[type="range"].ak-slider::-moz-range-thumb {
+    background: #0e1116;
+    border: 1px solid var(--accent-yellow);
+  }
+
+  /* Thin Technical Scrollbars */
+  .ak-scroll {
+    scrollbar-width: thin;
+    scrollbar-color: var(--border-strong) transparent;
+  }
+
+  .ak-scroll::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+
+  .ak-scroll::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  .ak-scroll::-webkit-scrollbar-thumb {
+    background: var(--border-default);
+    border-radius: 1px;
+  }
+
+  .ak-scroll::-webkit-scrollbar-thumb:hover {
+    background: var(--border-strong);
+  }
+
+  .ak-toast-enter {
+    animation: ak-toast-in 180ms cubic-bezier(0.2, 0.8, 0.2, 1) forwards;
+  }
+
+  .ak-pulse-dot {
+    animation: ak-pulse-dot 2.2s ease-in-out infinite;
+  }
+}
+
+/* ==========================================================================
+   Keyframes
+   ========================================================================== */
+
+@keyframes ak-toast-in {
+  from {
+    opacity: 0;
+    transform: translateX(16px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes ak-pulse-dot {
+  0%, 100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
+}

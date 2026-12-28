@@ -41,3 +41,6 @@ tools/
 *.exp
 !ak-native/build/ak_bootstrap.dll
 !ak-native/build/ak_mod.dll
+
+# Web GM frontend dependencies
+ak-web-ui/node_modules/

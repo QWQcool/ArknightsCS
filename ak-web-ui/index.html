@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="prts-dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>RHODES ISLAND // ArknightsCS PRTS Console</title>
+  <link rel="icon" href="data:," />
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem("ak_webgm_theme");
+        if (saved === "prts-dark" || saved === "endfield-light") {
+          document.documentElement.setAttribute("data-theme", saved);
+        }
+      } catch (e) {}
+    })();
+  </script>
+</head>
+<body>
+  <div id="root"></div>
+  <script type="module" src="/src/main.tsx"></script>
+</body>
+</html>

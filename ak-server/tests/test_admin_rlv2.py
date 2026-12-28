@@ -147,7 +147,14 @@ def test_web_gm_static_assets_and_offline_guarantee():
                 )
         assert aclient.get("/js/not_a_js_file.txt").status_code in (400, 404)
 
-        # Ensure 100% offline: zero external http(s) CDN links or xmlns refs in Web GM files
+        # Ensure 100% offline: zero external http(s) CDN links or xmlns refs in Web GM files.
+        # In js/vendor.js ONLY, permit React 19 DOM's own inert W3C namespace URIs, SVG xlink
+        # attribute mapping, and non-fetching react.dev error doc prefix.
+        vendor_allowed_re = re.compile(
+            r"http://www\.w3\.org/(?:1999/xhtml|2000/svg|1998/Math/MathML|1999/xlink|XML/1998/namespace)"
+            r"|https://react\.dev/errors/"
+            r'|(?:"xmlnsXlink","xmlns:xlink")'
+        )
         scan_files = [
             p
             for p in WEB_GM_DIR.rglob("*")
@@ -156,8 +163,9 @@ def test_web_gm_static_assets_and_offline_guarantee():
         assert scan_files
         for asset_path in scan_files:
             text = asset_path.read_text(encoding="utf-8")
-            rel = asset_path.relative_to(WEB_GM_DIR)
-            assert not re.search(r"https?://|xmlns", text), (
+            rel = asset_path.relative_to(WEB_GM_DIR).as_posix()
+            scanned = vendor_allowed_re.sub("", text) if rel == "js/vendor.js" else text
+            assert not re.search(r"https?://|xmlns", scanned), (
                 f"External URL or xmlns found in {rel}"
             )
 

@@ -8,7 +8,7 @@
 ![Platform](https://img.shields.io/badge/Platform-Windows%20PC%20(x64)-0ea5e9)
 ![Python](https://img.shields.io/badge/Python-3.12-3b82f6)
 ![Native](https://img.shields.io/badge/C%2B%2B20-Zig%200.17%20Dual--DLL-f59e0b)
-![Web%20GM](https://img.shields.io/badge/Web%20GM-100%25%20Offline%20ES%20Modules-10b981)
+![Web%20GM](https://img.shields.io/badge/Web%20GM-React%2019%20%7C%20100%25%20Offline-10b981)
 ![Symbols](https://img.shields.io/badge/IL2CPP%20Symbols-136%2F136%20Verified-a78bfa)
 
 [实机画面](#实机画面展示) · [系统架构](#系统架构一览) · [目录结构](#目录结构) · [核心特性](#核心特性) · [快速上手](#快速上手windows-pc) · [数据同步与自检](#数据同步与全量自检)
@@ -21,15 +21,15 @@
 
 ## 实机画面展示
 
-> 以下截图均来自本地真实运行的 **ArknightsCS 罗德岛 PRTS 战术终端风离线 Web GM 控制台**（`127.0.0.1:8444`，使用临时合成演示存档 `demo_doctor` 截取，100% 离线零 CDN）。
+> 以下截图均来自本地真实运行的 **ArknightsCS 离线 Web GM 控制台**（`127.0.0.1:8444`，基于 **React 19 + TypeScript + Tailwind CSS v4** 重构，支持 **罗德岛 PRTS 暗黑 / 明日方舟终末地冷白工业** 一键双主题切换、`Ctrl+K` 全局快捷指令面板与 16 个顶层直达工作台，使用临时合成演示存档 `demo_doctor` 截取，100% 离线零 CDN）。
 
-### 特色展示：S5 可视化关卡制作器 & 2D 波次预览
+### 特色展示：S5 三栏可视化关卡制作器 & 2D 波次预览（PRTS 暗黑主题）
 
 ![S5 可视化关卡制作器实机截图](docs/images/showcase-s5-level-editor.png)
 
-*9 类地形画笔、多路线 SVG 叠加、时间轴 2D 出怪实时预览、官服 `level_*.json` 导入二创、一键挂载实机载体关（由 `ak_mod.dll` 调用官方真引擎 `LevelUtils::LoadLevel` 热注入）以及清洁室 `arksim-v2` 模拟器双向互导。*
+*三栏战术工作台（左侧 9 类地形画笔 Dock + 中央 2D 网格画布/多路线 SVG 叠加/时间轴出怪预览播放器 + 右侧路线/波次/实机与模拟器检查器），支持官服 `level_*.json` 导入二创、一键挂载实机载体关（由 `ak_mod.dll` 调用官方真引擎 `LevelUtils::LoadLevel` 热注入）以及清洁室 `arksim-v2` 模拟器双向互导。*
 
-### 更多实机画面
+### 更多核心工作台画面（PRTS 暗黑主题）
 
 <table>
   <tr>
@@ -38,14 +38,14 @@
       <br />
       <strong>S2 肉鸽可视化地图编辑器 &amp; 节点检查器</strong>
       <br />
-      <sub>拖拽网格节点、SVG 有向连线、分层拓扑编辑、3 套可玩启动包与 20 节点四分支科技树</sub>
+      <sub>拖拽网格节点、SVG 有向箭头、分层拓扑编辑、3 套可玩启动包与 20 节点四分支科技树</sub>
     </td>
     <td width="50%" align="center">
       <img src="docs/images/showcase-s3-story-workshop.png" alt="S3 原创剧情事件工坊" />
       <br />
-      <strong>S3 原创剧情事件工坊 (.akstory.json)</strong>
+      <strong>S3 三栏原创剧情事件工坊 &amp; 实机终端预览</strong>
       <br />
-      <sub>多分支场景与选项编辑、<code>{{captain}}</code>/<code>{{gold}}</code> 等动态变量实时替换与 8 类效果结算</sub>
+      <sub>左侧场景目录 + 中央脚本/选项编辑 + 右侧实时 PRTS 不期而遇终端预览（支持 <code>{{captain}}</code>/<code>{{gold}}</code> 变量替换与 8 类效果）</sub>
     </td>
   </tr>
   <tr>
@@ -54,17 +54,23 @@
       <br />
       <strong>M4 局内 IL2CPP 战斗修改器</strong>
       <br />
-      <sub>19 项局内实时开关 + 伤害/倍速滑条，经非阻塞 WinHTTP 线程与游戏内 <code>ak_mod.dll</code> 双向联动</sub>
+      <sub>4 套一键预设 + 4 大语义分组 19 项局内实时开关 + 步进伤害/倍速滑条与 <code>F6–F10</code> 热键面板，与游戏内 <code>ak_mod.dll</code> 毫秒级双向联动</sub>
     </td>
     <td width="50%" align="center">
       <img src="docs/images/showcase-special-ops.png" alt="30 名限定特殊干员一键入队" />
       <br />
-      <strong>30 名限定特殊干员一键精二入队</strong>
+      <strong>30 名限定特殊干员档案墙（8 职业图标 / 稀有度色条）</strong>
       <br />
-      <sub>覆盖 6★/5★ 肉鸽精英（Touch / Sharp / 暮落等）与高危 NPC（暴躁铁皮），缺失精二立绘自动启用阿米娅回退</sub>
+      <sub>覆盖 6★/5★ 肉鸽精英（Touch / Sharp / 暮落等）与高危 NPC（暴躁铁皮），一键 0 希望免费精二空降肉鸽队，缺失精二立绘自动启用阿米娅回退</sub>
     </td>
   </tr>
 </table>
+
+### 双主题切换：明日方舟终末地冷白工业主题（`endfield-light`）
+
+![终末地冷白工业主题指挥总览实机截图](docs/images/showcase-endfield-light.png)
+
+*右上角一键在 **罗德岛 PRTS 暗黑** 与 **终末地冷白工业** 双主题之间无刷新切换——纯白结构化卡片、黑曜石反白激活态与警戒黄饰条，实时呈现当前肉鸽态势、一键快捷 GM 指令与 `conf/config.json` 热重载配置。*
 
 > **补充说明**：游戏客户端内的 DX11 中文 ImGui 菜单（`Insert`）与 `F6` 实时 DPS 浮窗实机画面暂未在无头环境抓取，可在本地启动 `Arknights.exe` 实机联调时截图补充至 `docs/images/ingame-*.png`。
 
@@ -83,7 +89,7 @@ flowchart LR
   subgraph Server["ak-server 自主维护后端"]
     GameSrv["主游戏服 :8443 (协议 / 六期肉鸽 / 拒绝 admin)"]
     AdminSrv["隔离管理端 :8444 (Admin API / Studio S1-S5)"]
-    WebGM["离线 Web GM (ES Modules 零 CDN)"]
+    WebGM["离线 Web GM (React 19 + TS 零 CDN 打包)"]
   end
 
   subgraph Storage["本地数据与外部联动"]
@@ -114,10 +120,14 @@ ArknightsCS/
 │   │   ├── bp/                        # 主业务蓝图、六期肉鸽 (bp_rlv2.py + r*.py)、B 服与支付路由
 │   │   ├── admin/                     # 隔离端口 :8444 肉鸽/结局/预设/抽卡/生息演算/槽位/立绘/干员魔改/录像/LAN
 │   │   └── admin_app.py               # 独立管理端 FastAPI 应用（严禁挂载到游戏端口 :8443）
-│   ├── web-gm/                        # 100% 离线罗德岛 PRTS 战术终端风 10 页 Web GM 控制台（原生 ES Modules: js/*.js，零 CDN/零构建）
+│   ├── web-gm/                        # 100% 离线 Web GM 构建产物（由 ak-web-ui 编译输出，零外部 CDN，运行无需 Node.js）
 │   ├── conf/ & data/                  # 服务配置与非版权模板
 │   ├── res/excel/                     # 随仓内置离线数据表快照（可用 scripts/sync-gamedata.py 追平最新官服）
 │   └── tests/                         # 六期肉鸽模拟测试 + 11 套无头 pytest 回归测试（含无版权表 CI 契约测试）
+├── ak-web-ui/                         # React 19 + TypeScript + Vite + Tailwind CSS v4 前端源码（PRTS 暗黑 / 终末地冷白双主题）
+│   ├── src/components/                # 离线设计系统原语、8 职业几何 SVG 图标、可折叠战术侧边栏、Ctrl+K 全局指令面板
+│   ├── src/views/                     # 16 个顶层直达工作台（指挥总览、肉鸽构筑/藏品/SL/特殊干员、M4 修改器、Studio S1~S5）
+│   └── src/styles/theme.css           # 罗德岛 PRTS 暗黑 & 终末地冷白双主题 Token（100% 离线零外部字体/CDN）
 ├── ak-native/                         # 基于 il2cpp-mod-template 改造的方案 C 改良双 DLL（MIT / 开源 C++20）
 │   ├── src/bootstrap/                 # ak_bootstrap.dll：系统加载器壳、DX11 ImGui 1.91.0、exit_guard、Shadow Copy 热重载
 │   ├── src/mod/                       # ak_mod.dll：非阻塞 WinHTTP :8444 联动、原生立绘兜底/PNG 替换、6 页中文 ImGui、IL2CPP 工具箱
@@ -133,7 +143,7 @@ ArknightsCS/
 │   ├── gamedata_sync_and_analysis_methodology.md  # 数据同步、差异分析、官服追平 SOP 与存档导入指南
 │   ├── lan_and_android_guide.md       # MuMu 12 / 安卓局域网联机与 :8444 安全说明
 │   └── ak_native_extension_guide.md   # ak-native 双 DLL 架构、热重载与扩展指南
-├── .github/workflows/ci.yml           # 轻量 CI：离线单测/JS 零外链检查/PS AST + Zig 双 DLL 编译与 PE 校验
+├── .github/workflows/ci.yml           # 轻量 CI：ak-web-ui 类型检查与离线构建 / 零外链扫描 / 离线单测 / PS AST + Zig 双 DLL 编译与 PE 校验
 ├── patches/                           # Frida 侧客户端包装与立绘兜底（仅 -Mode Frida 时启用）
 ├── client/                            # submodule -> pfyy/OpenBachelorC（保留作为 PC 本地代理启动基线）
 ├── scripts/
@@ -166,14 +176,14 @@ ArknightsCS/
 - **智能多格式存档导入（支持 B 服 / 官服）**：支持自动识别官服/B服 `/account/syncData`、森空岛 `player/info`、MAA 干员导出 JSON、私服存档 JSON 与原始 delta，提供 `strict`（忠实还原）/ `merge`（保留全图鉴+同步练度）、解析预览与导入前自动备份回滚（Web GM 与 `scripts/import-save.py` 均可用）。
 
 ### 2. 隔离 Web GM 控制台 & 肉鸽爽玩修改器（`http://127.0.0.1:8444`）
-- **端口隔离**：游戏端口 `:8443` 严格拒绝所有 `/api/admin/*` 请求，管理端独立运行在 `127.0.0.1:8444`，100% 离线原生 ES Modules（零外部 CDN、零构建步骤）。
+- **端口隔离与双主题离线终端**：游戏端口 `:8443` 严格拒绝所有 `/api/admin/*` 请求，管理端独立运行在 `127.0.0.1:8444`；前端采用 **React 19 + TypeScript + Tailwind CSS v4**（源码位于 `ak-web-ui/`，预打包至 `ak-server/web-gm/`，100% 离线零外部 CDN，日常运行无需 Node.js），内置 **罗德岛 PRTS 暗黑 / 终末地冷白工业** 一键双主题切换、16 顶层工作台侧边栏与 `Ctrl+K` 全局指令面板。
 - **肉鸽构筑器 & 隐藏结局就绪**：实时修改当前局源石锭、希望、生命/上限、护盾、编队上限、难度（0~18）及各主题专属资源；支持六期全主题隐藏结局一键锁定与前置藏品注入、全队满级精二专三、发任意职业招募券、免费刷新商店。
 - **藏品百科 & 自定义套装预设**：按中文/ID 模糊检索全部六期藏品，内置 5 套动态主题爽玩预设（**国王套 / 攻速爆表 / 无限印钞 / 全员神装 / 召唤流**），并支持保存/管理/一键应用自定义藏品预设。
 - **全卡池抽卡模拟器 & 货币/关卡 GM**：覆盖 470 个历史/限定卡池（支持自定义 UP、软保底计数、可选写入仓库），支持一键解锁全关卡三星、无限抽卡与养成货币、可视化切换危机合约/保全派驻赛季。
 - **生息演算 GM & SL (`SANDBOX_V2/V3`)**：修改天数/AP/基地等级/探索模式、全材料建材 9999 + 全区域解锁，并配备独立生息演算 SL 快照保存/回滚。
 - **多存档槽位 & 可视化自定义立绘工坊**：一键保存/切换命名存档槽位（内置「全图鉴满练档」「肉鸽开荒体验档」原型，切换前自动备份）；浏览器直接上传 PNG、预览缩略图、绑定替换干员并自动向 `ak_mod.dll` 下发 `reload_illusts` 热重载。
 - **干员数值/技能魔改沙盒 & 战斗录像管理**：搜索全干员对比精二满级原版与魔改面板、4 套趣味预设（超大杯 3x / 0 费瞬发 / 99 阻挡 / 鬼畜高攻速）、方案 JSON 导入导出、AB `.dat` Mod 加载器开关；支持代理录像导出/导入/删除，并展示肉鸽拓扑状态与局域网 IP。
-- **肉鸽工坊 & 实时 DPS 战报墙（Studio S1~S5，Tab 10，6 个子视图）**：
+- **肉鸽工坊 & 实时 DPS 战报墙（创作工坊 Studio S1~S5，6 个顶层直达工作台）**：
   - **地图与规则（S2）**：纯离线 SVG 拖拽节点地图/路线编辑器（`.akrogue.json` CRUD、导入导出、关卡检索与一键注入当前肉鸽对局），自带 3 套可玩启动包（**全方舟 Boss Rush / 无尽深渊起手包 / 赌狗盲盒全商店局**）、无尽深渊模式 / 固定种子 / 混沌规则与 20 节点四分支自制科技树；
   - **剧情事件工坊（S3）**：`.akstory.json` 多分支原创肉鸽事件编辑（支持 `{{captain}}`/`{{gold}}`/`{{hope}}`/`{{zone}}` 等动态变量预览、条件检定与 8 类效果结算），激活后自动绑定官方载体场景并由 `ak_mod.dll` 热替换文案；
   - **自定义干员工坊（S3）**：`.akchar.json` 原型管理、跨干员最多 3 技能嫁接、自定义立绘热重载绑定、魔改面板同步、一键写入仓库或空降当前肉鸽队，并将自定义名称同步至 DPS 浮窗与战报；
