@@ -96,6 +96,20 @@ export function studioClonePack(raw) {
             const ny = Math.max(0, Math.min(STUDIO_GRID_ROWS - 1, Math.round(safeNum(n.y ?? n.pos?.y, 2))));
             const nid = n.id != null && String(n.id) !== "" ? String(n.id) : studioNodeIdFor(nx, ny);
             const nextRaw = Array.isArray(n.next) ? n.next : Array.isArray(n.edges) ? n.edges : [];
+            const nextIds = nextRaw
+              .map((e) => {
+                if (e && typeof e === "object") {
+                  if (e.id != null && String(e.id) !== "") return String(e.id);
+                  if (e.x != null && e.y != null) {
+                    const ex = Math.max(0, Math.min(STUDIO_GRID_COLS - 1, Math.round(safeNum(e.x, 0))));
+                    const ey = Math.max(0, Math.min(STUDIO_GRID_ROWS - 1, Math.round(safeNum(e.y, 0))));
+                    return studioNodeIdFor(ex, ey);
+                  }
+                  return "";
+                }
+                return String(e ?? "").trim();
+              })
+              .filter(Boolean);
             return {
               id: nid,
               x: nx,
@@ -103,7 +117,7 @@ export function studioClonePack(raw) {
               type: STUDIO_NODE_TYPES[String(n.type || "BATTLE").toUpperCase()] ? String(n.type).toUpperCase() : "BATTLE",
               zone_end: Boolean(n.zone_end ?? n.zoneEnd),
               stage: n.stage ?? n.stage_id ?? n.stageId ?? "",
-              next: [...new Set(nextRaw.map((e) => String(e)))],
+              next: [...new Set(nextIds)],
             };
           }),
         };

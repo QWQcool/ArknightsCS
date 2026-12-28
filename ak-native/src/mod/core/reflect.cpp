@@ -461,6 +461,7 @@ int ArkReflectSizeOf(Il2CppType *t)
     Il2CppClass *k = api.il2cpp_class_from_type ? api.il2cpp_class_from_type(t) : nullptr;
     if (!k) return 0;
     if (TypeTag(t) == IL2CPP_TYPE_CLASS) return 8;
+    if (api.il2cpp_class_is_valuetype && !api.il2cpp_class_is_valuetype(k)) return 8;
 
     if (api.il2cpp_class_value_size)
     {

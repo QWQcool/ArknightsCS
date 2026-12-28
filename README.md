@@ -1,6 +1,111 @@
+<div align="center">
+
 # ArknightsCS
 
-面向 **Windows PC**（支持官服与 **B 服 PC 客户端**）的《明日方舟》自主维护本地私服、六期集成战略（肉鸽）深度增强、隔离 Web GM 控制台与原生 C++ 双 DLL 游戏内中文 ImGui 伴侣工作区。
+**面向 Windows PC（官服 / B 服）的《明日方舟》自主维护本地私服、六期集成战略增强、离线 Web GM / Studio 工坊与原生 C++ 双 DLL 伴侣工作区**
+
+[![CI](https://github.com/QWQcool/ArknightsCS/actions/workflows/ci.yml/badge.svg)](https://github.com/QWQcool/ArknightsCS/actions/workflows/ci.yml)
+![Platform](https://img.shields.io/badge/Platform-Windows%20PC%20(x64)-0ea5e9)
+![Python](https://img.shields.io/badge/Python-3.12-3b82f6)
+![Native](https://img.shields.io/badge/C%2B%2B20-Zig%200.17%20Dual--DLL-f59e0b)
+![Web%20GM](https://img.shields.io/badge/Web%20GM-100%25%20Offline%20ES%20Modules-10b981)
+![Symbols](https://img.shields.io/badge/IL2CPP%20Symbols-136%2F136%20Verified-a78bfa)
+
+[实机画面](#实机画面展示) · [系统架构](#系统架构一览) · [目录结构](#目录结构) · [核心特性](#核心特性) · [快速上手](#快速上手windows-pc) · [数据同步与自检](#数据同步与全量自检)
+
+</div>
+
+> 本仓库**不包含、不分发**任何游戏客户端本体、编译产物 `.dll` 或鹰角网络版权数据表（`ak-server/res/excel/` 已 `.gitignore`，由 `scripts/sync-gamedata.py` 在本机自行同步）。各上游授权与协议详见 [NOTICE.md](NOTICE.md)。
+
+---
+
+## 实机画面展示
+
+> 以下截图均来自本地真实运行的 **ArknightsCS 隔离 Web GM 控制台**（`127.0.0.1:8444`，使用临时合成演示存档 `demo_doctor` 截取，100% 离线零 CDN）。
+
+### 特色展示：S5 可视化关卡制作器 & 2D 波次预览
+
+![S5 可视化关卡制作器实机截图](docs/images/showcase-s5-level-editor.png)
+
+*9 类地形画笔、多路线 SVG 叠加、时间轴 2D 出怪实时预览、官服 `level_*.json` 导入二创、一键挂载实机载体关（由 `ak_mod.dll` 调用官方真引擎 `LevelUtils::LoadLevel` 热注入）以及清洁室 `arksim-v2` 模拟器双向互导。*
+
+### 更多实机画面
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/images/showcase-s2-roguelike-maker.png" alt="S2 肉鸽可视化地图编辑器" />
+      <br />
+      <strong>S2 肉鸽可视化地图编辑器 &amp; 节点检查器</strong>
+      <br />
+      <sub>拖拽网格节点、SVG 有向连线、分层拓扑编辑、3 套可玩启动包与 20 节点四分支科技树</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/images/showcase-s3-story-workshop.png" alt="S3 原创剧情事件工坊" />
+      <br />
+      <strong>S3 原创剧情事件工坊 (.akstory.json)</strong>
+      <br />
+      <sub>多分支场景与选项编辑、<code>{{captain}}</code>/<code>{{gold}}</code> 等动态变量实时替换与 8 类效果结算</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/images/showcase-trainer.png" alt="M4 局内 IL2CPP 战斗修改器" />
+      <br />
+      <strong>M4 局内 IL2CPP 战斗修改器</strong>
+      <br />
+      <sub>19 项局内实时开关 + 伤害/倍速滑条，经非阻塞 WinHTTP 线程与游戏内 <code>ak_mod.dll</code> 双向联动</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/images/showcase-special-ops.png" alt="30 名限定特殊干员一键入队" />
+      <br />
+      <strong>30 名限定特殊干员一键精二入队</strong>
+      <br />
+      <sub>覆盖 6★/5★ 肉鸽精英（Touch / Sharp / 暮落等）与高危 NPC（暴躁铁皮），缺失精二立绘自动启用阿米娅回退</sub>
+    </td>
+  </tr>
+</table>
+
+> **补充说明**：游戏客户端内的 DX11 中文 ImGui 菜单（`Insert`）与 `F6` 实时 DPS 浮窗实机画面暂未在无头环境抓取，可在本地启动 `Arknights.exe` 实机联调时截图补充至 `docs/images/ingame-*.png`。
+
+---
+
+## 系统架构一览
+
+```mermaid
+flowchart LR
+  subgraph Client["Windows PC 客户端 (官服 / B 服)"]
+    Game["Arknights.exe (Unity / IL2CPP)"]
+    Boot["ak_bootstrap.dll (系统加载器 / DX11 ImGui / 热重载)"]
+    Mod["ak_mod.dll (纯反射 IL2CPP Detour / 立绘兜底 / F6 DPS)"]
+  end
+
+  subgraph Server["ak-server 自主维护后端"]
+    GameSrv["主游戏服 :8443 (协议 / 六期肉鸽 / 拒绝 admin)"]
+    AdminSrv["隔离管理端 :8444 (Admin API / Studio S1-S5)"]
+    WebGM["离线 Web GM (ES Modules 零 CDN)"]
+  end
+
+  subgraph Storage["本地数据与外部联动"]
+    Excel["res/excel/ (.gitignore 版权表)"]
+    Save["multi_sav/ 与 save/ (SL 快照 / 工坊产物)"]
+    Sim["外部浏览器模拟器 (arksim-v2 JSON 互导)"]
+  end
+
+  Game --> Boot
+  Boot -- "Shadow Copy 热重载" --> Mod
+  Game -- "本地代理 / 原生重定向 (:8443)" --> GameSrv
+  Mod -- "非阻塞 WinHTTP (:8444)" --> AdminSrv
+  WebGM -- "同源 REST API" --> AdminSrv
+  GameSrv --> Excel
+  GameSrv --> Save
+  AdminSrv --> Save
+  AdminSrv -. "清洁室 JSON 导出/导入" .-> Sim
+```
+
+---
+
+## 目录结构
 
 ```text
 ArknightsCS/
@@ -21,7 +126,8 @@ ArknightsCS/
 │   └── build.ps1                      # 增量构建 ak_bootstrap.dll 与 ak_mod.dll（自动调用便携 Zig 0.17.0 或 MinGW-w64）
 ├── assets/custom_illusts/             # 本地自定义立绘 .png 目录（内置 1024×1024 透明底 _placeholder.png 与 illust_fallback.json）
 ├── docs/
-│   ├── STUDIO_PLAN.md                 # ArknightsCS Studio 总蓝图（Schema、API 契约、符号矩阵与 S1~S4 路线图）
+│   ├── images/                        # README 实机展示截图（Web GM / Studio S1-S5）
+│   ├── STUDIO_PLAN.md                 # ArknightsCS Studio 总蓝图（Schema、API 契约、符号矩阵与 S1~S5 路线图）
 │   ├── special_operators_audit.md     # 30 名模式限定特殊干员（6★ Touch / 暴躁铁皮 / 暮落等）全量审计
 │   ├── gamedata_sync_and_analysis_methodology.md  # 数据同步、差异分析、官服追平 SOP 与存档导入指南
 │   ├── lan_and_android_guide.md       # MuMu 12 / 安卓局域网联机与 :8444 安全说明
@@ -47,8 +153,6 @@ ArknightsCS/
 └── NOTICE.md                          # 上游作者授权声明与各开源组件许可证归属
 ```
 
-> 本仓库**不包含、不分发**任何游戏客户端本体、编译产物 `.dll` 或鹰角网络版权数据表（`ak-server/res/excel/` 已 `.gitignore`，由 `scripts/sync-gamedata.py` 在本机自行同步）。各上游授权与协议详见 [NOTICE.md](NOTICE.md)。
-
 ---
 
 ## 核心特性
@@ -61,7 +165,7 @@ ArknightsCS/
 - **智能多格式存档导入（支持 B 服 / 官服）**：支持自动识别官服/B服 `/account/syncData`、森空岛 `player/info`、MAA 干员导出 JSON、私服存档 JSON 与原始 delta，提供 `strict`（忠实还原）/ `merge`（保留全图鉴+同步练度）、解析预览与导入前自动备份回滚（Web GM 与 `scripts/import-save.py` 均可用）。
 
 ### 2. 隔离 Web GM 控制台 & 肉鸽爽玩修改器（`http://127.0.0.1:8444`）
-- **端口隔离**：游戏端口 `:8443` 严格拒绝所有 `/api/admin/*` 请求，管理端独立运行在 `127.0.0.1:8444`，100% 离线单页（零外部 CDN）。
+- **端口隔离**：游戏端口 `:8443` 严格拒绝所有 `/api/admin/*` 请求，管理端独立运行在 `127.0.0.1:8444`，100% 离线原生 ES Modules（零外部 CDN、零构建步骤）。
 - **肉鸽构筑器 & 隐藏结局就绪**：实时修改当前局源石锭、希望、生命/上限、护盾、编队上限、难度（0~18）及各主题专属资源；支持六期全主题隐藏结局一键锁定与前置藏品注入、全队满级精二专三、发任意职业招募券、免费刷新商店。
 - **藏品百科 & 自定义套装预设**：按中文/ID 模糊检索全部六期藏品，内置 5 套动态主题爽玩预设（**国王套 / 攻速爆表 / 无限印钞 / 全员神装 / 召唤流**），并支持保存/管理/一键应用自定义藏品预设。
 - **全卡池抽卡模拟器 & 货币/关卡 GM**：覆盖 470 个历史/限定卡池（支持自定义 UP、软保底计数、可选写入仓库），支持一键解锁全关卡三星、无限抽卡与养成货币、可视化切换危机合约/保全派驻赛季。
@@ -146,7 +250,7 @@ ak-server\.venv\Scripts\python.exe scripts\sync-gamedata.py --check --check-live
 ak-server\.venv\Scripts\python.exe scripts\sync-gamedata.py --from-github --update-version --analyze
 
 # 离线预览/导入 B服或官服存档 JSON（支持 syncData / 森空岛 / MAA / 私服导出）
-ak-server\.venv\Scripts\python.exe scripts\import-save.py --file my_bili_save.json --player bili_7029781 --mode strict --preview
+ak-server\.venv\Scripts\python.exe scripts\import-save.py --file my_bili_save.json --player bili_1000001 --mode strict --preview
 
 # 离线扫描客户端大版本升级后的 Qt5/libcurl 与 IL2CPP global-metadata.dat 符号兼容性
 ak-server\.venv\Scripts\python.exe scripts\verify-client-symbols.py
