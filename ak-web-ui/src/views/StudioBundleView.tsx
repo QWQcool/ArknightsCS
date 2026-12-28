@@ -2,26 +2,41 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowDownToLine,
+  BookOpen,
   CheckCircle2,
   Download,
   FileCheck2,
+  Layers,
   Package,
+  Play,
   RefreshCw,
+  Rocket,
   ShieldCheck,
+  Sparkles,
+  Swords,
   Trash2,
   Upload,
 } from "lucide-react";
 import { api, downloadJson, readFileAsText } from "../api/client";
+import {
+  activateCampaign,
+  exportCampaign,
+  inspectCampaign,
+  type CampaignActivateResp,
+  type CampaignInspectResp,
+} from "../api/extApi";
 import { useApp } from "../store/appStore";
 import {
   Badge,
   Banner,
   Button,
+  EmptyState,
   Field,
   Input,
   KpiCard,
   PageHeader,
   Panel,
+  SegmentedControl,
   Select,
   ToggleSwitch,
 } from "../components";
@@ -37,6 +52,13 @@ interface StudioSummaryData {
   techEnabled: number;
   techTotal: number;
   mods: number;
+}
+
+interface MapPackOption {
+  id: string;
+  name: string;
+  theme: string;
+  builtin: boolean;
 }
 
 interface ExportSummaryMeta {
@@ -139,13 +161,56 @@ function normalizeAuditResponse(
   };
 }
 
+function unwrapBundleJson(rawText: string): Record<string, unknown> {
+  const raw = rawText.trim();
+  if (!raw) throw new Error("请先粘贴或读取 .akbundle.json 内容");
+  const parsed = JSON.parse(raw);
+  if (
+    parsed &&
+    typeof parsed === "object" &&
+    parsed.bundle &&
+    typeof parsed.bundle === "object" &&
+    !parsed.schema
+  ) {
+    return parsed.bundle as Record<string, unknown>;
+  }
+  return parsed as Record<string, unknown>;
+}
+
 export default function StudioBundleView() {
-  const { refreshTick, toast } = useApp();
+  const { playerId, refreshTick, toast } = useApp();
 
   const [summary, setSummary] = useState<StudioSummaryData | null>(null);
   const [summaryLoading, setSummaryLoading] = useState<boolean>(false);
 
-  // Export state
+  // --- Ext 5: Unified S2 x S3 x S5 Campaign Mod Builder State ---
+  const [campaignTab, setCampaignTab] = useState<"export" | "activate">("export");
+  const [mapPacks, setMapPacks] = useState<MapPackOption[]>([]);
+  const [selectedPackId, setSelectedPackId] = useState<string>("");
+  const [campaignInspect, setCampaignInspect] = useState<CampaignInspectResp | null>(null);
+  const [inspectLoading, setInspectLoading] = useState<boolean>(false);
+  const [campaignName, setCampaignName] = useState<string>("");
+  const [campaignDesc, setCampaignDesc] = useState<string>("");
+  const [campaignIncTech, setCampaignIncTech] = useState<boolean>(true);
+  const [campaignIncRules, setCampaignIncRules] = useState<boolean>(true);
+  const [campaignExporting, setCampaignExporting] = useState<boolean>(false);
+  const [campaignExportedJson, setCampaignExportedJson] = useState<{
+    filename: string;
+    sha256: string;
+    rawJson: string;
+  } | null>(null);
+
+  // Campaign Import & 1-Click Activate
+  const [campaignBundleText, setCampaignBundleText] = useState<string>("");
+  const [campaignApplyLive, setCampaignApplyLive] = useState<boolean>(true);
+  const [campaignActivating, setCampaignActivating] = useState<boolean>(false);
+  const [campaignActivateResult, setCampaignActivateResult] =
+    useState<CampaignActivateResp | null>(null);
+
+  const campaignFileInputRef = useRef<HTMLInputElement | null>(null);
+  const inspectSeqRef = useRef<number>(0);
+
+  // --- Existing Full-Workspace Bundle Export & Audit State ---
   const [bundleName, setBundleName] = useState<string>("rhodes_studio_bundle");
   const [incBuiltin, setIncBuiltin] = useState<boolean>(false);
   const [incMods, setIncMods] = useState<boolean>(true);
@@ -154,7 +219,6 @@ export default function StudioBundleView() {
   const [exporting, setExporting] = useState<boolean>(false);
   const [exportMeta, setExportMeta] = useState<ExportSummaryMeta | null>(null);
 
-  // Import & Audit state
   const [bundleText, setBundleText] = useState<string>("");
   const [importMode, setImportMode] = useState<"merge" | "overwrite">("merge");
   const [triggerReload, setTriggerReload] = useState<boolean>(true);
@@ -165,11 +229,37 @@ export default function StudioBundleView() {
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
+  const runInspectPack = useCallback(
+    async (packId: string, silent = false) => {
+      if (!packId) {
+        setCampaignInspect(null);
+        return;
+      }
+      const reqSeq = ++inspectSeqRef.current;
+      setInspectLoading(true);
+      try {
+        const res = await inspectCampaign(packId);
+        if (reqSeq !== inspectSeqRef.current) return;
+        setCampaignInspect(res);
+      } catch (e: any) {
+        if (reqSeq !== inspectSeqRef.current) return;
+        setCampaignInspect(null);
+        if (!silent) toast(`剧本依赖检测失败: ${e.message}`, "err");
+      } finally {
+        if (reqSeq === inspectSeqRef.current) setInspectLoading(false);
+      }
+    },
+    [toast],
+  );
+
   const loadSummary = useCallback(
     async (silent = false) => {
       setSummaryLoading(true);
       try {
-        const data = await api<any>("/api/admin/studio/summary");
+        const [data, packsData] = await Promise.all([
+          api<any>("/api/admin/studio/summary"),
+          api<any>("/api/admin/studio/packs").catch(() => null),
+        ]);
         const s = (data && (data.summary || data)) || {};
         const rawActive = String(s.active_story_id ?? s.active_story ?? "").trim();
         setSummary({
@@ -184,6 +274,27 @@ export default function StudioBundleView() {
           techTotal: Number(s.tech_total ?? 20),
           mods: Number(s.mod_count ?? s.mods_count ?? s.active_mods_count ?? 0),
         });
+
+        if (packsData) {
+          const rawPacks: any[] = Array.isArray(packsData)
+            ? packsData
+            : packsData.packs || packsData.items || [];
+          const normalized: MapPackOption[] = rawPacks
+            .map((p) => ({
+              id: String(p?.id || ""),
+              name: String(p?.name || p?.id || ""),
+              theme: String(p?.theme || "rogue_5"),
+              builtin: Boolean(p?.builtin ?? p?.is_builtin),
+            }))
+            .filter((p) => Boolean(p.id));
+          setMapPacks(normalized);
+
+          setSelectedPackId((prev) => {
+            if (prev && normalized.some((p) => p.id === prev)) return prev;
+            const preferred = normalized.find((p) => !p.builtin) || normalized[0];
+            return preferred?.id || "";
+          });
+        }
       } catch (e: any) {
         if (!silent) toast(`加载工坊概览失败: ${e.message}`, "err");
       } finally {
@@ -196,6 +307,94 @@ export default function StudioBundleView() {
   useEffect(() => {
     void loadSummary(true);
   }, [refreshTick, loadSummary]);
+
+  // Auto-inspect whenever selected map pack changes
+  useEffect(() => {
+    if (!selectedPackId) {
+      setCampaignInspect(null);
+      return;
+    }
+    const found = mapPacks.find((p) => p.id === selectedPackId);
+    if (found) {
+      setCampaignName((prev) => prev || `${found.name} 剧本整合包`);
+    }
+    void runInspectPack(selectedPackId, true);
+  }, [selectedPackId, mapPacks, runInspectPack]);
+
+  const handleCampaignExport = async () => {
+    if (!selectedPackId) {
+      toast("请先选择一个肉鸽地图包 (.akrogue.json)", "warn");
+      return;
+    }
+    setCampaignExporting(true);
+    try {
+      const selectedMeta = mapPacks.find((p) => p.id === selectedPackId);
+      const effName = campaignName.trim() || selectedMeta?.name || selectedPackId;
+      const res = await exportCampaign({
+        pack_id: selectedPackId,
+        name: effName,
+        description: campaignDesc.trim(),
+        include_tech: campaignIncTech,
+        include_rules: campaignIncRules,
+      });
+      const bundleObj = res.bundle || (res as unknown as Record<string, unknown>);
+      const safeSlug = selectedPackId.replace(/[^a-zA-Z0-9_-]+/g, "_") || "campaign";
+      const filename = String(res.filename || `${safeSlug}.campaign.akbundle.json`);
+      const rawJson = JSON.stringify(bundleObj, null, 2);
+      downloadJson(filename, rawJson);
+      setCampaignExportedJson({
+        filename,
+        sha256: String(res.sha256 || (bundleObj as any)?.sha256 || ""),
+        rawJson,
+      });
+      toast(`已导出原创肉鸽剧本包: ${filename}`, "ok");
+    } catch (e: any) {
+      toast(`导出原创剧本包失败: ${e.message}`, "err");
+    } finally {
+      setCampaignExporting(false);
+    }
+  };
+
+  const handleReadCampaignFile = async (file: File | null) => {
+    if (!file) return;
+    try {
+      const text = await readFileAsText(file);
+      setCampaignBundleText(text);
+      setCampaignActivateResult(null);
+      toast(`已读取剧本包文件: ${file.name}`, "ok");
+    } catch (e: any) {
+      toast(`读取剧本文件失败: ${e.message}`, "err");
+    }
+  };
+
+  const handleCampaignActivate = async () => {
+    let bundle: Record<string, unknown>;
+    try {
+      bundle = unwrapBundleJson(campaignBundleText);
+    } catch (e: any) {
+      toast(`剧本包 JSON 解析失败: ${e.message}`, "err");
+      return;
+    }
+    setCampaignActivating(true);
+    try {
+      const res = await activateCampaign({
+        bundle,
+        player_id: playerId,
+        apply_live: campaignApplyLive,
+      });
+      setCampaignActivateResult(res);
+      toast(
+        res.message ||
+          `剧本包「${res.pack_name || res.pack_id || "Campaign"}」已导入并激活！`,
+        "ok",
+      );
+      void loadSummary(true);
+    } catch (e: any) {
+      toast(`导入激活剧本失败: ${e.message}`, "err");
+    } finally {
+      setCampaignActivating(false);
+    }
+  };
 
   const handleExport = async () => {
     const name = bundleName.trim() || "rhodes_studio_bundle";
@@ -258,26 +457,10 @@ export default function StudioBundleView() {
     }
   };
 
-  const parseBundleInput = (): Record<string, unknown> => {
-    const raw = bundleText.trim();
-    if (!raw) throw new Error("请先粘贴或读取 .akbundle.json 内容");
-    const parsed = JSON.parse(raw);
-    if (
-      parsed &&
-      typeof parsed === "object" &&
-      parsed.bundle &&
-      typeof parsed.bundle === "object" &&
-      !parsed.schema
-    ) {
-      return parsed.bundle;
-    }
-    return parsed;
-  };
-
   const handleValidate = async () => {
     let bundle: Record<string, unknown>;
     try {
-      bundle = parseBundleInput();
+      bundle = unwrapBundleJson(bundleText);
     } catch (e: any) {
       toast(`JSON 解析失败: ${e.message}`, "err");
       return;
@@ -290,7 +473,10 @@ export default function StudioBundleView() {
       });
       const norm = normalizeAuditResponse(res, "validate");
       setAudit(norm);
-      toast(norm.ok ? "整合包 SHA256 与引用审计通过" : "审计发现阻断问题，请查看下方详情", norm.ok ? "ok" : "err");
+      toast(
+        norm.ok ? "整合包 SHA256 与引用审计通过" : "审计发现阻断问题，请查看下方详情",
+        norm.ok ? "ok" : "err",
+      );
     } catch (e: any) {
       toast(`校验整合包失败: ${e.message}`, "err");
     } finally {
@@ -301,7 +487,7 @@ export default function StudioBundleView() {
   const handleImport = async (dryRun: boolean) => {
     let bundle: Record<string, unknown>;
     try {
-      bundle = parseBundleInput();
+      bundle = unwrapBundleJson(bundleText);
     } catch (e: any) {
       toast(`JSON 解析失败: ${e.message}`, "err");
       return;
@@ -358,16 +544,18 @@ export default function StudioBundleView() {
     }
   };
 
-  const importSummary = audit && audit.kind === "import" && audit.ok && !audit.dry_run
-    ? summarizeImport(audit)
-    : null;
+  const importSummary =
+    audit && audit.kind === "import" && audit.ok && !audit.dry_run ? summarizeImport(audit) : null;
+
+  const missingStorySet = new Set(campaignInspect?.missing_story_ids ?? []);
+  const missingLevelSet = new Set(campaignInspect?.missing_level_ids ?? []);
 
   return (
     <div className="flex flex-col gap-4 pb-6">
       <PageHeader
-        code="STUDIO // S4 BUNDLE & INTEGRITY AUDIT"
-        title="整合包导出与冲突审计"
-        subtitle="将肉鸽地图包、原创剧情、自定义干员、自定义关卡、魔改数值、科技树与规则打包为带 SHA256 完整性校验的 .akbundle.json 整合包。"
+        code="STUDIO // S4 BUNDLE & CAMPAIGN MOD PACKAGER"
+        title="原创剧本打包与整合包审计"
+        subtitle="一键将 S2 肉鸽地图、S3 剧情事件与 S5 自定义关卡自动关联打包为可分享的原创剧本 (.akbundle.json)，并支持全量工坊整合包 SHA256 冲突审计。"
         actions={
           <Button
             variant="secondary"
@@ -410,7 +598,451 @@ export default function StudioBundleView() {
         <KpiCard label="载体绑定" code="BIND" value={summary?.bindings ?? "--"} accent="neutral" />
       </div>
 
-      {/* Export Section */}
+      {/* Ext 5: Unified S2 x S3 x S5 Campaign Mod Builder Flagship Panel */}
+      <Panel
+        title="原创肉鸽剧本打包器 (Campaign Mod: S2×S3×S5)"
+        code="CAMPAIGN MOD"
+        subtitle="以 S2 地图包为主干，自动收集关联的 S3 剧情与 S5 自定义关卡，1 键导出或导入激活"
+        accent="yellow"
+        reticle
+        actions={
+          <SegmentedControl
+            size="xs"
+            value={campaignTab}
+            onChange={setCampaignTab}
+            options={[
+              {
+                value: "export",
+                label: (
+                  <span className="inline-flex items-center gap-1">
+                    <Rocket size={11} />
+                    检测依赖 &amp; 导出剧本
+                  </span>
+                ),
+              },
+              {
+                value: "activate",
+                label: (
+                  <span className="inline-flex items-center gap-1">
+                    <Play size={11} />
+                    导入并一键激活
+                  </span>
+                ),
+              },
+            ]}
+          />
+        }
+        bodyClassName="flex flex-col gap-3.5"
+      >
+        {campaignTab === "export" ? (
+          <>
+            {/* Pack selector + re-inspect */}
+            <div className="flex items-end gap-2.5 flex-wrap">
+              <Field
+                label="选择核心 S2 肉鸽地图包 (.akrogue.json)"
+                hint="切换后自动分析 S3 剧情与 S5 关卡依赖"
+                className="flex-1 min-w-[260px]"
+              >
+                <Select
+                  mono
+                  value={selectedPackId}
+                  onChange={(e) => {
+                    const nextId = e.target.value;
+                    setSelectedPackId(nextId);
+                    const found = mapPacks.find((p) => p.id === nextId);
+                    setCampaignName(found ? `${found.name} 剧本整合包` : "");
+                    setCampaignExportedJson(null);
+                  }}
+                >
+                  {!mapPacks.length && <option value="">(暂无可用地图包)</option>}
+                  {mapPacks.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {`${p.builtin ? "[内置]" : "[自制]"} ${p.name} (${p.id} · ${p.theme})`}
+                    </option>
+                  ))}
+                </Select>
+              </Field>
+              <Button
+                variant="secondary"
+                size="md"
+                loading={inspectLoading}
+                disabled={!selectedPackId}
+                onClick={() => void runInspectPack(selectedPackId, false)}
+              >
+                <RefreshCw size={12} />
+                重新检测依赖
+              </Button>
+            </div>
+
+            {/* Visual Dependency Checklist */}
+            {!selectedPackId ? (
+              <EmptyState
+                icon={<Layers size={22} />}
+                title="未选择肉鸽地图包"
+                description="请先在 S2 肉鸽地图工坊创建或保存任意地图包，即可自动聚合依赖并打包分享"
+                className="py-6"
+              />
+            ) : inspectLoading && !campaignInspect ? (
+              <div className="py-6 text-center ak-mono text-[12px] text-[var(--text-muted)] border border-dashed border-[var(--border-default)] rounded-[2px]">
+                INSPECTING CAMPAIGN DEPENDENCIES (S2 × S3 × S5)...
+              </div>
+            ) : campaignInspect ? (
+              <div className="space-y-3 p-3.5 bg-[var(--bg-elevated)]/65 border border-[var(--border-default)] rounded-[2px]">
+                {/* Header Summary */}
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <Badge tone={campaignInspect.ready ? "emerald" : "crimson"}>
+                      {campaignInspect.ready ? (
+                        <CheckCircle2 size={10} />
+                      ) : (
+                        <AlertTriangle size={10} />
+                      )}
+                      {campaignInspect.ready ? "依赖完备 · READY" : "存在缺失依赖"}
+                    </Badge>
+                    <span className="text-[13.5px] font-bold text-[var(--text-primary)]">
+                      {campaignInspect.pack_name}
+                    </span>
+                    <Badge tone="neutral">{campaignInspect.theme || "--"}</Badge>
+                  </div>
+                  <div className="flex items-center gap-2 flex-wrap ak-mono text-[11px]">
+                    <Badge tone="cyan">
+                      {campaignInspect.zone_count} 层 · {campaignInspect.node_count} 节点
+                    </Badge>
+                    <Badge tone={campaignInspect.custom_reward_nodes > 0 ? "yellow" : "neutral"}>
+                      <Sparkles size={10} />
+                      自定义奖励节点 {campaignInspect.custom_reward_nodes}
+                    </Badge>
+                    <Badge tone={campaignInspect.boss_clear_nodes > 0 ? "amber" : "neutral"}>
+                      <Swords size={10} />
+                      Boss 通关结算节点 {campaignInspect.boss_clear_nodes}
+                    </Badge>
+                  </div>
+                </div>
+
+                {/* S3 Stories & S5 Levels Dependency Checklist Grid */}
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  {/* S3 Story Packs */}
+                  <div className="p-3 bg-[var(--bg-inset)]/70 border border-[var(--border-subtle)] rounded-[2px] space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="inline-flex items-center gap-1.5 text-[12px] font-semibold text-[var(--text-primary)]">
+                        <BookOpen size={13} className="text-[var(--accent-cyan)]" />
+                        关联 S3 剧情事件包
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <Badge tone="cyan">{campaignInspect.story_ids.length} 引用</Badge>
+                        {campaignInspect.missing_story_ids.length > 0 && (
+                          <Badge tone="crimson">
+                            缺失 {campaignInspect.missing_story_ids.length}
+                          </Badge>
+                        )}
+                      </div>
+                    </div>
+                    {campaignInspect.story_ids.length === 0 &&
+                    campaignInspect.missing_story_ids.length === 0 ? (
+                      <div className="text-[11.5px] text-[var(--text-dim)]">
+                        此地图包未显式引用 S3 自定义剧情事件包
+                      </div>
+                    ) : (
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        {Array.from(
+                          new Set([
+                            ...campaignInspect.story_ids,
+                            ...campaignInspect.missing_story_ids,
+                          ]),
+                        ).map((sid) => {
+                          const isMissing = missingStorySet.has(sid);
+                          return (
+                            <Badge key={sid} tone={isMissing ? "crimson" : "emerald"}>
+                              {isMissing ? <AlertTriangle size={10} /> : <CheckCircle2 size={10} />}
+                              {sid}
+                              {isMissing ? " (缺失)" : " (OK)"}
+                            </Badge>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* S5 Custom Levels */}
+                  <div className="p-3 bg-[var(--bg-inset)]/70 border border-[var(--border-subtle)] rounded-[2px] space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="inline-flex items-center gap-1.5 text-[12px] font-semibold text-[var(--text-primary)]">
+                        <Layers size={13} className="text-[var(--accent-yellow)]" />
+                        关联 S5 自定义关卡
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <Badge tone="yellow">{campaignInspect.level_ids.length} 引用</Badge>
+                        {campaignInspect.missing_level_ids.length > 0 && (
+                          <Badge tone="crimson">
+                            缺失 {campaignInspect.missing_level_ids.length}
+                          </Badge>
+                        )}
+                      </div>
+                    </div>
+                    {campaignInspect.level_ids.length === 0 &&
+                    campaignInspect.missing_level_ids.length === 0 ? (
+                      <div className="text-[11.5px] text-[var(--text-dim)]">
+                        此地图包未显式绑定 S5 自定义关卡
+                      </div>
+                    ) : (
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        {Array.from(
+                          new Set([
+                            ...campaignInspect.level_ids,
+                            ...campaignInspect.missing_level_ids,
+                          ]),
+                        ).map((lid) => {
+                          const isMissing = missingLevelSet.has(lid);
+                          return (
+                            <Badge key={lid} tone={isMissing ? "crimson" : "emerald"}>
+                              {isMissing ? <AlertTriangle size={10} /> : <CheckCircle2 size={10} />}
+                              {lid}
+                              {isMissing ? " (缺失)" : " (OK)"}
+                            </Badge>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {campaignInspect.warnings && campaignInspect.warnings.length > 0 && (
+                  <Banner tone="warn" title="依赖检查提示">
+                    <ul className="m-0 pl-4 text-[11.5px] space-y-0.5 ak-mono">
+                      {campaignInspect.warnings.map((w, idx) => (
+                        <li key={idx}>{w}</li>
+                      ))}
+                    </ul>
+                  </Banner>
+                )}
+              </div>
+            ) : null}
+
+            {/* Campaign Metadata + Export Options */}
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+              <Field label="剧本包标题 (name)">
+                <Input
+                  compact
+                  value={campaignName}
+                  onChange={(e) => setCampaignName(e.target.value)}
+                  placeholder="如：界园隐藏终局原创剧本"
+                />
+              </Field>
+              <Field label="剧本简介 (description)">
+                <Input
+                  compact
+                  value={campaignDesc}
+                  onChange={(e) => setCampaignDesc(e.target.value)}
+                  placeholder="说明玩法特色、推荐难度与机制亮点"
+                />
+              </Field>
+            </div>
+
+            <div className="flex items-center justify-between gap-3 flex-wrap">
+              <div className="flex items-center gap-2.5 flex-wrap">
+                <div className="flex items-center gap-2 px-3 py-1.5 bg-[var(--bg-inset)] border border-[var(--border-default)] rounded-[2px]">
+                  <span className="text-[11.5px] text-[var(--text-secondary)]">
+                    附带 20 节点科技树
+                  </span>
+                  <ToggleSwitch
+                    checked={campaignIncTech}
+                    accent="cyan"
+                    onChange={setCampaignIncTech}
+                    ariaLabel="剧本导出包含科技树"
+                  />
+                </div>
+                <div className="flex items-center gap-2 px-3 py-1.5 bg-[var(--bg-inset)] border border-[var(--border-default)] rounded-[2px]">
+                  <span className="text-[11.5px] text-[var(--text-secondary)]">
+                    附带无尽/混沌规则
+                  </span>
+                  <ToggleSwitch
+                    checked={campaignIncRules}
+                    accent="cyan"
+                    onChange={setCampaignIncRules}
+                    ariaLabel="剧本导出包含规则配置"
+                  />
+                </div>
+              </div>
+
+              <Button
+                variant="primary"
+                size="md"
+                chamfer
+                loading={campaignExporting}
+                disabled={!selectedPackId}
+                onClick={() => void handleCampaignExport()}
+              >
+                <Download size={13} />
+                一键导出原创剧本包 (.akbundle.json)
+              </Button>
+            </div>
+
+            {campaignExportedJson && (
+              <Banner
+                tone="ok"
+                title={`已导出剧本包 ${campaignExportedJson.filename}`}
+                actions={
+                  <Button
+                    variant="secondary"
+                    size="xs"
+                    onClick={() => {
+                      setCampaignBundleText(campaignExportedJson.rawJson);
+                      setCampaignTab("activate");
+                      toast("已载入至一键激活区", "ok");
+                    }}
+                  >
+                    <Play size={11} />
+                    前往一键激活测试
+                  </Button>
+                }
+              >
+                <div className="flex items-center gap-2 flex-wrap ak-mono text-[11px] mt-0.5">
+                  {campaignExportedJson.sha256 && (
+                    <Badge tone="emerald">
+                      SHA256: {campaignExportedJson.sha256.slice(0, 16)}...
+                    </Badge>
+                  )}
+                  <span>可直接分享给其他玩家，一键导入激活即可开玩。</span>
+                </div>
+              </Banner>
+            )}
+          </>
+        ) : (
+          /* Campaign Tab 2: Import & 1-Click Activate */
+          <>
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <span className="text-[12px] text-[var(--text-secondary)]">
+                读取任意分享的原创剧本包 (.akbundle.json)，自动导入地图、剧情、关卡绑定并一步激活！
+              </span>
+              <div className="flex items-center gap-1.5">
+                <Button
+                  variant="secondary"
+                  size="xs"
+                  onClick={() => campaignFileInputRef.current?.click()}
+                >
+                  <Upload size={11} />
+                  选择剧本 .akbundle.json
+                </Button>
+                <input
+                  ref={campaignFileInputRef}
+                  type="file"
+                  accept=".json,application/json"
+                  className="hidden"
+                  onChange={(e) => {
+                    void handleReadCampaignFile(e.target.files?.[0] || null);
+                    e.target.value = "";
+                  }}
+                />
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  onClick={() => {
+                    setCampaignBundleText("");
+                    setCampaignActivateResult(null);
+                  }}
+                >
+                  <Trash2 size={11} />
+                  清空
+                </Button>
+              </div>
+            </div>
+
+            <textarea
+              rows={7}
+              value={campaignBundleText}
+              onChange={(e) => setCampaignBundleText(e.target.value)}
+              placeholder="粘贴原创剧本 .akbundle.json 内容，或点击右上角「选择剧本 .akbundle.json」..."
+              className="ak-textarea ak-mono text-[12px]"
+            />
+
+            <div className="flex items-center justify-between gap-3 flex-wrap">
+              <label className="inline-flex items-center gap-2.5 px-3 py-1.5 bg-[var(--bg-inset)] border border-[var(--border-default)] rounded-[2px] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={campaignApplyLive}
+                  onChange={(e) => setCampaignApplyLive(e.target.checked)}
+                  className="accent-[var(--accent-yellow)] w-3.5 h-3.5 cursor-pointer"
+                />
+                <span className="text-[12px] font-medium text-[var(--text-primary)]">
+                  若当前在肉鸽局内则立即套用 (apply_live)
+                </span>
+                <Badge tone="neutral">玩家: {playerId || "default"}</Badge>
+              </label>
+
+              <Button
+                variant="primary"
+                size="md"
+                chamfer
+                loading={campaignActivating}
+                onClick={() => void handleCampaignActivate()}
+              >
+                <Rocket size={13} />
+                导入并一键激活剧本
+              </Button>
+            </div>
+
+            {campaignActivateResult && (
+              <Banner
+                tone={campaignActivateResult.ok ? "ok" : "danger"}
+                title={
+                  campaignActivateResult.ok
+                    ? `剧本激活成功：${campaignActivateResult.pack_name || campaignActivateResult.entry_pack_id || campaignActivateResult.pack_id || "Campaign"}`
+                    : "剧本激活未通过审计"
+                }
+              >
+                <div className="flex items-center gap-2 flex-wrap ak-mono text-[11px] mt-1">
+                  {(campaignActivateResult.entry_pack_id || campaignActivateResult.pack_id) && (
+                    <Badge tone="yellow">
+                      地图包: {campaignActivateResult.entry_pack_id || campaignActivateResult.pack_id}
+                    </Badge>
+                  )}
+                  {campaignActivateResult.story_activated && (
+                    <Badge tone="cyan">已激活剧情: {campaignActivateResult.story_activated}</Badge>
+                  )}
+                  {(campaignActivateResult.bound_carriers !== undefined ||
+                    campaignActivateResult.levels_bound !== undefined) && (
+                    <Badge tone="emerald">
+                      关卡绑定:{" "}
+                      {Array.isArray(campaignActivateResult.bound_carriers)
+                        ? campaignActivateResult.bound_carriers.length
+                        : Array.isArray(campaignActivateResult.levels_bound)
+                          ? campaignActivateResult.levels_bound.length
+                          : campaignActivateResult.levels_bound}
+                    </Badge>
+                  )}
+                  <Badge
+                    tone={
+                      campaignActivateResult.applied_live || campaignActivateResult.live_applied
+                        ? "emerald"
+                        : "neutral"
+                    }
+                  >
+                    {campaignActivateResult.applied_live || campaignActivateResult.live_applied
+                      ? `已实时注入局内 (${campaignActivateResult.live_zone_count ?? 0}层/${campaignActivateResult.live_node_count ?? 0}节点)`
+                      : "已设为下一局默认剧本"}
+                  </Badge>
+                </div>
+                {campaignActivateResult.errors && campaignActivateResult.errors.length > 0 && (
+                  <ul className="m-0 mt-1.5 pl-4 text-[11px] text-[var(--accent-crimson)] ak-mono">
+                    {campaignActivateResult.errors.map((err, idx) => (
+                      <li key={idx}>{err}</li>
+                    ))}
+                  </ul>
+                )}
+                {campaignActivateResult.warnings && campaignActivateResult.warnings.length > 0 && (
+                  <ul className="m-0 mt-1.5 pl-4 text-[11px] text-[var(--accent-amber)] ak-mono">
+                    {campaignActivateResult.warnings.map((w, idx) => (
+                      <li key={idx}>{w}</li>
+                    ))}
+                  </ul>
+                )}
+              </Banner>
+            )}
+          </>
+        )}
+      </Panel>
+
+      {/* Existing Full-Workspace Export Section (Preserved Intact) */}
       <Panel
         title="整合包选择性导出"
         code="EXPORT · AKBUNDLE/V1"
@@ -418,7 +1050,11 @@ export default function StudioBundleView() {
         bodyClassName="flex flex-col gap-3"
       >
         <div className="flex items-end gap-2.5 flex-wrap">
-          <Field label="整合包名称 (bundle_name)" htmlFor="studio-bundle-name" className="flex-1 min-w-[240px]">
+          <Field
+            label="整合包名称 (bundle_name)"
+            htmlFor="studio-bundle-name"
+            className="flex-1 min-w-[240px]"
+          >
             <Input
               id="studio-bundle-name"
               mono
@@ -427,7 +1063,13 @@ export default function StudioBundleView() {
               placeholder="rhodes_studio_bundle"
             />
           </Field>
-          <Button variant="primary" size="md" chamfer loading={exporting} onClick={() => void handleExport()}>
+          <Button
+            variant="primary"
+            size="md"
+            chamfer
+            loading={exporting}
+            onClick={() => void handleExport()}
+          >
             <Download size={13} />
             导出 .akbundle.json
           </Button>
@@ -519,7 +1161,7 @@ export default function StudioBundleView() {
         )}
       </Panel>
 
-      {/* Import & Conflict Audit Gate */}
+      {/* Existing Import & Conflict Audit Gate (Preserved Intact) */}
       <Panel
         title="整合包导入与冲突审计闸门"
         code="AUDIT GATE"
@@ -565,7 +1207,12 @@ export default function StudioBundleView() {
 
         <div className="flex items-center justify-between gap-3 flex-wrap pt-1">
           <div className="flex items-center gap-2 flex-wrap">
-            <Button variant="cyan" size="sm" loading={validating} onClick={() => void handleValidate()}>
+            <Button
+              variant="cyan"
+              size="sm"
+              loading={validating}
+              onClick={() => void handleValidate()}
+            >
               <ShieldCheck size={13} />
               校验与冲突审计
             </Button>
@@ -761,13 +1408,16 @@ export default function StudioBundleView() {
                       </thead>
                       <tbody className="divide-y divide-[var(--border-subtle)] ak-mono">
                         {audit.conflicts.map((c, i) => {
-                          const obj = typeof c === "string" ? { kind: "--", id: c, reason: "conflict" } : c;
+                          const obj =
+                            typeof c === "string" ? { kind: "--", id: c, reason: "conflict" } : c;
                           return (
                             <tr key={i} className="hover:bg-[var(--bg-hover)]/40">
                               <td className="py-1.5 px-2.5 text-[var(--text-secondary)]">
                                 {obj.kind || "--"}
                               </td>
-                              <td className="py-1.5 px-2.5 text-[var(--text-primary)]">{obj.id || "--"}</td>
+                              <td className="py-1.5 px-2.5 text-[var(--text-primary)]">
+                                {obj.id || "--"}
+                              </td>
                               <td className="py-1.5 px-2.5">
                                 <Badge tone={obj.reason === "builtin" ? "crimson" : "amber"}>
                                   {obj.reason === "builtin"
@@ -793,7 +1443,9 @@ export default function StudioBundleView() {
                   </Badge>
                 </div>
                 {audit.missing_refs.length === 0 ? (
-                  <div className="p-3 text-[11.5px] text-[var(--text-dim)]">全部关卡 / 干员 / 技能 / 敌人引用有效</div>
+                  <div className="p-3 text-[11.5px] text-[var(--text-dim)]">
+                    全部关卡 / 干员 / 技能 / 敌人引用有效
+                  </div>
                 ) : (
                   <div className="overflow-x-auto">
                     <table className="w-full text-left border-collapse text-[11.5px]">
@@ -806,14 +1458,19 @@ export default function StudioBundleView() {
                       </thead>
                       <tbody className="divide-y divide-[var(--border-subtle)] ak-mono">
                         {audit.missing_refs.map((m, i) => {
-                          const obj = typeof m === "string" ? { kind: "--", id: m, owner: "--" } : m;
+                          const obj =
+                            typeof m === "string" ? { kind: "--", id: m, owner: "--" } : m;
                           return (
                             <tr key={i} className="hover:bg-[var(--bg-hover)]/40">
                               <td className="py-1.5 px-2.5 text-[var(--text-secondary)]">
                                 {obj.kind || "--"}
                               </td>
-                              <td className="py-1.5 px-2.5 text-[var(--accent-crimson)]">{obj.id || "--"}</td>
-                              <td className="py-1.5 px-2.5 text-[var(--text-muted)]">{obj.owner || "--"}</td>
+                              <td className="py-1.5 px-2.5 text-[var(--accent-crimson)]">
+                                {obj.id || "--"}
+                              </td>
+                              <td className="py-1.5 px-2.5 text-[var(--text-muted)]">
+                                {obj.owner || "--"}
+                              </td>
                             </tr>
                           );
                         })}

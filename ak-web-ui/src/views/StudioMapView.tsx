@@ -16,7 +16,25 @@ import {
   Upload,
   X,
 } from "lucide-react";
-import { api, downloadJson, qp, readFileAsText, safeNum } from "../api/client";
+import {
+  api,
+  downloadJson,
+  qp,
+  readFileAsText,
+  safeNum,
+} from "../api/client";
+import {
+  FALLBACK_ZONE_PRESETS,
+  getDirectorPresets,
+  listDirectorArchives,
+  listStudioLevelsPicker,
+  listStudioStoriesPicker,
+  listThemeEndings,
+  type DirectorEndingOption,
+  type DirectorZonePreset,
+  type LevelPickerItem,
+  type StoryPickerItem,
+} from "../api/directorApi";
 import { useApp } from "../store/appStore";
 import { Badge, Button, Field, Input, Panel, SegmentedControl, Select, ToggleSwitch } from "../components";
 import {
@@ -40,6 +58,8 @@ import {
 } from "./studio/mapTypes";
 import { MapSvgCanvas } from "./studio/MapSvgCanvas";
 import { MapRulesTechPanel } from "./studio/MapRulesTechPanel";
+import { LiveDirectorPanel, NodeExtendedConfigEditor } from "./studio/LiveDirectorPanel";
+import { RunArchiveDrawer } from "./studio/RunArchiveDrawer";
 
 const DEFAULT_RULES: StudioRulesState = {
   endless_mode: false,
@@ -61,11 +81,22 @@ export default function StudioMapView() {
   const [selectedNodeId, setSelectedNodeId] = useState<string>("");
   const [linkMode, setLinkMode] = useState<boolean>(false);
   const [linkSourceId, setLinkSourceId] = useState<string>("");
-  const [workbenchTab, setWorkbenchTab] = useState<"map" | "rules">("map");
+  const [workbenchTab, setWorkbenchTab] = useState<"live" | "archives" | "editor" | "rules">("live");
   const [metaExpanded, setMetaExpanded] = useState<boolean>(false);
   const [loadingPacks, setLoadingPacks] = useState<boolean>(false);
   const [savingPack, setSavingPack] = useState<boolean>(false);
   const [applyingPack, setApplyingPack] = useState<boolean>(false);
+
+  // Director, Archives & Shared Reference Pickers (Stories, S5 Levels, Presets, Endings)
+  const [liveActive, setLiveActive] = useState<boolean>(false);
+  const [liveZoneNum, setLiveZoneNum] = useState<number>(1);
+  const [archivesCount, setArchivesCount] = useState<number>(0);
+  const [directorRefreshTick, setDirectorRefreshTick] = useState<number>(0);
+  const [storiesPicker, setStoriesPicker] = useState<StoryPickerItem[]>([]);
+  const [levelsPicker, setLevelsPicker] = useState<LevelPickerItem[]>([]);
+  const [directorPresets, setDirectorPresets] = useState<DirectorZonePreset[]>(FALLBACK_ZONE_PRESETS);
+  const [packPresets, setPackPresets] = useState<DirectorZonePreset[]>(FALLBACK_ZONE_PRESETS);
+  const [packEndings, setPackEndings] = useState<DirectorEndingOption[]>([]);
 
   // Stage search inside Node Inspector
   const [stageQuery, setStageQuery] = useState<string>("");
@@ -224,7 +255,70 @@ export default function StudioMapView() {
     void loadPacks(true);
     void loadRules(true);
     void loadTechTree(true);
+    void listStudioStoriesPicker().then(setStoriesPicker);
+    void listStudioLevelsPicker().then(setLevelsPicker);
+    void listDirectorArchives()
+      .then((list) => setArchivesCount(list.length))
+      .catch(() => {
+        // Archives endpoint may be empty or offline
+      });
   }, [refreshTick, loadPacks, loadRules, loadTechTree]);
+
+  useEffect(() => {
+    void getDirectorPresets(pack.theme || "rogue_5").then(setPackPresets);
+    void listThemeEndings(pack.theme || "rogue_5").then(setPackEndings);
+  }, [pack.theme, refreshTick]);
+
+  const handleDirectorPresetsTheme = useCallback((rogueTheme: string) => {
+    void getDirectorPresets(rogueTheme || "rogue_5").then(setDirectorPresets);
+  }, []);
+
+  const handleLiveStatusChange = useCallback((active: boolean, currentZone: number) => {
+    setLiveActive(active);
+    setLiveZoneNum(currentZone);
+  }, []);
+
+  const handleArchiveSaved = useCallback(() => {
+    setDirectorRefreshTick((t) => t + 1);
+    void listDirectorArchives()
+      .then((list) => setArchivesCount(list.length))
+      .catch(() => {});
+  }, []);
+
+  const handleArchiveConvertedToPack = useCallback(
+    async (packId: string) => {
+      await loadPacks(true, packId, true);
+      setWorkbenchTab("editor");
+    },
+    [loadPacks],
+  );
+
+  const handleApplyPresetToPackZone = (presetId: string) => {
+    if (!presetId || !currentZone) return;
+    const preset = packPresets.find((p) => p.id === presetId);
+    if (!preset) return;
+    if (
+      currentZone.nodes.length > 0 &&
+      !window.confirm(`确定用官方预设「${preset.name}」替换当前 Zone ${currentZone.zone_index} 的节点布局吗？`)
+    ) {
+      return;
+    }
+    const stampedNodes = preset.zone_data.nodes.map((n) => ({
+      ...n,
+      next: [...n.next],
+      custom_rewards: n.custom_rewards
+        ? {
+            ...n.custom_rewards,
+            relics: [...(n.custom_rewards.relics || [])],
+            tickets: [...(n.custom_rewards.tickets || [])],
+          }
+        : undefined,
+    }));
+    mutateCurrentZone(() => stampedNodes);
+    setSelectedNodeId(stampedNodes[0]?.id || "");
+    setLinkSourceId("");
+    toast(`已将官方预设「${preset.name}」套用到 Zone ${currentZone.zone_index}`, "ok");
+  };
 
   const handleSelectPack = async (targetId: string) => {
     if (!targetId) return;
@@ -639,15 +733,15 @@ export default function StudioMapView() {
 
   return (
     <div className="flex flex-col gap-3">
-      {/* Compact Tactical Pack Toolbar (Intentional 2-row non-wrapping command bar) */}
+      {/* Compact Tactical 4-Mode Workbench Header */}
       <div className="ak-panel px-3 py-2 flex flex-col gap-2">
-        {/* Row 1: Mode Switcher + Actions */}
+        {/* Row 1: 4-Mode Switcher + Mode-Specific Actions */}
         <div className="flex items-center justify-between gap-2 flex-wrap">
-          <div className="flex items-center gap-2.5 min-w-0">
+          <div className="flex items-center gap-2.5 min-w-0 flex-wrap">
             <div className="flex items-center gap-1.5 pr-2.5 border-r border-[var(--border-default)] shrink-0">
               <span className="w-2 h-2 bg-[var(--accent-yellow)] shrink-0" />
               <span className="ak-mono text-[10.5px] font-bold tracking-[0.14em] uppercase text-[var(--text-muted)]">
-                S2 // MAP MAKER
+                S2 // DIRECTOR & MAP
               </span>
             </div>
 
@@ -656,10 +750,33 @@ export default function StudioMapView() {
               value={workbenchTab}
               onChange={setWorkbenchTab}
               options={[
-                { value: "map", label: "地图拓扑" },
+                {
+                  value: "live",
+                  label: "局内实时导演 LIVE",
+                  badge: liveActive ? (
+                    <span className="inline-flex items-center gap-1 ak-mono text-[9.5px] text-[var(--accent-emerald)]">
+                      <span className="w-1.5 h-1.5 rounded-full bg-[var(--accent-emerald)] ak-pulse-dot" />
+                      Z{liveZoneNum}
+                    </span>
+                  ) : undefined,
+                },
+                {
+                  value: "archives",
+                  label: "种子档案 & 战报卡",
+                  badge: (
+                    <span className="ak-mono text-[10px] opacity-80">{archivesCount}</span>
+                  ),
+                },
+                {
+                  value: "editor",
+                  label: "离线地图包编辑器",
+                  badge: dirty ? (
+                    <span className="w-1.5 h-1.5 rounded-full bg-[var(--accent-yellow)]" />
+                  ) : undefined,
+                },
                 {
                   value: "rules",
-                  label: "规则 & 20 节点科技树",
+                  label: "科技树 & 运行规则",
                   badge: (
                     <span className="ak-mono text-[10px] opacity-80">
                       {activeTechCount}/{techTotal}
@@ -670,8 +787,8 @@ export default function StudioMapView() {
             />
           </div>
 
-          <div className="flex items-center gap-1.5 flex-wrap">
-            {workbenchTab === "map" && (
+          {workbenchTab === "editor" && (
+            <div className="flex items-center gap-1.5 flex-wrap">
               <Button
                 variant="secondary"
                 size="sm"
@@ -682,138 +799,140 @@ export default function StudioMapView() {
                 包配置
                 {metaExpanded ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
               </Button>
-            )}
-            <div className="w-[1px] h-4 bg-[var(--border-default)] mx-0.5 hidden sm:block" />
-            <Button variant="secondary" size="sm" onClick={handleNewPack}>
-              <Plus size={12} />
-              新建
-            </Button>
-            <Button variant="cyan" size="sm" loading={savingPack} onClick={() => void handleSavePack()}>
-              <Save size={12} />
-              保存
-            </Button>
-            <Button
-              variant="danger"
-              size="sm"
-              disabled={!deleteGuard.canDelete}
-              title={deleteGuard.title}
-              onClick={() => void handleDeletePack()}
-            >
-              <Trash2 size={12} />
-            </Button>
-            <Button variant="ghost" size="sm" onClick={handleExportPack} title="导出 .akrogue.json">
-              <Download size={12} />
-              导出
-            </Button>
-            <Button
-              variant="ghost"
-              size="sm"
-              onClick={() => importInputRef.current?.click()}
-              title="导入 .akrogue.json"
-            >
-              <Upload size={12} />
-              导入
-            </Button>
-            <input
-              ref={importInputRef}
-              type="file"
-              accept=".json,application/json"
-              className="hidden"
-              onChange={(e) => {
-                void handleImportFile(e.target.files?.[0] || null);
-                e.target.value = "";
-              }}
-            />
-            <Button
-              variant="ghost"
-              size="sm"
-              loading={loadingPacks}
-              onClick={() => void loadPacks(false, "", true)}
-              title="刷新包列表"
-            >
-              <RefreshCw size={12} />
-            </Button>
-            <Button
-              variant="primary"
-              size="sm"
-              chamfer
-              loading={applyingPack}
-              onClick={() => void handleApplyToRun()}
-            >
-              <Play size={12} />
-              注入当前对局
-            </Button>
-          </div>
+              <div className="w-[1px] h-4 bg-[var(--border-default)] mx-0.5 hidden sm:block" />
+              <Button variant="secondary" size="sm" onClick={handleNewPack}>
+                <Plus size={12} />
+                新建
+              </Button>
+              <Button variant="cyan" size="sm" loading={savingPack} onClick={() => void handleSavePack()}>
+                <Save size={12} />
+                保存
+              </Button>
+              <Button
+                variant="danger"
+                size="sm"
+                disabled={!deleteGuard.canDelete}
+                title={deleteGuard.title}
+                onClick={() => void handleDeletePack()}
+              >
+                <Trash2 size={12} />
+              </Button>
+              <Button variant="ghost" size="sm" onClick={handleExportPack} title="导出 .akrogue.json">
+                <Download size={12} />
+                导出
+              </Button>
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => importInputRef.current?.click()}
+                title="导入 .akrogue.json"
+              >
+                <Upload size={12} />
+                导入
+              </Button>
+              <input
+                ref={importInputRef}
+                type="file"
+                accept=".json,application/json"
+                className="hidden"
+                onChange={(e) => {
+                  void handleImportFile(e.target.files?.[0] || null);
+                  e.target.value = "";
+                }}
+              />
+              <Button
+                variant="ghost"
+                size="sm"
+                loading={loadingPacks}
+                onClick={() => void loadPacks(false, "", true)}
+                title="刷新包列表"
+              >
+                <RefreshCw size={12} />
+              </Button>
+              <Button
+                variant="primary"
+                size="sm"
+                chamfer
+                loading={applyingPack}
+                onClick={() => void handleApplyToRun()}
+              >
+                <Play size={12} />
+                注入当前对局
+              </Button>
+            </div>
+          )}
         </div>
 
-        {/* Row 2: Pack Selector + Badges + Start Bonus Telemetry */}
-        <div className="flex items-center justify-between gap-3 pt-2 border-t border-[var(--border-subtle)] flex-wrap">
-          <div className="flex items-center gap-2 min-w-0 flex-wrap">
-            <Select
-              id="studio-pack-select"
-              data-testid="studio-pack-select"
-              aria-label="选择肉鸽地图包"
-              compact
-              value={originalId || (loadingPacks ? "" : pack.id)}
-              onChange={(e) => void handleSelectPack(e.target.value)}
-              className="!w-[260px] sm:!w-[300px]"
-            >
-              {!packs.length && (
-                <option value="">{loadingPacks ? "(加载地图包...)" : "(暂无地图包)"}</option>
-              )}
-              {packs.map((p) => {
-                const isBuiltin = Boolean(p.builtin ?? p.is_builtin);
-                const id = String(p.id || "");
-                return (
-                  <option key={id} value={id}>
-                    {`${isBuiltin ? "[内置]" : "[自制]"} ${p.name || id} (${p.theme || "--"})`}
-                  </option>
-                );
-              })}
-              {!loadingPacks &&
-                !originalId &&
-                pack.id &&
-                !packs.some((p) => String(p.id) === pack.id) && (
-                  <option value={pack.id}>{`[草稿] ${pack.name} (${pack.id})`}</option>
+        {/* Row 2 (Pack Editor only): Pack Selector + Badges + Start Bonus Telemetry */}
+        {workbenchTab === "editor" && (
+          <div className="flex items-center justify-between gap-3 pt-2 border-t border-[var(--border-subtle)] flex-wrap">
+            <div className="flex items-center gap-2 min-w-0 flex-wrap">
+              <Select
+                id="studio-pack-select"
+                data-testid="studio-pack-select"
+                aria-label="选择肉鸽地图包"
+                compact
+                value={originalId || (loadingPacks ? "" : pack.id)}
+                onChange={(e) => void handleSelectPack(e.target.value)}
+                className="!w-[260px] sm:!w-[300px]"
+              >
+                {!packs.length && (
+                  <option value="">{loadingPacks ? "(加载地图包...)" : "(暂无地图包)"}</option>
                 )}
-            </Select>
+                {packs.map((p) => {
+                  const isBuiltin = Boolean(p.builtin ?? p.is_builtin);
+                  const id = String(p.id || "");
+                  return (
+                    <option key={id} value={id}>
+                      {`${isBuiltin ? "[内置]" : "[自制]"} ${p.name || id} (${p.theme || "--"})`}
+                    </option>
+                  );
+                })}
+                {!loadingPacks &&
+                  !originalId &&
+                  pack.id &&
+                  !packs.some((p) => String(p.id) === pack.id) && (
+                    <option value={pack.id}>{`[草稿] ${pack.name} (${pack.id})`}</option>
+                  )}
+              </Select>
 
-            <Badge tone={pack.builtin ? "amber" : "emerald"}>
-              {pack.builtin ? "内置模板" : "自制包"}
-            </Badge>
-            <Badge tone="neutral">
-              {pack.zones.length} 层 · {totalNodes} 节点
-            </Badge>
-            {dirty && <Badge tone="yellow">未保存</Badge>}
-            {pack.description && (
-              <span className="text-[11.5px] text-[var(--text-muted)] truncate max-w-[260px] hidden 2xl:inline">
-                {pack.description}
+              <Badge tone={pack.builtin ? "amber" : "emerald"}>
+                {pack.builtin ? "内置模板" : "自制包"}
+              </Badge>
+              <Badge tone="neutral">
+                {pack.zones.length} 层 · {totalNodes} 节点
+              </Badge>
+              {dirty && <Badge tone="yellow">未保存</Badge>}
+              {pack.description && (
+                <span className="text-[11.5px] text-[var(--text-muted)] truncate max-w-[260px] hidden 2xl:inline">
+                  {pack.description}
+                </span>
+              )}
+            </div>
+
+            <div className="ak-mono text-[10.5px] flex items-center gap-2.5 shrink-0 text-[var(--text-muted)]">
+              <span className="text-[var(--text-dim)] uppercase tracking-wider">START BONUS</span>
+              <span>
+                锭 <strong className="text-[var(--accent-amber)]">+{pack.start_bonus.gold}</strong>
               </span>
-            )}
+              <span>
+                希望 <strong className="text-[var(--accent-cyan)]">+{pack.start_bonus.hope}</strong>
+              </span>
+              <span>
+                生命 <strong className="text-[var(--accent-emerald)]">+{pack.start_bonus.hp}</strong>
+              </span>
+              <span>
+                护盾 <strong className="text-[var(--text-primary)]">+{pack.start_bonus.shield}</strong>
+              </span>
+              {pack.start_bonus.relics.length > 0 && (
+                <Badge tone="cyan">藏品 ×{pack.start_bonus.relics.length}</Badge>
+              )}
+            </div>
           </div>
-
-          <div className="ak-mono text-[10.5px] flex items-center gap-2.5 shrink-0 text-[var(--text-muted)]">
-            <span className="text-[var(--text-dim)] uppercase tracking-wider">START BONUS</span>
-            <span>
-              锭 <strong className="text-[var(--accent-amber)]">+{pack.start_bonus.gold}</strong>
-            </span>
-            <span>
-              希望 <strong className="text-[var(--accent-cyan)]">+{pack.start_bonus.hope}</strong>
-            </span>
-            <span>
-              生命 <strong className="text-[var(--accent-emerald)]">+{pack.start_bonus.hp}</strong>
-            </span>
-            <span>
-              护盾 <strong className="text-[var(--text-primary)]">+{pack.start_bonus.shield}</strong>
-            </span>
-            {pack.start_bonus.relics.length > 0 && (
-              <Badge tone="cyan">藏品 ×{pack.start_bonus.relics.length}</Badge>
-            )}
-          </div>
-        </div>
+        )}
 
         {/* Expandable Pack Metadata & Start Bonus Editor */}
-        {workbenchTab === "map" && metaExpanded && (
+        {workbenchTab === "editor" && metaExpanded && (
           <div className="pt-2.5 border-t border-[var(--border-subtle)] flex flex-col gap-2.5">
             <div className="grid grid-cols-1 md:grid-cols-4 gap-2.5">
               <Field label="包 ID (pack.id)" htmlFor="studio-pack-id">
@@ -945,9 +1064,37 @@ export default function StudioMapView() {
         )}
       </div>
 
-      {/* Mode 1: Dominant 2-Column Tactical Map Workbench (fits cleanly above the fold at 1440x880!) */}
-      {workbenchTab === "map" ? (
-        <div className="grid grid-cols-1 xl:grid-cols-[minmax(0,1fr)_344px] gap-3 items-stretch">
+      {/* Mode 1: Live In-Run Roguelike Map Director */}
+      {workbenchTab === "live" ? (
+        <LiveDirectorPanel
+          themeMode={theme}
+          playerId={playerId}
+          refreshTick={refreshTick + directorRefreshTick}
+          stories={storiesPicker}
+          levels={levelsPicker}
+          presets={directorPresets}
+          onPresetsThemeChange={handleDirectorPresetsTheme}
+          onArchiveSaved={handleArchiveSaved}
+          onLiveStatusChange={handleLiveStatusChange}
+          onSwitchToEditor={() => setWorkbenchTab("editor")}
+          onSwitchToArchives={() => setWorkbenchTab("archives")}
+        />
+      ) : workbenchTab === "archives" ? (
+        /* Mode 2: Seed Map Archive Library & PRTS/Endfield Battle Report Card */
+        <RunArchiveDrawer
+          themeMode={theme}
+          playerId={playerId}
+          refreshTick={refreshTick + directorRefreshTick}
+          onArchivesCountChange={setArchivesCount}
+          onConvertedToPack={(packId) => void handleArchiveConvertedToPack(packId)}
+          onReplayedLive={() => {
+            setDirectorRefreshTick((t) => t + 1);
+            setWorkbenchTab("live");
+          }}
+        />
+      ) : workbenchTab === "editor" ? (
+        /* Mode 3: Enhanced Offline Pack Editor */
+        <div className="grid grid-cols-1 xl:grid-cols-[minmax(0,1fr)_364px] gap-3 items-stretch">
         {/* Left: Interactive Coordinate Map Panel */}
         <Panel reticle accent="yellow" noPad className="min-w-0">
           {/* Zone Tabs + Canvas Tools */}
@@ -990,6 +1137,20 @@ export default function StudioMapView() {
             </div>
 
             <div className="flex items-center gap-1.5 flex-wrap">
+              <Select
+                compact
+                aria-label="套用官方单层预设"
+                value=""
+                onChange={(e) => handleApplyPresetToPackZone(e.target.value)}
+                className="!w-[162px]"
+              >
+                <option value="">套用官方单层预设...</option>
+                {packPresets.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {`${p.name} (${p.node_count}格)`}
+                  </option>
+                ))}
+              </Select>
               <Button variant="secondary" size="xs" onClick={handleAddNode}>
                 <Plus size={11} />
                 添加节点
@@ -1078,7 +1239,7 @@ export default function StudioMapView() {
           code={selectedNode ? `NODE #${selectedNode.id}` : "INSPECTOR"}
           accent={selectedNode ? "cyan" : "none"}
           className="h-full"
-          bodyClassName="flex flex-col gap-3"
+          bodyClassName="flex flex-col gap-3 max-h-[760px] overflow-y-auto ak-scroll"
         >
           {!selectedNode ? (
             <div className="flex-1 flex flex-col items-center justify-center text-center py-10 px-4 border border-dashed border-[var(--border-default)] rounded-[2px] bg-[var(--bg-inset)]/50">
@@ -1224,6 +1385,16 @@ export default function StudioMapView() {
                   )}
                 </div>
               </div>
+
+              {/* Extended Node Config: Instant Clear, Custom Rewards, S3 Story, S5 Custom Level */}
+              <NodeExtendedConfigEditor
+                node={selectedNode}
+                theme={pack.theme}
+                endings={packEndings}
+                stories={storiesPicker}
+                levels={levelsPicker}
+                onChange={updateSelectedNode}
+              />
 
               {/* Clean Outgoing Edge Chips */}
               <div className="flex flex-col gap-1.5 pt-1 border-t border-[var(--border-subtle)]">

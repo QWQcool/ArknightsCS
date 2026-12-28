@@ -22,6 +22,7 @@
 #include "mod_state.h"
 #include "admin_client.h"
 #include "battle_trainer.h"
+#include "director_store.h"
 #include "dps_meter.h"
 #include "gm_store.h"
 #include "illust_fallback.h"
@@ -179,6 +180,7 @@ DWORD WINAPI ModWorkerThread(LPVOID)
     if (InterlockedCompareExchange(&g_stop, 0, 0))
         return 0;
     ak::gm_store::Init();
+    ak::director_store::Init();
 
     // 2. Wait for GameAssembly.dll
     SetStatusText("waiting for GameAssembly.dll");
@@ -480,6 +482,7 @@ void AkMod_Shutdown(void)
 
     // 1. Stop async HTTP callbacks immediately so no callback touches modules during teardown.
     ak::gm_store::StopCallbacks();
+    ak::director_store::StopCallbacks();
     ak::admin_client::Shutdown();
 
     // 2. Join worker thread cleanly (ONLY close/null handle when WaitForSingleObject == WAIT_OBJECT_0).
@@ -511,6 +514,7 @@ void AkMod_Shutdown(void)
     ak::admin_client::Shutdown();
     const bool adminExited = ak::admin_client::IsShutdownClean();
     ak::gm_store::Shutdown();
+    ak::director_store::Shutdown();
 
     // 3. Two-phase inline detour teardown:
     //    Phase A: restore all original prologues WITHOUT freeing trampolines yet.

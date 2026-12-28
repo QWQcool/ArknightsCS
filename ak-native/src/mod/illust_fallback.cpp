@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <deque>
@@ -110,6 +111,14 @@ MethodInfo      *g_miSpriteCreate8  = nullptr;
 MethodInfo      *g_miImgSetSprite   = nullptr;
 MethodInfo      *g_miImgSetMaterial = nullptr;
 MethodInfo      *g_miImgSetAspect   = nullptr;
+
+// Optional cached RectTransform APIs for custom PNG transforms (strictly guarded)
+MethodInfo      *g_miImgGetRectTransform = nullptr;
+MethodInfo      *g_miRtGetAnchoredPos    = nullptr;
+MethodInfo      *g_miRtSetAnchoredPos    = nullptr;
+MethodInfo      *g_miRtSetLocalScale     = nullptr;
+bool             g_rtApiChecked          = false;
+bool             g_rtApiReady            = false;
 
 // ---- UTF-8 / Path helpers ----
 
@@ -324,8 +333,26 @@ void LoadJsonConfigLocked(bool iniEnabled)
                         cfg.overrides[k] = val.s_val;
                 }
             }
-            Log("[illust_fallback] loaded config from %s (overrides=%d)",
-                chosenPath.c_str(), (int)cfg.overrides.size());
+            if (const auto *tr = root.GetObj("transforms"))
+            {
+                cfg.transforms.clear();
+                for (const auto &[k, val] : *tr)
+                {
+                    if (k.empty() || !val.IsObject())
+                        continue;
+                    IllustTransform t;
+                    float ox = val.GetFloat("offset_x", 0.0f);
+                    float oy = val.GetFloat("offset_y", 0.0f);
+                    float sc = val.GetFloat("scale", 1.0f);
+                    if (std::isfinite(ox)) t.offset_x = std::clamp(ox, -4096.0f, 4096.0f);
+                    if (std::isfinite(oy)) t.offset_y = std::clamp(oy, -4096.0f, 4096.0f);
+                    if (std::isfinite(sc) && sc > 0.0f) t.scale = std::clamp(sc, 0.05f, 10.0f);
+                    t.flip_x = val.GetBool("flip_x", false);
+                    cfg.transforms[k] = t;
+                }
+            }
+            Log("[illust_fallback] loaded config from %s (overrides=%d, transforms=%d)",
+                chosenPath.c_str(), (int)cfg.overrides.size(), (int)cfg.transforms.size());
         }
         else
         {
@@ -347,6 +374,8 @@ void LoadJsonConfigLocked(bool iniEnabled)
     g_status.missing_use_placeholder_png = g_cfg.missing_use_placeholder_png;
     g_status.placeholder_png = g_cfg.placeholder_png;
     g_status.overrides = g_cfg.overrides;
+    g_status.transforms = g_cfg.transforms;
+    g_status.transform_count = g_cfg.transforms.size();
     ScanDiscoveredPngsLocked();
 }
 
@@ -595,6 +624,136 @@ bool EnsureImageSettersResolved(Il2CppObject *imgObj)
     g_miImgSetMaterial = FindConcreteMethod(imgCls, "set_material", 1);
     g_miImgSetAspect   = FindConcreteMethod(imgCls, "set_preserveAspect", 1);
     return g_miImgSetSprite != nullptr;
+}
+
+bool EnsureRectTransformApiResolved(Il2CppObject *imgObj)
+{
+    if (g_rtApiChecked)
+        return g_rtApiReady;
+    g_rtApiChecked = true;
+    g_rtApiReady = false;
+
+    Il2CppApi &api = ir::Api();
+    if (!api.il2cpp_class_value_size || !api.il2cpp_object_unbox)
+        return false;
+
+    Il2CppClass *vec2Cls = ir::FindClass("UnityEngine.Vector2");
+    Il2CppClass *vec3Cls = ir::FindClass("UnityEngine.Vector3");
+    if (!vec2Cls || !vec3Cls)
+        return false;
+
+    uint32_t align2 = 0, align3 = 0;
+    int32_t sz2 = api.il2cpp_class_value_size(vec2Cls, &align2);
+    int32_t sz3 = api.il2cpp_class_value_size(vec3Cls, &align3);
+    if (sz2 != 8 || sz3 != 12)
+        return false;
+
+    Il2CppClass *imgCls = nullptr;
+    if (imgObj)
+        imgCls = api.il2cpp_object_get_class ? api.il2cpp_object_get_class(imgObj) : imgObj->klass;
+    if (!imgCls)
+        imgCls = ir::FindClass("UnityEngine.UI.Image");
+    Il2CppClass *rtCls = ir::FindClass("UnityEngine.RectTransform");
+    if (!imgCls || !rtCls)
+        return false;
+
+    const char *vec2Param[1] = {"UnityEngine.Vector2"};
+    const char *vec3Param[1] = {"UnityEngine.Vector3"};
+    g_miImgGetRectTransform = FindConcreteMethod(imgCls, "get_rectTransform", 0);
+    g_miRtGetAnchoredPos    = FindConcreteMethod(rtCls, "get_anchoredPosition", 0);
+    g_miRtSetAnchoredPos    = FindConcreteMethod(rtCls, "set_anchoredPosition", 1, vec2Param);
+    g_miRtSetLocalScale     = FindConcreteMethod(rtCls, "set_localScale", 1, vec3Param);
+
+    g_rtApiReady = (g_miImgGetRectTransform != nullptr) &&
+                   (g_miRtSetLocalScale != nullptr || (g_miRtGetAnchoredPos != nullptr && g_miRtSetAnchoredPos != nullptr));
+    return g_rtApiReady;
+}
+
+bool LookupIllustTransform(const std::string &charId, const std::string &illustId,
+                           const std::string &pngFilename, IllustTransform &outTr)
+{
+    std::lock_guard<std::mutex> lk(g_mu);
+    if (g_cfg.transforms.empty())
+        return false;
+    if (!illustId.empty())
+    {
+        auto it = g_cfg.transforms.find(illustId);
+        if (it != g_cfg.transforms.end()) { outTr = it->second; return true; }
+    }
+    if (!charId.empty())
+    {
+        auto it = g_cfg.transforms.find(charId);
+        if (it != g_cfg.transforms.end()) { outTr = it->second; return true; }
+    }
+    if (!pngFilename.empty())
+    {
+        auto it = g_cfg.transforms.find(pngFilename);
+        if (it != g_cfg.transforms.end()) { outTr = it->second; return true; }
+    }
+    return false;
+}
+
+bool IsIdentityTransform(const IllustTransform &t)
+{
+    return std::fabs(t.offset_x) < 1e-3f &&
+           std::fabs(t.offset_y) < 1e-3f &&
+           std::fabs(t.scale - 1.0f) < 1e-3f &&
+           !t.flip_x;
+}
+
+bool ApplyTransformToImageIfSafe(Il2CppObject *img, const IllustTransform &tr, std::string &detailOut)
+{
+    if (!img || IsIdentityTransform(tr))
+        return false;
+    if (!EnsureRectTransformApiResolved(img) || !g_miImgGetRectTransform)
+        return false;
+
+    std::string excErr;
+    Il2CppObject *rt = InvokeChecked(g_miImgGetRectTransform, img, nullptr, &excErr);
+    if (!rt || !excErr.empty())
+        return false;
+
+    bool appliedAny = false;
+    if (g_miRtSetLocalScale && (std::fabs(tr.scale - 1.0f) >= 1e-3f || tr.flip_x))
+    {
+        float sx = tr.flip_x ? -tr.scale : tr.scale;
+        alignas(16) float scaleVec[4] = { sx, tr.scale, 1.0f, 0.0f };
+        void *scaleArgs[1] = { scaleVec };
+        excErr.clear();
+        InvokeChecked(g_miRtSetLocalScale, rt, scaleArgs, &excErr);
+        if (excErr.empty())
+            appliedAny = true;
+    }
+
+    if (g_miRtGetAnchoredPos && g_miRtSetAnchoredPos &&
+        (std::fabs(tr.offset_x) >= 1e-3f || std::fabs(tr.offset_y) >= 1e-3f))
+    {
+        excErr.clear();
+        Il2CppObject *posObj = InvokeChecked(g_miRtGetAnchoredPos, rt, nullptr, &excErr);
+        if (posObj && excErr.empty() && ir::Api().il2cpp_object_unbox)
+        {
+            const float *curPos = (const float *)ir::Api().il2cpp_object_unbox(posObj);
+            if (curPos && !IsBadReadPtr(curPos, 2 * sizeof(float)) &&
+                std::isfinite(curPos[0]) && std::isfinite(curPos[1]))
+            {
+                alignas(16) float nextPos[4] = { curPos[0] + tr.offset_x, curPos[1] + tr.offset_y, 0.0f, 0.0f };
+                void *posArgs[1] = { nextPos };
+                excErr.clear();
+                InvokeChecked(g_miRtSetAnchoredPos, rt, posArgs, &excErr);
+                if (excErr.empty())
+                    appliedAny = true;
+            }
+        }
+    }
+
+    if (appliedAny)
+    {
+        char tBuf[128];
+        _snprintf_s(tBuf, sizeof(tBuf), _TRUNCATE, " [dx=%.1f dy=%.1f s=%.2f%s]",
+                    tr.offset_x, tr.offset_y, tr.scale, tr.flip_x ? " flipX" : "");
+        detailOut = tBuf;
+    }
+    return appliedAny;
 }
 
 bool LoadCustomSpriteOnMainThread(const std::string &pngPath, SpriteCacheEntry &outEntry, std::string &errOut)
@@ -858,16 +1017,27 @@ Il2CppObject *HandleCtrlLoad(Il2CppObject *self, void *skinArg, Il2CppObject *pa
 
                     std::string tag = !illustId.empty() ? illustId : charId;
                     std::string fname = WideToUtf8(fs::path(Utf8ToWide(pngPath)).filename().wstring());
-                    char dimBuf[128];
-                    _snprintf_s(dimBuf, sizeof(dimBuf), _TRUNCATE, "%s (%dx%d)",
-                                fname.c_str(), entry.width, entry.height);
+                    std::string transformNote;
+                    IllustTransform tr;
+                    if (LookupIllustTransform(charId, illustId, fname, tr))
+                    {
+                        if (!ApplyTransformToImageIfSafe(img, tr, transformNote) && !IsIdentityTransform(tr))
+                        {
+                            Log("[illust_fallback] transform metadata recorded for %s (dx=%.1f, dy=%.1f, scale=%.2f, flip_x=%d; RectTransform skipped)",
+                                tag.c_str(), tr.offset_x, tr.offset_y, tr.scale, tr.flip_x ? 1 : 0);
+                        }
+                    }
+
+                    char dimBuf[192];
+                    _snprintf_s(dimBuf, sizeof(dimBuf), _TRUNCATE, "%s (%dx%d)%s",
+                                fname.c_str(), entry.width, entry.height, transformNote.c_str());
                     {
                         std::lock_guard<std::mutex> lk(g_mu);
                         ++g_status.custom_png_hits;
                         PushEventLocked("PNG", tag, dimBuf);
                     }
-                    Log("[illust_fallback] custom PNG applied: %s <- %s (%dx%d)",
-                        tag.c_str(), pngPath.c_str(), entry.width, entry.height);
+                    Log("[illust_fallback] custom PNG applied: %s <- %s (%dx%d)%s",
+                        tag.c_str(), pngPath.c_str(), entry.width, entry.height, transformNote.c_str());
                 }
             }
             else if (!err.empty())
@@ -1133,6 +1303,12 @@ void Shutdown()
     g_miImgSetSprite = nullptr;
     g_miImgSetMaterial = nullptr;
     g_miImgSetAspect = nullptr;
+    g_miImgGetRectTransform = nullptr;
+    g_miRtGetAnchoredPos = nullptr;
+    g_miRtSetAnchoredPos = nullptr;
+    g_miRtSetLocalScale = nullptr;
+    g_rtApiChecked = false;
+    g_rtApiReady = false;
     Log("[illust_fallback] shutdown");
 }
 

@@ -13,10 +13,13 @@ from .slots_and_illusts import (
     create_profile_slot,
     delete_illust_file,
     delete_profile_slot,
+    get_illust_transforms,
     get_illust_workshop_state,
+    get_portrait_index,
     list_profile_slots,
     resolve_illust_file_path,
     update_illust_config,
+    update_illust_transform,
     upload_illust_png,
 )
 
@@ -65,6 +68,15 @@ class IllustConfigUpdateReq(BaseModel):
     remove_override: str | None = None
     overrides: dict[str, str] | None = None
     trigger_reload: bool = True
+
+
+class IllustTransformUpdateReq(BaseModel):
+    key: str
+    offset_x: float = 0.0
+    offset_y: float = 0.0
+    scale: float = 1.0
+    flip_x: bool = False
+    reset: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -139,6 +151,31 @@ async def admin_slots_delete(
 @router.get("/illusts/state")
 async def admin_illusts_state():
     return get_illust_workshop_state()
+
+
+@router.get("/illusts/transforms")
+async def admin_illusts_get_transforms():
+    return get_illust_transforms()
+
+
+@router.post("/illusts/transforms")
+async def admin_illusts_update_transform(req: IllustTransformUpdateReq):
+    try:
+        return update_illust_transform(
+            req.key,
+            offset_x=req.offset_x,
+            offset_y=req.offset_y,
+            scale=req.scale,
+            flip_x=req.flip_x,
+            reset=req.reset,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.get("/illusts/portrait-index")
+async def admin_illusts_portrait_index():
+    return get_portrait_index()
 
 
 @router.get("/illusts/file/{filename}")

@@ -31,6 +31,13 @@ struct IllustEvent {
     std::string detail;
 };
 
+struct IllustTransform {
+    float offset_x = 0.0f;
+    float offset_y = 0.0f;
+    float scale    = 1.0f;
+    bool  flip_x   = false;
+};
+
 struct Config {
     bool        enabled = true;
     std::string default_fallback_e1 = "arts/characters/char_002_amiya/illust_char_002_amiya_1";
@@ -39,7 +46,8 @@ struct Config {
     bool        missing_use_placeholder_png = false;
     std::string placeholder_png = "_placeholder.png";
     std::string config_path;
-    std::unordered_map<std::string, std::string> overrides;
+    std::unordered_map<std::string, std::string>     overrides;
+    std::unordered_map<std::string, IllustTransform> transforms;
 };
 
 struct Status {
@@ -48,6 +56,7 @@ struct Status {
     uint64_t                   fallback_hits = 0;
     uint64_t                   custom_png_hits = 0;
     uint64_t                   cached_sprites = 0;
+    size_t                     transform_count = 0;
     std::string                config_path;
     std::string                custom_dir;
     std::string                default_e1;
@@ -56,7 +65,8 @@ struct Status {
     std::string                placeholder_png;
     std::string                last_illust;
     std::string                last_error;
-    std::unordered_map<std::string, std::string> overrides;
+    std::unordered_map<std::string, std::string>     overrides;
+    std::unordered_map<std::string, IllustTransform> transforms;
     std::vector<DiscoveredPng> discovered_pngs;
     std::vector<IllustEvent>   recent_events;
 };

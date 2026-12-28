@@ -1,19 +1,31 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  AlertTriangle,
+  CheckCircle2,
   Download,
   FilePlus2,
+  Gauge,
   Image as ImageIcon,
   Play,
   RefreshCw,
   RotateCcw,
   Save,
   Search,
+  ShieldCheck,
   Sparkles,
   Trash2,
   Upload,
   X,
 } from "lucide-react";
-import { api, downloadJson, qp, readFileAsText, safeNum } from "../api/client";
+import { api, downloadJson, fmtNum, qp, readFileAsText, safeNum } from "../api/client";
+import {
+  getPortraitIndex,
+  resolvePortraitUrl,
+  validateCharCombo,
+  type PortraitIndexResp,
+  type PortraitTransform,
+  type ValidateCharComboResp,
+} from "../api/extApi";
 import { useApp } from "../store/appStore";
 import {
   Badge,
@@ -127,6 +139,56 @@ const DEFAULT_STATS: CustomCharStats = {
   init_sp_add: 0,
 };
 
+const EFFECTIVE_STAT_LABELS: Record<string, string> = {
+  max_hp: "最终生命",
+  hp: "最终生命",
+  atk: "最终攻击",
+  def: "最终防御",
+  magic_res: "最终法抗",
+  magic_resistance: "最终法抗",
+  res: "最终法抗",
+  cost: "部署费用",
+  block_cnt: "阻挡数",
+  block: "阻挡数",
+  attack_speed: "攻击速度",
+  atk_speed: "攻击速度",
+  respawn_time: "再部署(s)",
+  respawn: "再部署(s)",
+  base_attack_time: "攻击间隔(s)",
+  dps: "估算 DPS",
+  est_dps: "估算 DPS",
+  sp_cost_mult: "技力消耗倍率",
+  init_sp_add: "初始技力+",
+};
+
+function tierToneFor(
+  tierLabel: string,
+  powerScore: number,
+): { badge: "emerald" | "cyan" | "amber" | "crimson"; barColor: string } {
+  if (tierLabel.includes("失控") || powerScore >= 800) {
+    return { badge: "crimson", barColor: "var(--accent-crimson)" };
+  }
+  if (tierLabel.includes("超模") || tierLabel.includes("破格") || powerScore >= 550) {
+    return { badge: "amber", barColor: "var(--accent-amber)" };
+  }
+  if (tierLabel.includes("特化") || tierLabel.includes("高难") || powerScore >= 300) {
+    return { badge: "cyan", barColor: "var(--accent-cyan)" };
+  }
+  return { badge: "emerald", barColor: "var(--accent-emerald)" };
+}
+
+function buildAvatarTransformStyle(t?: PortraitTransform): React.CSSProperties | undefined {
+  if (!t) return undefined;
+  const tx = Math.max(-18, Math.min(18, Math.round((Number(t.offset_x) || 0) * 0.12)));
+  const ty = Math.max(-18, Math.min(18, Math.round((Number(t.offset_y) || 0) * 0.12)));
+  const sc = Math.max(0.85, Math.min(1.8, Number(t.scale) || 1));
+  const sx = t.flip_x ? -sc : sc;
+  if (tx === 0 && ty === 0 && sx === 1 && sc === 1) return undefined;
+  return {
+    transform: `translate(${tx}px, ${ty}px) scale(${sx}, ${sc})`,
+  };
+}
+
 function cloneChar(raw: unknown, opts: { strictSkills?: boolean } = {}): CustomCharDraft {
   const src = raw && typeof raw === "object" ? (raw as Record<string, any>) : {};
   const statsSrc = src.stats || src.stat_overrides || src.mods || {};
@@ -225,6 +287,18 @@ export default function StudioCharView() {
   const [dirty, setDirty] = useState<boolean>(false);
   const [illustList, setIllustList] = useState<string[]>([]);
 
+  // Ext 4b: Local Portrait Index & Avatar Fallback State
+  const [portraitIndex, setPortraitIndex] = useState<PortraitIndexResp | null>(null);
+  const [failedPortraitUrl, setFailedPortraitUrl] = useState<string>("");
+  const [baseProfession, setBaseProfession] = useState<string>("CASTER");
+
+  // Ext 4c: Skill/Stat Combo Validator State
+  const [comboValidating, setComboValidating] = useState<boolean>(false);
+  const [comboResult, setComboResult] = useState<ValidateCharComboResp | null>(null);
+  const [comboStale, setComboStale] = useState<boolean>(false);
+  const [autoValidate, setAutoValidate] = useState<boolean>(false);
+  const comboSeqRef = useRef<number>(0);
+
   const [loadingList, setLoadingList] = useState<boolean>(false);
   const [saving, setSaving] = useState<boolean>(false);
   const [applying, setApplying] = useState<boolean>(false);
@@ -284,16 +358,48 @@ export default function StudioCharView() {
     [draft.stats],
   );
 
+  // Resolve portrait URL & transform for current draft (explicit illust_png first, then char_map)
+  const resolvedPortrait = useMemo(() => {
+    const txMap = portraitIndex?.transforms ?? {};
+    const charEntry = portraitIndex?.char_map?.[draft.base_char_id.trim()];
+
+    if (draft.illust_png.trim()) {
+      const fn = draft.illust_png.trim();
+      const url = `/api/admin/illusts/file/${encodeURIComponent(fn)}`;
+      const tx = txMap[fn] || txMap[`illust_${draft.base_char_id.trim()}_2`] || charEntry?.transform;
+      return { url, label: fn, transform: tx };
+    }
+    if (charEntry) {
+      const url = resolvePortraitUrl(charEntry);
+      if (url) {
+        return {
+          url,
+          label: charEntry.filename || draft.base_char_id,
+          transform: charEntry.transform || txMap[charEntry.filename],
+        };
+      }
+    }
+    return null;
+  }, [draft.illust_png, draft.base_char_id, portraitIndex]);
+
+  useEffect(() => {
+    setFailedPortraitUrl("");
+  }, [resolvedPortrait?.url]);
+
   const loadIllusts = useCallback(
     async (silent = true) => {
       try {
-        const data = await api<any>("/api/admin/illusts/state");
+        const [data, pIndex] = await Promise.all([
+          api<any>("/api/admin/illusts/state"),
+          getPortraitIndex().catch(() => null),
+        ]);
         const files = data.files || data.images || data.illusts || [];
         setIllustList(
           files
             .map((f: any) => (typeof f === "string" ? f : String(f.filename || f.name || "")))
             .filter(Boolean),
         );
+        if (pIndex) setPortraitIndex(pIndex);
       } catch (e: any) {
         if (!silent) toast(`加载立绘列表失败: ${e.message}`, "err");
       }
@@ -333,6 +439,8 @@ export default function StudioCharView() {
           setDraft(cloned);
           setOriginalId(cloned.id);
           setDirty(false);
+          setComboResult(null);
+          setComboStale(false);
         }
       } catch (e: any) {
         if (!silent) toast(`加载干员原型失败: ${e.message}`, "err");
@@ -347,6 +455,56 @@ export default function StudioCharView() {
     void loadChars(true);
     void loadIllusts(true);
   }, [refreshTick, loadChars, loadIllusts]);
+
+  const runComboValidation = useCallback(
+    async (targetDraft: CustomCharDraft, silent = false) => {
+      const baseId = targetDraft.base_char_id.trim();
+      if (!baseId) {
+        if (!silent) toast("请先填写载体干员 ID (base_char_id)", "warn");
+        return;
+      }
+      const reqSeq = ++comboSeqRef.current;
+      setComboValidating(true);
+      try {
+        const res = await validateCharCombo({
+          base_char_id: baseId,
+          name: targetDraft.custom_name.trim() || targetDraft.id.trim(),
+          skills: targetDraft.grafted_skills.map((s) => s.skill_id).filter(Boolean),
+          stats: { ...targetDraft.stats },
+        });
+        if (reqSeq !== comboSeqRef.current) return;
+        setComboResult(res);
+        setComboStale(false);
+        const effProf = res.effective_stats?.profession;
+        if (typeof effProf === "string" && effProf.trim()) {
+          setBaseProfession(effProf.trim());
+        }
+        if (!silent) {
+          toast(
+            res.valid
+              ? `组合校验通过 · 强度评分 ${Math.round(res.power_score)} (${res.tier_label})`
+              : `组合校验发现 ${res.errors.length} 项错误`,
+            res.valid ? "ok" : "err",
+          );
+        }
+      } catch (e: any) {
+        if (reqSeq !== comboSeqRef.current) return;
+        if (!silent) toast(`强度评估失败: ${e.message}`, "err");
+      } finally {
+        if (reqSeq === comboSeqRef.current) setComboValidating(false);
+      }
+    },
+    [toast],
+  );
+
+  // Optional debounced auto-validation when toggled on
+  useEffect(() => {
+    if (!autoValidate || !draft.base_char_id.trim()) return;
+    const timer = window.setTimeout(() => {
+      void runComboValidation(draft, true);
+    }, 450);
+    return () => window.clearTimeout(timer);
+  }, [autoValidate, draft.base_char_id, draft.stats, draft.grafted_skills, draft.custom_name, runComboValidation]);
 
   const handleSelectChar = async (targetId: string) => {
     if (!targetId) return;
@@ -370,6 +528,8 @@ export default function StudioCharView() {
     setOriginalId(cloned.id);
     setDirty(false);
     setApplyBanner(null);
+    setComboResult(null);
+    setComboStale(false);
   };
 
   const handleNewChar = () => {
@@ -378,6 +538,8 @@ export default function StudioCharView() {
     setOriginalId("");
     setDirty(true);
     setApplyBanner(null);
+    setComboResult(null);
+    setComboStale(false);
     toast("已新建自制干员原型草稿", "ok");
   };
 
@@ -449,6 +611,8 @@ export default function StudioCharView() {
       setDraft(cloned);
       setOriginalId("");
       setDirty(true);
+      setComboResult(null);
+      setComboStale(false);
       toast(`已导入干员原型 ${cloned.custom_name || cloned.id}，记得点击「保存」`, "ok");
     } catch (e: any) {
       toast(`导入干员原型失败: ${e.message}`, "err");
@@ -519,6 +683,7 @@ export default function StudioCharView() {
       ],
     }));
     setDirty(true);
+    setComboStale(true);
     toast(`已添加嫁接技能: ${sk.name || sk.skill_id}`, "ok");
   };
 
@@ -569,6 +734,7 @@ export default function StudioCharView() {
   const updateField = <K extends keyof CustomCharDraft>(key: K, val: CustomCharDraft[K]) => {
     setDraft((prev) => ({ ...prev, [key]: val }));
     setDirty(true);
+    if (key === "base_char_id") setComboStale(true);
   };
 
   const updateStat = (key: keyof CustomCharStats, rawVal: number, cfg: StatFieldConfig) => {
@@ -576,16 +742,31 @@ export default function StudioCharView() {
     const val = cfg.isInt ? Math.round(clamped) : Number(clamped.toFixed(2));
     setDraft((prev) => ({ ...prev, stats: { ...prev.stats, [key]: val } }));
     setDirty(true);
+    setComboStale(true);
   };
 
   const illustNotInList = Boolean(draft.illust_png && !illustList.includes(draft.illust_png));
+  const showPortraitImg = Boolean(resolvedPortrait?.url && failedPortraitUrl !== resolvedPortrait.url);
+
+  const effectiveStatEntries = useMemo(() => {
+    if (!comboResult?.effective_stats) return [];
+    return Object.entries(comboResult.effective_stats).filter(
+      ([k, v]) => v !== null && v !== undefined && v !== "" && k !== "profession" && k !== "name",
+    );
+  }, [comboResult]);
+
+  const clampedScore = Math.max(0, Math.min(999, Math.round(Number(comboResult?.power_score ?? 0))));
+  const scorePct = Math.min(100, (clampedScore / 999) * 100);
+  const comboTierMeta = comboResult
+    ? tierToneFor(comboResult.tier_label, clampedScore)
+    : null;
 
   return (
     <div className="flex flex-col gap-4 pb-6">
       <PageHeader
         code="STUDIO // S3 PROTOTYPE FOUNDRY"
         title="自定义干员工坊"
-        subtitle="基于任意载体干员配置自定义名称、立绘、十维数值倍率与跨干员 3 技能嫁接 (.akchar.json)，支持一键写入仓库或空降肉鸽队伍。"
+        subtitle="基于任意载体干员配置自定义名称、立绘、十维数值倍率与跨干员 3 技能嫁接 (.akchar.json)，支持组合强度评估与一键写入仓库/空降肉鸽队伍。"
         badge={
           <div className="flex items-center gap-1.5">
             <Badge tone={draft.builtin ? "amber" : "emerald"}>
@@ -666,22 +847,50 @@ export default function StudioCharView() {
         }
       />
 
-      {/* Prototype Identity Strip */}
+      {/* Prototype Identity Strip with Local Portrait Thumbnail (Ext 4b) */}
       <div className="ak-panel ak-reticle px-4 py-3 flex items-center justify-between gap-4 flex-wrap border-l-[3px] border-l-[var(--accent-yellow)]">
-        <div className="min-w-0">
-          <div className="flex items-center gap-2 flex-wrap">
-            <span className="text-[16px] font-bold text-[var(--text-primary)]">
-              {draft.custom_name || draft.id || "未命名原型"}
-            </span>
-            {draft.title && <Badge tone="neutral">{draft.title}</Badge>}
-            <span className="ak-mono text-[11px] text-[var(--accent-cyan)]">
-              BASE: {draft.base_char_id || "--"}
-            </span>
-          </div>
-          <div className="text-[12px] text-[var(--text-muted)] mt-0.5 truncate">
-            {draft.desc || "填写设定说明、自定义属性与跨干员技能嫁接方案"}
+        <div className="flex items-center gap-3.5 min-w-0">
+          {showPortraitImg && resolvedPortrait ? (
+            <div className="relative w-14 h-14 shrink-0 overflow-hidden bg-[var(--bg-inset)] border border-[var(--accent-cyan-border)] rounded-[2px]">
+              <img
+                src={resolvedPortrait.url}
+                alt={draft.custom_name || draft.base_char_id}
+                onError={() => setFailedPortraitUrl(resolvedPortrait.url)}
+                className="w-full h-full object-cover"
+                style={buildAvatarTransformStyle(resolvedPortrait.transform)}
+              />
+              <span className="absolute bottom-0 inset-x-0 bg-[var(--bg-panel)]/85 text-center ak-mono text-[8px] leading-tight text-[var(--accent-cyan)] py-[1px]">
+                本地立绘
+              </span>
+            </div>
+          ) : (
+            <div
+              className="w-14 h-14 shrink-0 flex flex-col items-center justify-center gap-1 bg-[var(--bg-elevated)] border border-[var(--border-default)] rounded-[2px] text-[var(--text-primary)]"
+              title={`载体干员: ${draft.base_char_id || "--"}`}
+            >
+              <OperatorClassIcon profession={baseProfession} size={22} />
+              <span className="ak-mono text-[8.5px] text-[var(--text-dim)] leading-none">
+                PROTOTYPE
+              </span>
+            </div>
+          )}
+
+          <div className="min-w-0">
+            <div className="flex items-center gap-2 flex-wrap">
+              <span className="text-[16px] font-bold text-[var(--text-primary)]">
+                {draft.custom_name || draft.id || "未命名原型"}
+              </span>
+              {draft.title && <Badge tone="neutral">{draft.title}</Badge>}
+              <span className="ak-mono text-[11px] text-[var(--accent-cyan)]">
+                BASE: {draft.base_char_id || "--"}
+              </span>
+            </div>
+            <div className="text-[12px] text-[var(--text-muted)] mt-0.5 truncate max-w-2xl">
+              {draft.desc || "填写设定说明、自定义属性与跨干员技能嫁接方案"}
+            </div>
           </div>
         </div>
+
         <div className="flex items-center gap-2 flex-wrap ak-mono text-[11px]">
           <Badge tone={modifiedStatCount > 0 ? "yellow" : "neutral"}>
             属性覆盖 {modifiedStatCount}/10
@@ -689,9 +898,9 @@ export default function StudioCharView() {
           <Badge tone={draft.grafted_skills.length > 0 ? "cyan" : "neutral"}>
             嫁接技能 {draft.grafted_skills.length}/3
           </Badge>
-          <Badge tone={draft.illust_png ? "emerald" : "neutral"}>
+          <Badge tone={showPortraitImg ? "emerald" : "neutral"}>
             <ImageIcon size={10} />
-            {draft.illust_png || "原版立绘"}
+            {draft.illust_png || (showPortraitImg ? resolvedPortrait?.label : "原版立绘")}
           </Badge>
         </div>
       </div>
@@ -808,6 +1017,7 @@ export default function StudioCharView() {
                     type="button"
                     onClick={() => {
                       updateField("base_char_id", op.char_id);
+                      if (op.profession) setBaseProfession(op.profession);
                       toast(`已绑定载体干员: ${op.name} (${op.char_id})`, "ok");
                     }}
                     className="w-full px-2.5 py-1.5 text-left flex items-center justify-between gap-2 hover:bg-[var(--bg-hover)] transition-colors cursor-pointer"
@@ -843,6 +1053,7 @@ export default function StudioCharView() {
               onClick={() => {
                 setDraft((prev) => ({ ...prev, stats: { ...DEFAULT_STATS } }));
                 setDirty(true);
+                setComboStale(true);
                 toast("已恢复默认属性参数", "ok");
               }}
             >
@@ -945,6 +1156,7 @@ export default function StudioCharView() {
                       grafted_skills: prev.grafted_skills.filter((_, idx) => idx !== slotIdx),
                     }));
                     setDirty(true);
+                    setComboStale(true);
                   }}
                   title="移除此技能"
                   className="p-1 text-[var(--text-dim)] hover:text-[var(--accent-crimson)] cursor-pointer shrink-0"
@@ -1023,6 +1235,227 @@ export default function StudioCharView() {
             </div>
           )}
         </div>
+      </Panel>
+
+      {/* Ext 4c: Skill & Stat Combo Strength Validator */}
+      <Panel
+        title="技能与数值组合强度评估器 (Combo Validator)"
+        code="COMBO VALIDATOR"
+        subtitle="实时校验载体干员与嫁接技能合法性、估算最终属性与综合强度评级"
+        accent="emerald"
+        actions={
+          <div className="flex items-center gap-2.5 flex-wrap">
+            <label className="inline-flex items-center gap-1.5 text-[11.5px] text-[var(--text-secondary)] cursor-pointer">
+              <ToggleSwitch
+                checked={autoValidate}
+                accent="cyan"
+                onChange={setAutoValidate}
+                ariaLabel="修改参数时自动评估强度"
+              />
+              <span>自动评估</span>
+            </label>
+            <Button
+              variant="cyan"
+              size="sm"
+              loading={comboValidating}
+              onClick={() => void runComboValidation(draft, false)}
+            >
+              <ShieldCheck size={13} />
+              校验当前组合 & 评估强度
+            </Button>
+          </div>
+        }
+        bodyClassName="flex flex-col gap-3"
+      >
+        {!comboResult ? (
+          <div className="px-4 py-6 text-center border border-dashed border-[var(--border-default)] bg-[var(--bg-inset)]/55 rounded-[2px] flex flex-col items-center gap-2">
+            <Gauge size={22} className="text-[var(--text-dim)]" />
+            <div className="text-[12.5px] font-medium text-[var(--text-primary)]">
+              尚未运行组合强度评估
+            </div>
+            <div className="text-[11.5px] text-[var(--text-muted)] max-w-lg">
+              点击右上角「校验当前组合 &amp; 评估强度」检查载体干员、十维数值倍率与嫁接技能的合法性，预览 SP 回转与综合战力评分 (0~999)。
+            </div>
+          </div>
+        ) : (
+          <div className="space-y-3.5">
+            {/* Top Status + Power Score Gauge */}
+            <div className="grid grid-cols-1 lg:grid-cols-[260px_minmax(0,1fr)] gap-3 items-stretch">
+              <div className="p-3 bg-[var(--bg-elevated)] border border-[var(--border-default)] rounded-[2px] flex flex-col justify-between gap-2">
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  <Badge tone={comboResult.valid ? "emerald" : "crimson"}>
+                    {comboResult.valid ? (
+                      <CheckCircle2 size={10} />
+                    ) : (
+                      <AlertTriangle size={10} />
+                    )}
+                    {comboResult.valid ? "组合有效 · VALID" : "组合非法 · ERROR"}
+                  </Badge>
+                  {comboTierMeta && (
+                    <Badge tone={comboTierMeta.badge}>{comboResult.tier_label}</Badge>
+                  )}
+                  {comboStale && <Badge tone="yellow">参数已变 · 待重评</Badge>}
+                </div>
+                <div className="flex items-baseline justify-between gap-2">
+                  <span className="text-[11px] text-[var(--text-muted)]">综合强度评分</span>
+                  <div className="ak-mono">
+                    <span className="text-[24px] font-bold text-[var(--text-primary)]">
+                      {clampedScore}
+                    </span>
+                    <span className="text-[11px] text-[var(--text-dim)]"> / 999</span>
+                  </div>
+                </div>
+              </div>
+
+              <div className="p-3 bg-[var(--bg-elevated)] border border-[var(--border-default)] rounded-[2px] flex flex-col justify-center gap-2">
+                <div className="flex items-center justify-between text-[11px] ak-mono text-[var(--text-muted)]">
+                  <span>POWER SCORE GAUGE</span>
+                  <span>
+                    0 ─── 标准均衡 ─── 300 ─── 高难特化 ─── 550 ─── 破格超模 ─── 800 ─── 失控
+                  </span>
+                </div>
+                <div className="relative h-4 w-full bg-[var(--bg-inset)] border border-[var(--border-default)] rounded-[1px] overflow-hidden">
+                  <div
+                    className="h-full transition-all duration-300"
+                    style={{
+                      width: `${scorePct.toFixed(1)}%`,
+                      backgroundColor: comboTierMeta?.barColor || "var(--accent-cyan)",
+                    }}
+                  />
+                  {/* Threshold tick lines */}
+                  <span className="absolute top-0 bottom-0 left-[30%] w-[1px] bg-[var(--bg-panel)]/70" />
+                  <span className="absolute top-0 bottom-0 left-[55%] w-[1px] bg-[var(--bg-panel)]/70" />
+                  <span className="absolute top-0 bottom-0 left-[80%] w-[1px] bg-[var(--bg-panel)]/70" />
+                </div>
+                <div className="flex items-center justify-between ak-mono text-[10px] text-[var(--text-dim)]">
+                  <span>0</span>
+                  <span>300</span>
+                  <span>550</span>
+                  <span>800</span>
+                  <span>999</span>
+                </div>
+              </div>
+            </div>
+
+            {/* Effective Stats Summary */}
+            {effectiveStatEntries.length > 0 && (
+              <div className="space-y-1.5">
+                <div className="text-[11.5px] font-semibold text-[var(--text-secondary)]">
+                  生效属性预估 (Effective Stats)
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-2">
+                  {effectiveStatEntries.map(([k, v]) => (
+                    <div
+                      key={k}
+                      className="px-2.5 py-2 bg-[var(--bg-inset)]/70 border border-[var(--border-subtle)] rounded-[2px]"
+                    >
+                      <div className="text-[10px] text-[var(--text-dim)] truncate">
+                        {EFFECTIVE_STAT_LABELS[k] || k}
+                      </div>
+                      <div className="ak-mono text-[13px] font-bold text-[var(--text-primary)] mt-0.5 truncate">
+                        {typeof v === "number"
+                          ? Number.isInteger(v)
+                            ? String(v)
+                            : fmtNum(v, 2)
+                          : String(v)}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* Skill Preview Chips */}
+            {comboResult.skill_previews.length > 0 && (
+              <div className="space-y-1.5">
+                <div className="text-[11.5px] font-semibold text-[var(--text-secondary)]">
+                  技能回转预览 (Skill Previews)
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
+                  {comboResult.skill_previews.map((sp, idx) => {
+                    const effSp = sp.effective_sp_cost ?? sp.sp_cost;
+                    const effInit = sp.effective_init_sp ?? sp.init_sp;
+                    return (
+                      <div
+                        key={`${sp.skill_id}-${idx}`}
+                        className={`p-2.5 bg-[var(--bg-elevated)] border rounded-[2px] space-y-1 ${
+                          sp.valid === false
+                            ? "border-[var(--accent-crimson-border)]"
+                            : "border-[var(--accent-cyan-border)]"
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[12.5px] font-semibold text-[var(--text-primary)] truncate">
+                            {sp.name || sp.skill_id}
+                          </span>
+                          <Badge tone={sp.valid === false ? "crimson" : "cyan"}>
+                            {sp.valid === false ? "无效" : `S${idx + 1}`}
+                          </Badge>
+                        </div>
+                        <div className="ak-mono text-[10px] text-[var(--text-dim)] truncate">
+                          {sp.owner_name ? `${sp.owner_name} · ` : ""}
+                          {sp.skill_id}
+                        </div>
+                        <div className="flex items-center gap-2.5 flex-wrap ak-mono text-[10.5px] pt-1 border-t border-[var(--border-subtle)] text-[var(--text-secondary)]">
+                          <span>
+                            SP消耗:{" "}
+                            <strong className="text-[var(--accent-yellow)]">
+                              {effSp !== undefined ? fmtNum(effSp, 0) : "--"}
+                            </strong>
+                          </span>
+                          {effInit !== undefined && (
+                            <span>初始: {fmtNum(effInit, 0)}</span>
+                          )}
+                          <span>
+                            持续:{" "}
+                            {sp.duration !== undefined
+                              ? sp.duration > 0
+                                ? `${fmtNum(sp.duration, 1)}s`
+                                : "瞬发/永续"
+                              : "--"}
+                          </span>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {/* Warnings & Errors Callouts */}
+            {(comboResult.errors.length > 0 || comboResult.warnings.length > 0) && (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                {comboResult.errors.length > 0 && (
+                  <div className="p-3 rounded-[2px] border bg-[var(--accent-crimson-soft)] border-[var(--accent-crimson-border)] space-y-1.5">
+                    <div className="flex items-center gap-1.5 text-[12px] font-semibold text-[var(--accent-crimson)]">
+                      <AlertTriangle size={13} />
+                      <span>阻断错误 ({comboResult.errors.length})</span>
+                    </div>
+                    <ul className="m-0 pl-4 text-[11.5px] text-[var(--text-primary)] space-y-1 ak-mono">
+                      {comboResult.errors.map((err, i) => (
+                        <li key={i}>{err}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
+                {comboResult.warnings.length > 0 && (
+                  <div className="p-3 rounded-[2px] border bg-[var(--accent-amber-soft)] border-[var(--accent-amber-border)] space-y-1.5">
+                    <div className="flex items-center gap-1.5 text-[12px] font-semibold text-[var(--accent-amber)]">
+                      <AlertTriangle size={13} />
+                      <span>平衡性警告 ({comboResult.warnings.length})</span>
+                    </div>
+                    <ul className="m-0 pl-4 text-[11.5px] text-[var(--text-primary)] space-y-1 ak-mono">
+                      {comboResult.warnings.map((w, i) => (
+                        <li key={i}>{w}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
       </Panel>
 
       {/* 1-Click Apply Bar */}

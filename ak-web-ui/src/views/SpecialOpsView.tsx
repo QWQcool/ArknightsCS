@@ -2,6 +2,12 @@ import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { Check, PlaneLanding, Search, Sparkles, Users } from "lucide-react";
 import { api, clampStars, qp } from "../api/client";
 import {
+  getPortraitIndex,
+  resolvePortraitUrl,
+  type PortraitCharEntry,
+  type PortraitTransform,
+} from "../api/extApi";
+import {
   Badge,
   Button,
   EmptyState,
@@ -87,10 +93,24 @@ const GROUP_ORDER: GroupMeta[] = [
   },
 ];
 
+function buildThumbTransformStyle(t?: PortraitTransform): React.CSSProperties | undefined {
+  if (!t) return undefined;
+  const tx = Math.max(-16, Math.min(16, Math.round((Number(t.offset_x) || 0) * 0.1)));
+  const ty = Math.max(-16, Math.min(16, Math.round((Number(t.offset_y) || 0) * 0.1)));
+  const sc = Math.max(0.85, Math.min(1.75, Number(t.scale) || 1));
+  const sx = t.flip_x ? -sc : sc;
+  if (tx === 0 && ty === 0 && sx === 1 && sc === 1) return undefined;
+  return {
+    transform: `translate(${tx}px, ${ty}px) scale(${sx}, ${sc})`,
+  };
+}
+
 export default function SpecialOpsView() {
   const { playerId, refreshTick, getPlayerEpoch, isStaleEpoch, toast } = useApp();
 
   const [catalog, setCatalog] = useState<SpecialOpsCatalogResp | null>(null);
+  const [portraitMap, setPortraitMap] = useState<Record<string, PortraitCharEntry>>({});
+  const [failedPortraits, setFailedPortraits] = useState<Record<string, boolean>>({});
   const [rlv2Active, setRlv2Active] = useState<boolean | null>(null);
   const [rlv2Theme, setRlv2Theme] = useState<string>("");
   const [filterGroup, setFilterGroup] = useState<FilterKey>("all");
@@ -102,16 +122,21 @@ export default function SpecialOpsView() {
     const reqEpoch = getPlayerEpoch();
     const reqPlayer = playerId;
     try {
-      const [cat, rlv2] = await Promise.all([
+      const [cat, rlv2, pIndex] = await Promise.all([
         api<SpecialOpsCatalogResp>("/api/admin/special-ops"),
         reqPlayer
           ? api<Rlv2StateData>(`/api/admin/rlv2/state${qp({ player_id: reqPlayer })}`).catch(
               () => null,
             )
           : Promise.resolve(null),
+        getPortraitIndex().catch(() => null),
       ]);
       if (isStaleEpoch(reqEpoch, reqPlayer)) return;
       setCatalog(cat);
+      if (pIndex && pIndex.char_map) {
+        setPortraitMap(pIndex.char_map);
+        setFailedPortraits({});
+      }
       if (rlv2) {
         setRlv2Active(Boolean(rlv2.active));
         setRlv2Theme(rlv2.theme_name || rlv2.theme || "");
@@ -159,13 +184,21 @@ export default function SpecialOpsView() {
 
   const normalizedQuery = search.trim().toLowerCase();
 
+  const matchedPortraitCount = useMemo(() => {
+    if (!catalog?.items?.length) return 0;
+    return catalog.items.filter(
+      (op) => Boolean(portraitMap[op.char_id]) && !failedPortraits[op.char_id],
+    ).length;
+  }, [catalog, portraitMap, failedPortraits]);
+
   const visibleGroups = useMemo(() => {
     if (!catalog) return [];
     return GROUP_ORDER.filter((g) => filterGroup === "all" || filterGroup === g.key)
       .map((meta) => {
         const ops = (catalog.groups?.[meta.key] ?? []).filter((op) => {
           if (!normalizedQuery) return true;
-          const hay = `${op.name} ${op.appellation ?? ""} ${op.char_id} ${op.profession_cn} ${op.profession}`.toLowerCase();
+          const hay =
+            `${op.name} ${op.appellation ?? ""} ${op.char_id} ${op.profession_cn} ${op.profession}`.toLowerCase();
           return hay.includes(normalizedQuery);
         });
         return { meta, ops };
@@ -192,8 +225,11 @@ export default function SpecialOpsView() {
         title="限定特殊干员档案"
         subtitle="收录全部 30 名模式限定精英干员、预备干员与特殊 NPC，支持 0 希望免费满练空降当前肉鸽小队"
         badge={
-          <div className="flex items-center gap-1.5">
+          <div className="flex items-center gap-1.5 flex-wrap">
             <Badge tone="yellow">共 {catalog?.total ?? 30} 名</Badge>
+            {matchedPortraitCount > 0 && (
+              <Badge tone="cyan">本地立绘 {matchedPortraitCount} 名</Badge>
+            )}
             {rlv2Active !== null && (
               <Badge tone={rlv2Active ? "emerald" : "neutral"}>
                 {rlv2Active ? `可空降 · ${rlv2Theme}` : "当前无进行中肉鸽"}
@@ -279,6 +315,11 @@ export default function SpecialOpsView() {
                   const showAppellation =
                     op.appellation &&
                     op.appellation.trim().toLowerCase() !== op.name.trim().toLowerCase();
+                  const portraitEntry = portraitMap[op.char_id];
+                  const portraitUrl =
+                    portraitEntry && !failedPortraits[op.char_id]
+                      ? resolvePortraitUrl(portraitEntry)
+                      : "";
 
                   return (
                     <article
@@ -290,12 +331,34 @@ export default function SpecialOpsView() {
 
                       {/* Dossier Body */}
                       <div className="pl-3.5 pr-2.5 pt-2.5 pb-2 space-y-1.5">
-                        {/* Header: Class Emblem + Name + Stars */}
+                        {/* Header: Local Portrait Thumbnail or Class Emblem + Name + Stars */}
                         <div className="flex items-start justify-between gap-2">
                           <div className="flex items-center gap-2 min-w-0">
-                            <div className="w-7 h-7 shrink-0 flex items-center justify-center bg-[var(--bg-elevated)] border border-[var(--border-default)] rounded-[2px] text-[var(--text-primary)]">
-                              <OperatorClassIcon profession={op.profession} size={16} />
-                            </div>
+                            {portraitUrl ? (
+                              <div className="relative w-10 h-10 shrink-0 overflow-hidden bg-[var(--bg-inset)] border border-[var(--accent-cyan-border)] rounded-[2px]">
+                                <img
+                                  src={portraitUrl}
+                                  alt={op.name}
+                                  loading="lazy"
+                                  onError={() =>
+                                    setFailedPortraits((prev) => ({ ...prev, [op.char_id]: true }))
+                                  }
+                                  className="w-full h-full object-cover"
+                                  style={buildThumbTransformStyle(portraitEntry?.transform)}
+                                />
+                                <span
+                                  className="absolute bottom-0 right-0 p-[1px] bg-[var(--bg-panel)]/90 text-[var(--text-primary)]"
+                                  title={op.profession_cn}
+                                >
+                                  <OperatorClassIcon profession={op.profession} size={10} />
+                                </span>
+                              </div>
+                            ) : (
+                              <div className="w-7 h-7 shrink-0 flex items-center justify-center bg-[var(--bg-elevated)] border border-[var(--border-default)] rounded-[2px] text-[var(--text-primary)]">
+                                <OperatorClassIcon profession={op.profession} size={16} />
+                              </div>
+                            )}
+
                             <div className="min-w-0">
                               <div className="flex items-center gap-1.5 min-w-0">
                                 <h3 className="text-[13.5px] font-bold text-[var(--text-primary)] leading-tight truncate m-0">
@@ -315,14 +378,24 @@ export default function SpecialOpsView() {
                             >
                               {"★".repeat(stars)}
                             </span>
-                            {op.has_missing_e2_art && (
-                              <span
-                                title="原版缺少精二立绘，客户端已自动启用回退/自定义立绘保护"
-                                className="ak-mono text-[9px] leading-none px-1 py-0.5 rounded-[1px] bg-[var(--bg-inset)] border border-[var(--border-default)] text-[var(--text-muted)]"
-                              >
-                                E1回退
-                              </span>
-                            )}
+                            <div className="flex items-center gap-1">
+                              {portraitUrl && (
+                                <span
+                                  title={`已匹配本地立绘: ${portraitEntry?.filename || ""}`}
+                                  className="ak-mono text-[9px] leading-none px-1 py-0.5 rounded-[1px] bg-[var(--accent-cyan-soft)] border border-[var(--accent-cyan-border)] text-[var(--accent-cyan)]"
+                                >
+                                  本地立绘
+                                </span>
+                              )}
+                              {op.has_missing_e2_art && (
+                                <span
+                                  title="原版缺少精二立绘，客户端已自动启用回退/自定义立绘保护"
+                                  className="ak-mono text-[9px] leading-none px-1 py-0.5 rounded-[1px] bg-[var(--bg-inset)] border border-[var(--border-default)] text-[var(--text-muted)]"
+                                >
+                                  E1回退
+                                </span>
+                              )}
+                            </div>
                           </div>
                         </div>
 
@@ -330,7 +403,8 @@ export default function SpecialOpsView() {
                         <div className="flex items-center justify-between gap-2 pt-0.5 text-[10.5px] text-[var(--text-muted)] ak-mono">
                           <span className="truncate">{op.char_id}</span>
                           <span className="shrink-0 text-[var(--text-secondary)]">
-                            {op.profession_cn} · 精{op.max_evolve} Lv.{op.max_level} · {op.skills_count}技
+                            {op.profession_cn} · 精{op.max_evolve} Lv.{op.max_level} ·{" "}
+                            {op.skills_count}技
                           </span>
                         </div>
                       </div>

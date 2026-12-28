@@ -250,8 +250,10 @@ if ($Target -eq "All" -or $Target -eq "Mod") {
         "level_injector"        = @{ lang = "cpp"; src = "src/mod/level_injector.cpp" }
         "admin_client"          = @{ lang = "cpp"; src = "src/mod/admin_client.cpp" }
         "gm_store"              = @{ lang = "cpp"; src = "src/mod/gm_store.cpp" }
+        "director_store"        = @{ lang = "cpp"; src = "src/mod/director_store.cpp" }
         "toolbox_bridge"        = @{ lang = "cpp"; src = "src/mod/toolbox_bridge.cpp" }
         "ak_panel"              = @{ lang = "cpp"; src = "src/mod/ui/ak_panel.cpp" }
+        "director_tab"          = @{ lang = "cpp"; src = "src/mod/ui/director_tab.cpp" }
         # ---- Vendored il2cpp-mod-template core/* ----
         "core_paths"            = @{ lang = "cpp"; src = "src/mod/core/paths.cpp" }
         "core_taskbus"          = @{ lang = "cpp"; src = "src/mod/core/taskbus.cpp" }

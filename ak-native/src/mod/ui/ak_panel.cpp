@@ -28,6 +28,7 @@
 #include "operator_mod_runtime.h"
 #include "story_injector.h"
 #include "toolbox_bridge.h"
+#include "ui/director_tab.h"
 #include "core/log.h"
 #include "core/uikit.h"
 
@@ -1434,8 +1435,9 @@ void DrawIllustTab()
         ImGui::TableNextRow();
 
         ImGui::TableSetColumnIndex(0);
-        ImGui::Text("已发现本地 PNG (%d 个) & 覆盖映射 (%d 条)",
-                    (int)st.discovered_pngs.size(), (int)st.overrides.size());
+        ImGui::Text("已发现本地 PNG (%d 个) & 覆盖映射 (%d 条) | 变换 (%llu 条)",
+                    (int)st.discovered_pngs.size(), (int)st.overrides.size(),
+                    (unsigned long long)st.transform_count);
         float h = std::max(140.0f, ImGui::GetContentRegionAvail().y - 4.0f);
         ImGui::BeginChild("##png_list", ImVec2(0, h), ImGuiChildFlags_Border);
         if (st.discovered_pngs.empty())
@@ -1792,6 +1794,11 @@ void DrawTabs()
     if (ImGui::BeginTabItem("IL2CPP 工具箱"))
     {
         DrawToolboxAndSyncTab();
+        ImGui::EndTabItem();
+    }
+    if (ImGui::BeginTabItem("7. 肉鸽导演"))
+    {
+        ak::ui_director::DrawDirectorTab();
         ImGui::EndTabItem();
     }
 }

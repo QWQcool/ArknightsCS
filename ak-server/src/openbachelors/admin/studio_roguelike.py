@@ -33,12 +33,31 @@ NODE_TYPE_NAME_TO_INT: dict[str, int] = {
     "REST": 16,
     "ENCOUNTER": 32,
     "TREASURE": 64,
+    "ENTERTAINMENT": 128,
+    "UNKNOWN": 256,
     "WISH": 512,
     "SACRIFICE": 1024,
+    "EXPEDITION": 2048,
     "BATTLE_SHOP": 4096,
     "PORTAL": 8192,
+    "MISSION": 16384,
+    "STORY": 32768,
+    "STORY_HIDDEN": 65536,
+    "ALCHEMY": 131072,
+    "DUEL": 262144,
+    "SPECIAL_ZONE": 524288,
+    "STASHED_RECRUIT": 1048576,
+    "FINAL": 8388608,
+    "ENTRANCE": 268435456,
 }
 NODE_TYPE_INT_TO_NAME: dict[int, str] = {v: k for k, v in NODE_TYPE_NAME_TO_INT.items()}
+_NODE_TYPE_ALIASES: dict[str, int] = {
+    "BATTLE_NORMAL": 1,
+    "BATTLE_ELITE": 2,
+    "BATTLE_BOSS": 4,
+    "INCIDENT": 32,
+    "EVENT": 32,
+}
 
 BUILTIN_PACK_IDS: tuple[str, ...] = (
     "boss_rush_allstars",
@@ -232,11 +251,63 @@ def _resolve_node_type_int(raw_type: Any) -> int:
     key = str(raw_type or "").strip().upper()
     if key in NODE_TYPE_NAME_TO_INT:
         return NODE_TYPE_NAME_TO_INT[key]
+    if key in _NODE_TYPE_ALIASES:
+        return _NODE_TYPE_ALIASES[key]
     if key.isdigit():
         val = int(key)
         if val in NODE_TYPE_INT_TO_NAME:
             return val
     raise ValueError(f"Unsupported node type: {raw_type!r}")
+
+
+def resolve_theme_node_type_int(raw_type: Any, theme_id: str = "rogue_5") -> int:
+    """Resolve abstract or integer node type into a theme-appropriate rlv2 int."""
+    type_int = _resolve_node_type_int(raw_type)
+    theme = str(theme_id or "rogue_5").strip() or "rogue_5"
+    if type_int in (8, 4096):
+        return 8 if theme == "rogue_1" else 4096
+    return type_int
+
+
+def normalize_node_custom_rewards(raw: Any) -> dict[str, Any] | None:
+    """Validate and normalize optional per-node custom_rewards payload."""
+    if raw is None or raw == {}:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError("custom_rewards must be an object")
+
+    out: dict[str, Any] = {}
+    if raw.get("gold") is not None:
+        gold = max(0, int(raw.get("gold") or 0))
+        if gold > 0:
+            out["gold"] = gold
+    if raw.get("hope") is not None:
+        hope = int(raw.get("hope") or 0)
+        if hope != 0:
+            out["hope"] = hope
+    if raw.get("hp") is not None:
+        hp = int(raw.get("hp") or 0)
+        if hp != 0:
+            out["hp"] = hp
+    if raw.get("shield") is not None:
+        shield = int(raw.get("shield") or 0)
+        if shield != 0:
+            out["shield"] = shield
+
+    for list_key, cap in (("relics", 20), ("tickets", 10), ("scrap", 10)):
+        raw_lst = raw.get(list_key)
+        if raw_lst is None:
+            continue
+        if not isinstance(raw_lst, list):
+            raise ValueError(f"custom_rewards.{list_key} must be a list")
+        cleaned = [str(item).strip() for item in raw_lst if str(item).strip()][:cap]
+        if cleaned:
+            out[list_key] = cleaned
+
+    if raw.get("replace_default_rewards"):
+        out["replace_default_rewards"] = True
+
+    return out if out else None
 
 
 # ---------------------------------------------------------------------------
@@ -536,6 +607,29 @@ def _normalize_pack(pack_data: dict[str, Any], *, builtin: bool) -> dict[str, An
                 coord_by_id[str(n["id"])] = (x, y)
 
             type_int = _resolve_node_type_int(n.get("type", "BATTLE"))
+            custom_rewards = normalize_node_custom_rewards(
+                n.get("custom_rewards") if "custom_rewards" in n else n.get("_studio_rewards")
+            )
+            clear_run_on_win = bool(
+                n.get("clear_run_on_win")
+                if "clear_run_on_win" in n
+                else n.get("_studio_clear_on_win", False)
+            )
+            ending_id = str(
+                n.get("ending_id")
+                if "ending_id" in n
+                else (n.get("_studio_ending_id") or "")
+            ).strip()
+            story_pack_id = str(
+                n.get("story_pack_id")
+                if "story_pack_id" in n
+                else (n.get("_studio_story_id") or "")
+            ).strip()
+            custom_level_id = str(
+                n.get("custom_level_id")
+                if "custom_level_id" in n
+                else (n.get("_studio_level_id") or "")
+            ).strip()
             parsed_nodes.append(
                 {
                     "x": x,
@@ -546,24 +640,38 @@ def _normalize_pack(pack_data: dict[str, Any], *, builtin: bool) -> dict[str, An
                     "stage": str(n.get("stage") or "").strip(),
                     "raw_next": n.get("next") or [],
                     "zone_end": bool(n.get("zone_end", False)),
+                    "custom_rewards": custom_rewards,
+                    "clear_run_on_win": clear_run_on_win,
+                    "ending_id": ending_id,
+                    "story_pack_id": story_pack_id,
+                    "custom_level_id": custom_level_id,
                 }
             )
 
         norm_nodes: list[dict[str, Any]] = []
         for pn in parsed_nodes:
             norm_next = _normalize_node_next(pn["raw_next"], valid_coords, coord_by_id)
-            norm_nodes.append(
-                {
-                    "x": pn["x"],
-                    "y": pn["y"],
-                    "id": pn["id"],
-                    "type": pn["type"],
-                    "type_int": pn["type_int"],
-                    "stage": pn["stage"],
-                    "next": norm_next,
-                    "zone_end": pn["zone_end"],
-                }
-            )
+            norm_node: dict[str, Any] = {
+                "x": pn["x"],
+                "y": pn["y"],
+                "id": pn["id"],
+                "type": pn["type"],
+                "type_int": pn["type_int"],
+                "stage": pn["stage"],
+                "next": norm_next,
+                "zone_end": pn["zone_end"],
+            }
+            if pn["custom_rewards"] is not None:
+                norm_node["custom_rewards"] = pn["custom_rewards"]
+            if pn["clear_run_on_win"]:
+                norm_node["clear_run_on_win"] = True
+            if pn["ending_id"]:
+                norm_node["ending_id"] = pn["ending_id"]
+            if pn["story_pack_id"]:
+                norm_node["story_pack_id"] = pn["story_pack_id"]
+            if pn["custom_level_id"]:
+                norm_node["custom_level_id"] = pn["custom_level_id"]
+            norm_nodes.append(norm_node)
 
         norm_zones.append(
             {
@@ -574,7 +682,7 @@ def _normalize_pack(pack_data: dict[str, Any], *, builtin: bool) -> dict[str, An
         )
 
     norm_zones.sort(key=lambda z: z["zone_index"])
-    return {
+    pack_out: dict[str, Any] = {
         "id": pack_id,
         "name": name,
         "description": description,
@@ -584,6 +692,13 @@ def _normalize_pack(pack_data: dict[str, Any], *, builtin: bool) -> dict[str, An
         "zones": norm_zones,
         "updated_at": int(time.time()),
     }
+    seed_val = str(pack_data.get("seed") or "").strip()
+    if seed_val:
+        pack_out["seed"] = seed_val
+    source_archive_id = str(pack_data.get("source_archive_id") or "").strip()
+    if source_archive_id:
+        pack_out["source_archive_id"] = source_archive_id
+    return pack_out
 
 
 def _build_builtin_packs() -> dict[str, dict[str, Any]]:
@@ -988,6 +1103,22 @@ def build_rlv2_zones_from_pack(pack: dict[str, Any]) -> dict[str, dict[str, Any]
                 node_out["stage"] = stage
             if n.get("zone_end"):
                 node_out["zone_end"] = True
+            custom_rewards = normalize_node_custom_rewards(
+                n.get("custom_rewards") if "custom_rewards" in n else n.get("_studio_rewards")
+            )
+            if custom_rewards:
+                node_out["_studio_rewards"] = deepcopy(custom_rewards)
+            if n.get("clear_run_on_win") or n.get("_studio_clear_on_win"):
+                node_out["_studio_clear_on_win"] = True
+            ending_id = str(n.get("ending_id") or n.get("_studio_ending_id") or "").strip()
+            if ending_id:
+                node_out["_studio_ending_id"] = ending_id
+            story_pack_id = str(n.get("story_pack_id") or n.get("_studio_story_id") or "").strip()
+            if story_pack_id:
+                node_out["_studio_story_id"] = story_pack_id
+            custom_level_id = str(n.get("custom_level_id") or n.get("_studio_level_id") or "").strip()
+            if custom_level_id:
+                node_out["_studio_level_id"] = custom_level_id
             nodes_out[nid] = node_out
 
         zones_out[str(zone_map_idx)] = {
@@ -1123,6 +1254,11 @@ def apply_pack_to_player_data(
     player["cursor"] = {"zone": first_zone_idx, "position": None}
     player["state"] = "WAIT_MOVE"
     player["pending"] = []
+
+    pack_seed = str(pack.get("seed") or "").strip()
+    if pack_seed:
+        cur["game"]["_studio_seed"] = pack_seed
+        cur["game"]["seed"] = pack_seed
 
     _apply_start_bonus(player_data, pack.get("start_bonus") or {})
 
@@ -1599,6 +1735,8 @@ def on_rlv2_finish_battle_reward(player_data: Any, rlv2_manager: Any = None) -> 
 
     game = cur["game"]
     player = cur["player"]
+    if _mget(game, "_studio_victory") or _mget(player, "state") == "WAIT_SETTLE":
+        return
     prop = player["property"]
     cursor = player["cursor"]
     zones = deepcopy(_copy_mapping(_mget(_mget(cur, "map"), "zones")))

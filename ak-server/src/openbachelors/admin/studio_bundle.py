@@ -801,3 +801,273 @@ def get_studio_summary() -> dict[str, Any]:
         "mods_revision": int(mods_store.get("revision") or 0),
         "runtime_revision": int(story_state.get("revision") or 0),
     }
+
+
+# ---------------------------------------------------------------------------
+# Unified Campaign Mod Pack (S2 x S3 x S5)
+# ---------------------------------------------------------------------------
+
+
+def _node_has_custom_rewards(node: dict[str, Any]) -> bool:
+    raw = node.get("custom_rewards")
+    if raw is None:
+        raw = node.get("custom_reward")
+    if isinstance(raw, dict):
+        return any(bool(v) and v != 0 for v in raw.values())
+    if isinstance(raw, list):
+        return len(raw) > 0
+    return bool(raw)
+
+
+def _has_active_rlv2_run(player_data: Any) -> bool:
+    if player_data is None:
+        return False
+    try:
+        cur = player_data["rlv2"]["current"]
+        if cur is None:
+            return False
+        game = studio_roguelike._copy_mapping(studio_roguelike._mget(cur, "game"))
+        if not game:
+            return False
+        player = studio_roguelike._copy_mapping(studio_roguelike._mget(cur, "player"))
+        if player.get("state") == "NONE":
+            return False
+        return True
+    except Exception:
+        return False
+
+
+def inspect_campaign(pack_id: str) -> dict[str, Any]:
+    """Audit a roguelike pack's cross-references to custom stories, levels, rewards, and boss clears."""
+    pack = studio_roguelike.get_pack(pack_id)
+    zones = pack.get("zones") or []
+
+    node_count = 0
+    story_set: set[str] = set()
+    level_set: set[str] = set()
+    custom_reward_nodes = 0
+    boss_clear_nodes = 0
+
+    for z in zones:
+        if not isinstance(z, dict):
+            continue
+        for node in z.get("nodes") or []:
+            if not isinstance(node, dict):
+                continue
+            node_count += 1
+            sid = str(node.get("story_pack_id") or "").strip()
+            if sid:
+                story_set.add(sid)
+            lid = str(node.get("custom_level_id") or "").strip()
+            if lid:
+                level_set.add(lid)
+            if _node_has_custom_rewards(node):
+                custom_reward_nodes += 1
+            if bool(node.get("clear_run_on_win")):
+                boss_clear_nodes += 1
+
+    existing_story_ids = {
+        str(s["id"])
+        for s in (studio_stories.list_stories().get("stories") or [])
+        if isinstance(s, dict) and s.get("id")
+    }
+    existing_level_ids = {
+        str(lv["id"])
+        for lv in (studio_levels.list_levels().get("levels") or [])
+        if isinstance(lv, dict) and lv.get("id")
+    }
+
+    story_ids = sorted(story_set)
+    level_ids = sorted(level_set)
+    missing_story_ids = [sid for sid in story_ids if sid not in existing_story_ids]
+    missing_level_ids = [lid for lid in level_ids if lid not in existing_level_ids]
+
+    return {
+        "ok": True,
+        "pack_id": str(pack.get("id") or pack_id),
+        "pack_name": str(pack.get("name") or pack_id),
+        "theme": str(pack.get("theme") or "rogue_5"),
+        "zone_count": len(zones),
+        "node_count": node_count,
+        "story_ids": story_ids,
+        "missing_story_ids": missing_story_ids,
+        "level_ids": level_ids,
+        "missing_level_ids": missing_level_ids,
+        "custom_reward_nodes": custom_reward_nodes,
+        "boss_clear_nodes": boss_clear_nodes,
+        "ready": len(missing_story_ids) == 0 and len(missing_level_ids) == 0,
+    }
+
+
+def export_campaign_bundle(
+    pack_id: str,
+    *,
+    name: str = "",
+    description: str = "",
+    include_tech: bool = True,
+    include_rules: bool = True,
+) -> dict[str, Any]:
+    """Export a self-contained campaign akbundle/v1 with target pack and referenced stories/levels only."""
+    info = inspect_campaign(pack_id)
+    pack = studio_roguelike.get_pack(pack_id)
+    resolved_pack_id = str(pack.get("id") or pack_id)
+
+    stories: list[dict[str, Any]] = []
+    for sid in info["story_ids"]:
+        try:
+            stories.append(studio_stories.get_story(sid))
+        except (KeyError, ValueError):
+            continue
+
+    levels: list[dict[str, Any]] = []
+    for lid in info["level_ids"]:
+        try:
+            levels.append(studio_levels.get_level(lid))
+        except (KeyError, ValueError):
+            continue
+
+    payload: dict[str, Any] = {
+        "roguelike_packs": [pack],
+        "story_packs": stories,
+        "custom_chars": [],
+        "custom_levels": levels,
+    }
+
+    if include_tech:
+        tech = studio_roguelike.get_tech_tree()
+        payload["tech_tree_enabled_ids"] = sorted(
+            n["id"] for n in tech["nodes"] if n.get("enabled")
+        )
+
+    if include_rules:
+        rules = studio_roguelike.get_studio_rules()
+        rules["active_pack_id"] = resolved_pack_id
+        payload["runtime_rules"] = rules
+
+    bundle_name = str(name or "").strip() or f"{pack.get('name') or resolved_pack_id} Campaign"
+    bundle_desc = str(description or "").strip() or str(pack.get("description") or "").strip()
+
+    return {
+        "schema": "akbundle/v1",
+        "bundle_type": "campaign",
+        "name": bundle_name,
+        "exported_at": int(time.time()),
+        "sha256": compute_bundle_sha256(payload),
+        "campaign_meta": {
+            "entry_pack_id": resolved_pack_id,
+            "theme": str(pack.get("theme") or "rogue_5"),
+            "story_ids": info["story_ids"],
+            "level_ids": info["level_ids"],
+            "description": bundle_desc,
+        },
+        "payload": payload,
+    }
+
+
+def activate_campaign_bundle(
+    bundle: dict[str, Any],
+    *,
+    player_data: Any = None,
+    apply_live: bool = False,
+) -> dict[str, Any]:
+    """Import a campaign bundle, activate its entry pack, auto-bind carrier levels, and optionally apply live."""
+    import_res = import_studio_bundle(
+        bundle,
+        mode="merge",
+        dry_run=False,
+        trigger_reload=True,
+    )
+    if not import_res.get("ok"):
+        return {
+            "ok": False,
+            "entry_pack_id": "",
+            "import_result": import_res,
+            "bound_carriers": [],
+            "live_applied": False,
+            "live_zone_count": 0,
+            "live_node_count": 0,
+            "warnings": [],
+            "errors": list((import_res.get("audit") or {}).get("errors") or []),
+        }
+
+    campaign_meta = bundle.get("campaign_meta") if isinstance(bundle.get("campaign_meta"), dict) else {}
+    entry_pack_id = str(campaign_meta.get("entry_pack_id") or "").strip()
+    payload_packs = (bundle.get("payload") or {}).get("roguelike_packs") or []
+    if not entry_pack_id and isinstance(payload_packs, list) and payload_packs:
+        first_pack = payload_packs[0]
+        if isinstance(first_pack, dict):
+            entry_pack_id = str(first_pack.get("id") or "").strip()
+    if not entry_pack_id:
+        raise ValueError("Campaign bundle does not specify an entry_pack_id or roguelike pack")
+    entry_pack_id = studio_roguelike._sanitize_pack_id(entry_pack_id)
+
+    rules = studio_roguelike.update_studio_rules({"active_pack_id": entry_pack_id})
+
+    # Collect pack candidates (installed pack + incoming bundle pack) to bind node custom_level_id -> carrier stage
+    candidate_packs: list[dict[str, Any]] = []
+    try:
+        candidate_packs.append(studio_roguelike.get_pack(entry_pack_id))
+    except (KeyError, ValueError):
+        pass
+    for p_raw in payload_packs:
+        if isinstance(p_raw, dict) and str(p_raw.get("id") or "").strip() == entry_pack_id:
+            candidate_packs.append(p_raw)
+            break
+
+    bound_carriers: list[dict[str, Any]] = []
+    warnings: list[str] = []
+    seen_binds: set[tuple[str, str]] = set()
+    for pack_obj in candidate_packs:
+        for z in pack_obj.get("zones") or []:
+            if not isinstance(z, dict):
+                continue
+            for node in z.get("nodes") or []:
+                if not isinstance(node, dict):
+                    continue
+                lid = str(node.get("custom_level_id") or "").strip()
+                stage_id = str(node.get("stage") or "").strip()
+                if not lid or not stage_id:
+                    continue
+                pair = (stage_id, lid)
+                if pair in seen_binds:
+                    continue
+                seen_binds.add(pair)
+                try:
+                    bind_res = studio_levels.bind_level_to_carrier(lid, stage_id=stage_id)
+                    binding = bind_res.get("binding") or {}
+                    bound_carriers.append(
+                        {
+                            "stage_id": stage_id,
+                            "level_id": lid,
+                            "level_key": str(binding.get("level_key") or ""),
+                        }
+                    )
+                except (KeyError, ValueError) as exc:
+                    warnings.append(
+                        f"Failed to bind custom_level_id '{lid}' to stage '{stage_id}': {exc}"
+                    )
+
+    live_applied = False
+    live_zone_count = 0
+    live_node_count = 0
+    if apply_live and _has_active_rlv2_run(player_data):
+        _, live_zone_count, live_node_count = studio_roguelike.apply_pack_to_player_data(
+            player_data, entry_pack_id
+        )
+        live_applied = True
+
+    return {
+        "ok": True,
+        "entry_pack_id": entry_pack_id,
+        "pack_id": entry_pack_id,
+        "rules": rules,
+        "import_result": import_res,
+        "imported": import_res.get("imported") or {},
+        "bound_carriers": bound_carriers,
+        "levels_bound": [b["level_id"] for b in bound_carriers],
+        "live_applied": live_applied,
+        "applied_live": live_applied,
+        "live_zone_count": live_zone_count,
+        "live_node_count": live_node_count,
+        "warnings": warnings,
+    }

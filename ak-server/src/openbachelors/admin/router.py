@@ -42,7 +42,14 @@ from .save_importer import (
     preview_save_import,
     restore_import_backup,
 )
-from .snapshots import delete_snapshot, list_snapshots, restore_snapshot, save_snapshot
+from .snapshots import (
+    delete_snapshot,
+    get_snapshot_tree,
+    list_snapshots,
+    restore_snapshot,
+    save_snapshot,
+    update_snapshot_branch,
+)
 from .special_ops import get_special_ops_catalog
 from .trainer_state import trainer_state_store
 
@@ -119,11 +126,22 @@ class Rlv2TicketsReq(BaseModel):
 
 class SnapshotCreateReq(BaseModel):
     player_id: str | None = None
+    player: str | None = None
     name: str = ""
+    branch_label: str = ""
+    parent_id: str | None = None
 
 
 class SnapshotRestoreReq(BaseModel):
     player_id: str | None = None
+    player: str | None = None
+
+
+class SnapshotBranchUpdateReq(BaseModel):
+    player_id: str | None = None
+    player: str | None = None
+    name: str | None = None
+    branch_label: str | None = None
 
 
 class PlayerCharEditReq(BaseModel):
@@ -317,14 +335,52 @@ async def admin_rlv2_snapshots_list(player_id: str | None = Query(default=None))
     return {"ok": True, "player_id": pid, "snapshots": snaps}
 
 
+@router.get("/rlv2/snapshots/tree")
+async def admin_rlv2_snapshots_tree(player_id: str | None = Query(default=None)):
+    pid = resolve_actual_player_id(player_id)
+    return get_snapshot_tree(pid)
+
+
 @router.post("/rlv2/snapshots")
 async def admin_rlv2_snapshots_create(req: SnapshotCreateReq):
-    async with locked_player_data(req.player_id) as (pid, pd):
+    target_pid = req.player_id or req.player
+    async with locked_player_data(target_pid) as (pid, pd):
         try:
-            snap = save_snapshot(pid, pd, name=req.name, auto=False, reason="manual")
+            snap = save_snapshot(
+                pid,
+                pd,
+                name=req.name,
+                auto=False,
+                reason="manual",
+                parent_id=req.parent_id,
+                branch_label=req.branch_label,
+            )
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
         return {"ok": True, "snapshot": snap}
+
+
+@router.post("/rlv2/snapshots/{snap_id}/branch")
+async def admin_rlv2_snapshots_branch(
+    snap_id: str,
+    req: SnapshotBranchUpdateReq,
+    player_id: str | None = Query(default=None),
+):
+    target_pid = req.player_id or req.player or player_id
+    pid = resolve_actual_player_id(target_pid)
+    async with async_player_save_lock(pid):
+        try:
+            updated = update_snapshot_branch(
+                pid,
+                snap_id,
+                name=req.name,
+                branch_label=req.branch_label,
+            )
+        except FileNotFoundError as e:
+            raise HTTPException(status_code=404, detail=str(e))
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        return {"ok": True, "player_id": pid, "snapshot": updated}
 
 
 @router.post("/rlv2/snapshots/{snap_id}/restore")
@@ -333,7 +389,9 @@ async def admin_rlv2_snapshots_restore(
     player_id: str | None = Query(default=None),
     req: SnapshotRestoreReq | None = None,
 ):
-    target_pid = (req.player_id if req and req.player_id else None) or player_id
+    target_pid = (
+        (req.player_id or req.player) if req and (req.player_id or req.player) else None
+    ) or player_id
     async with locked_player_data(target_pid) as (pid, pd):
         try:
             restored = restore_snapshot(pid, snap_id, pd)

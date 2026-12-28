@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 from enum import Enum
 from copy import deepcopy
 import random
@@ -39,6 +40,29 @@ THEME_OFFICIAL_ZONES = {
 }
 
 router = APIRouter()
+
+
+@contextmanager
+def _seeded_zone_rng(player_data, zone_num):
+    seed_val = ""
+    try:
+        game = player_data["rlv2"]["current"]["game"]
+        if game is not None:
+            if "_studio_seed" in game and game["_studio_seed"]:
+                seed_val = str(game["_studio_seed"]).strip()
+            elif "seed" in game and game["seed"]:
+                seed_val = str(game["seed"]).strip()
+    except Exception:
+        seed_val = ""
+    if not seed_val:
+        yield
+        return
+    saved_state = random.getstate()
+    try:
+        random.seed(f"{seed_val}:zone:{zone_num}")
+        yield
+    finally:
+        random.setstate(saved_state)
 
 
 def _find_troop_char_by_char_id(player_data, char_id: str) -> dict | None:
@@ -135,6 +159,17 @@ class Rlv2BasicManager:
             [k for k, v in roguelike_topic_table["details"][self.theme_id]["endings"]]
         )
 
+        # Studio D2: 初始化本局确定性随机种子
+        run_seed = ""
+        try:
+            from ..admin import studio_director, studio_roguelike
+
+            run_seed = str(studio_roguelike.get_studio_rules().get("custom_seed") or "").strip()
+            if not run_seed:
+                run_seed = studio_director.generate_run_seed()
+        except Exception:
+            run_seed = f"AK-{random.randint(0, 0xFFFF):04X}-{random.randint(0, 0xFFFF):04X}"
+
         rlv2_obj = {
             "player": {
                 "state": "INIT",
@@ -213,6 +248,9 @@ class Rlv2BasicManager:
                 "predefined": null,
                 "outer": {"support": false},
                 "start": 1700000000,
+                "_studio_start_ts": int(time.time()),
+                "_studio_seed": run_seed,
+                "seed": run_seed,
                 "modeGrade": mode_grade,
                 "equivalentGrade": mode_grade,
             },
@@ -234,6 +272,25 @@ class Rlv2BasicManager:
             "module": null,
             "record": null,
         }
+
+    def rlv2_setSeed(self):
+        seed = str(
+            self.request_json.get("seed")
+            or self.request_json.get("seedStr")
+            or ""
+        ).strip()
+        cur = self.player_data["rlv2"]["current"]
+        if cur is not None and cur["game"] is not None:
+            cur["game"]["_studio_seed"] = seed
+            cur["game"]["seed"] = seed
+        if seed:
+            try:
+                from ..admin import studio_roguelike
+
+                studio_roguelike.update_studio_rules({"custom_seed": seed})
+            except Exception:
+                pass
+        self.response["seed"] = seed
 
     def rlv2_chooseInitialRelic(self):
         init_band_relic_idx = self.request_json["select"]
@@ -1559,6 +1616,29 @@ class Rlv2BasicManager:
         except Exception:
             return False
 
+    def _handle_studio_clear_run_on_win(self, zone_idx, node_obj) -> bool:
+        try:
+            if node_obj is None:
+                return False
+            if isinstance(node_obj, dict):
+                if not node_obj.get("_studio_clear_on_win"):
+                    return False
+            else:
+                if (
+                    "_studio_clear_on_win" not in node_obj
+                    or not node_obj["_studio_clear_on_win"]
+                ):
+                    return False
+            from ..admin import studio_director
+
+            return bool(
+                studio_director.handle_clear_run_on_win(
+                    self.player_data, int(zone_idx), node_obj
+                )
+            )
+        except Exception:
+            return False
+
     def leave_node(self):
         zone_idx = self.player_data["rlv2"]["current"]["player"]["cursor"]["zone"]
         cursor_pos = self.player_data["rlv2"]["current"]["player"]["cursor"][
@@ -1567,13 +1647,14 @@ class Rlv2BasicManager:
 
         node_pos_x, node_pos_y = cursor_pos["x"], cursor_pos["y"]
         node_idx = self.get_node_idx(node_pos_x, node_pos_y)
+        node_obj = self.player_data["rlv2"]["current"]["map"]["zones"][str(zone_idx)][
+            "nodes"
+        ][node_idx]
 
-        if (
-            "zone_end"
-            in self.player_data["rlv2"]["current"]["map"]["zones"][str(zone_idx)][
-                "nodes"
-            ][node_idx]
-        ):
+        if self._handle_studio_clear_run_on_win(zone_idx, node_obj):
+            return
+
+        if "zone_end" in node_obj:
             zone_idx += 1
             if str(zone_idx) not in self.player_data["rlv2"]["current"]["map"]["zones"]:
                 zone_idx = self.get_zone_idx(0)
@@ -2110,6 +2191,32 @@ class Rlv2BasicManager:
             except (KeyError, TypeError):
                 self.request_json["stageId"] = ""
 
+        # Studio D1/S5: 若当前节点绑定了自定义 S5 关卡，开战前自动绑定到该关卡载体
+        try:
+            node_obj = self.get_cursor_node_obj()
+            level_id = (
+                str(node_obj["_studio_level_id"]).strip()
+                if node_obj is not None
+                and "_studio_level_id" in node_obj
+                and node_obj["_studio_level_id"]
+                else ""
+            )
+            stage_id = str(
+                self.request_json.get("stageId")
+                or (
+                    node_obj["stage"]
+                    if node_obj is not None and "stage" in node_obj
+                    else ""
+                )
+                or ""
+            ).strip()
+            if level_id and stage_id:
+                from ..admin import studio_director
+
+                studio_director.prepare_node_custom_level(stage_id, level_id)
+        except Exception:
+            pass
+
         roguelike_topic_table = const_json_loader[ROGUELIKE_TOPIC_TABLE]
 
         box_info = {}
@@ -2202,6 +2309,21 @@ class Rlv2BasicManager:
                 "done": 0,
             },
         ]
+
+        # Studio D1: 节点自定义战斗奖励 & 胜负标记
+        try:
+            is_win_flag = _infer_battle_is_win(self.player_data, self.request_json)
+            cur_game = self.player_data["rlv2"]["current"]["game"]
+            if cur_game is not None:
+                cur_game["_studio_last_battle_win"] = bool(is_win_flag)
+            if is_win_flag:
+                from ..admin import studio_director
+
+                reward_options = studio_director.apply_node_custom_rewards_on_battle_finish(
+                    self.player_data, self.theme_id, reward_options, detail_obj
+                )
+        except Exception:
+            pass
 
         player["pending"] = [
             {
@@ -2485,6 +2607,10 @@ class Rlv2GridTemplateMixin:
         return base
 
     def create_grid_template_zone(self, zone_num):
+        with _seeded_zone_rng(self.player_data, zone_num):
+            return self._build_grid_template_zone_mixin(zone_num)
+
+    def _build_grid_template_zone_mixin(self, zone_num):
         zone_idx = self.get_zone_idx(zone_num)
         template = self.get_template_for_zone(zone_num)
         pos_of_id = {nid: pos for nid, pos, *_ in template}
@@ -2713,6 +2839,9 @@ class Rlv2GridTemplateMixin:
                     node_obj = nd
                     break
         if node_obj is None:
+            return
+
+        if self._handle_studio_clear_run_on_win(zone_idx, node_obj):
             return
 
         if "zone_end" in node_obj and node_obj["zone_end"]:
@@ -3529,6 +3658,10 @@ class Rlv2Theme4BasicManager(Rlv2BasicManager):
         return base
 
     def create_grid_template_zone(self, zone_num):
+        with _seeded_zone_rng(self.player_data, zone_num):
+            return self._build_grid_template_zone_t4(zone_num)
+
+    def _build_grid_template_zone_t4(self, zone_num):
         zone_idx = self.get_zone_idx(zone_num)
 
         # 官服通关抓包拓扑优先（capture_new 2026-10-05，rogue_4 五区）
@@ -3584,6 +3717,11 @@ class Rlv2Theme4BasicManager(Rlv2BasicManager):
         cursor = self.player_data["rlv2"]["current"]["player"]["cursor"]
         zone_idx = cursor["zone"]
         node_idx = self.get_node_idx(cursor["position"]["x"], cursor["position"]["y"])
+        is_studio_custom, studio_kind = _resolve_studio_custom_node_kind(
+            self.player_data, zone_idx, node_idx
+        )
+        if is_studio_custom:
+            return studio_kind
         zone_num = zone_idx - 1000
         template = self.get_template_for_zone(zone_num)
         for node_id, _, node_type, _, content in template:
@@ -3715,6 +3853,9 @@ class Rlv2Theme4BasicManager(Rlv2BasicManager):
                     node_obj = nd
                     break
         if node_obj is None:
+            return
+
+        if self._handle_studio_clear_run_on_win(zone_idx, node_obj):
             return
 
         if "zone_end" in node_obj and node_obj["zone_end"]:
@@ -4092,6 +4233,10 @@ class Rlv2Theme5BasicManager(Rlv2BasicManager):
         return template
 
     def create_grid_template_zone(self, zone_num):
+        with _seeded_zone_rng(self.player_data, zone_num):
+            return self._build_grid_template_zone_t5(zone_num)
+
+    def _build_grid_template_zone_t5(self, zone_num):
         zone_idx = self.get_zone_idx(zone_num)
         template = self.get_template_for_zone(zone_num)
         pos_of_id = {nid: pos for nid, pos, *_ in template}
@@ -4519,8 +4664,17 @@ class Rlv2Theme5BasicManager(Rlv2BasicManager):
     def rlv2_battleFinish(self):
         super().rlv2_battleFinish()
 
+        has_custom_rewards = False
+        try:
+            c_node = self.get_cursor_node_obj()
+            has_custom_rewards = bool(
+                c_node is not None and "_studio_rewards" in c_node and c_node["_studio_rewards"]
+            )
+        except Exception:
+            has_custom_rewards = False
+
         # 官服奖励池含换签机会（change_copper 物品，capture_r5deep e_36 实证）
-        if random.random() < 0.4:
+        if not has_custom_rewards and random.random() < 0.4:
             player = self.player_data["rlv2"]["current"]["player"]
             pending_plain = player["pending"].copy()
             if pending_plain and pending_plain[0]["type"] == "BATTLE_REWARD":
@@ -4553,6 +4707,9 @@ class Rlv2Theme5BasicManager(Rlv2BasicManager):
         )
         zones = self.player_data["rlv2"]["current"]["map"]["zones"]
         node_obj = zones[str(zone_idx)]["nodes"][node_idx]
+
+        if self._handle_studio_clear_run_on_win(zone_idx, node_obj):
+            return
 
         if "zone_end" in node_obj and node_obj["zone_end"]:
             if self._should_defer_to_studio_endless(zone_idx, node_obj):
@@ -4914,6 +5071,10 @@ class Rlv2Theme6BasicManager(Rlv2BasicManager):
         return self.GRID_ZONE_TEMPLATE
 
     def create_grid_template_zone(self, zone_num):
+        with _seeded_zone_rng(self.player_data, zone_num):
+            return self._build_grid_template_zone_t6(zone_num)
+
+    def _build_grid_template_zone_t6(self, zone_num):
         zone_idx = self.get_zone_idx(zone_num)
         # 官服通关抓包拓扑优先（capture_new 2026-10-05，五层全量）；
         # 深于抓包数据的层用官方构造库生成（路标档案馆 4070 样本），
@@ -5295,7 +5456,13 @@ class Rlv2Theme6BasicManager(Rlv2BasicManager):
     def get_node_content_kind(self):
         # 网格图迷雾节点的到达效果由节点 id 决定（模板静态内容）
         cursor = self.player_data["rlv2"]["current"]["player"]["cursor"]
+        zone_idx = cursor["zone"]
         node_idx = self.get_node_idx(cursor["position"]["x"], cursor["position"]["y"])
+        is_studio_custom, studio_kind = _resolve_studio_custom_node_kind(
+            self.player_data, zone_idx, node_idx
+        )
+        if is_studio_custom:
+            return studio_kind
         for node_id, _, _, _, _, _, content in self.GRID_ZONE_TEMPLATE:
             if node_id == node_idx and content is not None:
                 return content
@@ -5408,6 +5575,9 @@ class Rlv2Theme6BasicManager(Rlv2BasicManager):
         )
         zones = self.player_data["rlv2"]["current"]["map"]["zones"]
         node_obj = zones[str(zone_idx)]["nodes"][node_idx]
+
+        if self._handle_studio_clear_run_on_win(zone_idx, node_obj):
+            return
 
         if "zone_end" in node_obj and node_obj["zone_end"]:
             if self._should_defer_to_studio_endless(zone_idx, node_obj):
@@ -5567,6 +5737,14 @@ async def rlv2_giveUpGame(player_data, request: Request):
     if player_data["rlv2"]["current"]["game"] is None:
         return response
 
+    # Studio D3: 放弃对局前自动归档当前地图与战报
+    try:
+        from ..admin import studio_director
+
+        studio_director.auto_archive_if_active(player_data, outcome="give_up")
+    except Exception:
+        pass
+
     rlv2_manager = get_rlv2_manager(player_data, request_json, response)
 
     rlv2_manager.rlv2_giveUpGame()
@@ -5643,7 +5821,12 @@ def _invoke_story_hook(hook_name: str, *args):
         from ..admin import studio_stories
 
         if not studio_stories.is_story_hook_active():
-            return
+            if not (
+                hook_name == "on_rlv2_move_to_story"
+                and args
+                and studio_stories.get_cursor_node_story_id(args[0])
+            ):
+                return
         fn = getattr(studio_stories, hook_name, None)
         if fn is not None:
             fn(*args)
@@ -5675,14 +5858,22 @@ def _resolve_studio_custom_node_kind(player_data, zone_idx, node_idx):
             return False, None
         raw_zone = zones[zone_key]
         zone_obj = raw_zone.copy() if hasattr(raw_zone, "copy") else raw_zone
-        if not isinstance(zone_obj, dict) or not zone_obj.get("_studio_custom"):
+        if not isinstance(zone_obj, dict):
             return False, None
         nodes = zone_obj.get("nodes") or {}
         node_obj = nodes.get(str(node_idx))
+        is_custom_zone = bool(zone_obj.get("_studio_custom"))
+        is_custom_node = isinstance(node_obj, dict) and bool(
+            node_obj.get("_studio_spliced")
+            or node_obj.get("_studio_patched")
+            or node_obj.get("_studio_story_id")
+        )
+        if not is_custom_zone and not is_custom_node:
+            return False, None
         if not isinstance(node_obj, dict):
             return True, None
         node_type = node_obj.get("type")
-        if node_type in (32, 512, 1024, 16):
+        if node_type in (32, 512, 1024, 16, 128, 2048, 16384, 32768, 65536):
             return True, "SCENE"
         if node_type in (8, 4096):
             return True, "SHOP"
@@ -5750,6 +5941,14 @@ async def rlv2_moveTo(player_data, request: Request):
     rlv2_manager = get_rlv2_manager(player_data, request_json, response)
 
     rlv2_manager.rlv2_moveTo()
+    try:
+        from ..admin import studio_director
+
+        studio_director.apply_node_custom_rewards_on_move_to(
+            player_data, rlv2_manager.theme_id
+        )
+    except Exception:
+        pass
     _invoke_studio_hook("on_rlv2_move_to", player_data)
     _invoke_story_hook("on_rlv2_move_to_story", player_data)
 
@@ -5912,27 +6111,40 @@ async def rlv2_gameSettle(player_data, request: Request):
     request_json = await request.json()
     response = {}
 
-    rlv2_manager = get_rlv2_manager(player_data, request_json, response)
+    cur = player_data["rlv2"]["current"]
+    game = cur["game"].copy() if cur and cur["game"] else {}
 
-    game = player_data["rlv2"]["current"]["game"].copy() if player_data["rlv2"]["current"]["game"] else {}
-    prop = player_data["rlv2"]["current"]["player"]["property"].copy() if player_data["rlv2"]["current"]["player"]["property"] else {}
+    brief = None
+    try:
+        from ..admin import studio_director
 
-    theme_num = 0
-    if "theme" in game:
-        try:
-            theme_num = int(str(game["theme"]).rpartition("_")[-1])
-        except ValueError:
-            theme_num = 0
+        is_victory = bool(game.get("_studio_victory")) or (
+            cur["record"] is not None
+            and "brief" in cur["record"]
+            and cur["record"]["brief"] is not None
+            and cur["record"]["brief"].get("success") == 1
+        )
+        studio_director.auto_archive_if_active(
+            player_data,
+            outcome="victory" if is_victory else "give_up",
+        )
+        brief = studio_director.build_victory_settle_brief(player_data)
+    except Exception:
+        brief = None
 
+    if brief is not None:
+        response["game"] = {"brief": brief}
+        return response
+
+    prop = cur["player"]["property"].copy() if cur and cur["player"]["property"] else {}
     band_id = null
-    for relic_id, relic_obj in player_data["rlv2"]["current"]["inventory"]["relic"]:
+    for relic_id, relic_obj in cur["inventory"]["relic"]:
         rid = relic_obj["id"]
-        if f"_band_" in rid:
+        if "_band_" in rid:
             band_id = rid
             break
 
     ts_now = int(time.time())
-
     response["game"] = {
         "brief": {
             "level": max(1, game.get("modeGrade", 0) + 1),
@@ -6025,6 +6237,21 @@ async def rlv2_noop_useTotem(player_data, request: Request):
 async def rlv2_noop_setSeed(player_data, request: Request):
     request_json = await request.json()
     response = {}
+
+    cur_game = player_data["rlv2"]["current"]["game"]
+    if cur_game is None:
+        seed = str(
+            request_json.get("seed") or request_json.get("seedStr") or ""
+        ).strip()
+        if seed:
+            try:
+                from ..admin import studio_roguelike
+
+                studio_roguelike.update_studio_rules({"custom_seed": seed})
+            except Exception:
+                pass
+        response["seed"] = seed
+        return response
 
     rlv2_manager = get_rlv2_manager(player_data, request_json, response)
 
@@ -6327,6 +6554,16 @@ async def rlv2_gridZone_moveTo(player_data, request: Request):
     rlv2_manager = get_rlv2_manager(player_data, request_json, response)
 
     rlv2_manager.rlv2_gridZone_moveTo()
+    try:
+        from ..admin import studio_director
+
+        studio_director.apply_node_custom_rewards_on_move_to(
+            player_data, rlv2_manager.theme_id
+        )
+    except Exception:
+        pass
+    _invoke_studio_hook("on_rlv2_move_to", player_data)
+    _invoke_story_hook("on_rlv2_move_to_story", player_data)
 
     return response
 

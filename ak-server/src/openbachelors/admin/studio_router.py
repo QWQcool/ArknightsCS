@@ -16,10 +16,13 @@ from .battle_reports import (
 )
 from .rlv2_gm import load_player_data, locked_player_data
 from .studio_bundle import (
+    activate_campaign_bundle,
+    export_campaign_bundle,
     export_studio_bundle,
     get_studio_runtime_payload,
     get_studio_summary,
     import_studio_bundle,
+    inspect_campaign,
     validate_studio_bundle,
 )
 from .studio_chars import (
@@ -29,6 +32,7 @@ from .studio_chars import (
     list_custom_chars,
     save_custom_char,
     search_studio_skills,
+    validate_custom_char_combo,
 )
 from .studio_levels import (
     bind_level_to_carrier,
@@ -165,6 +169,17 @@ class StudioCharApplyReq(BaseModel):
     inject_rlv2: bool = False
 
 
+class StudioCharComboValidateReq(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    base_char_id: str = ""
+    name: str = ""
+    skills: list[Any] | None = None
+    grafted_skills: list[Any] | None = None
+    stats: dict[str, Any] | None = None
+    talents: list[Any] | None = None
+
+
 class StudioBundleExportReq(BaseModel):
     name: str = "ArknightsCS Studio Bundle"
     include_builtin: bool = False
@@ -178,6 +193,25 @@ class StudioBundleImportReq(BaseModel):
     mode: str = "merge"
     dry_run: bool = False
     trigger_reload: bool = True
+
+
+class StudioCampaignInspectReq(BaseModel):
+    pack_id: str
+
+
+class StudioCampaignExportReq(BaseModel):
+    pack_id: str
+    name: str = ""
+    description: str = ""
+    include_tech: bool = True
+    include_rules: bool = True
+
+
+class StudioCampaignActivateReq(BaseModel):
+    bundle: dict[str, Any]
+    player_id: str | None = None
+    player: str | None = None
+    apply_live: bool = False
 
 
 class StudioLevelBindReq(BaseModel):
@@ -454,6 +488,14 @@ async def studio_list_chars():
     return list_custom_chars()
 
 
+@router.post("/studio/chars/validate-combo")
+async def studio_validate_char_combo(req: StudioCharComboValidateReq):
+    try:
+        return validate_custom_char_combo(req.model_dump(exclude_none=True))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
 @router.get("/studio/chars/{profile_id}")
 async def studio_get_char(profile_id: str):
     try:
@@ -565,6 +607,58 @@ async def studio_import_bundle(req: StudioBundleImportReq):
         )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.post("/studio/campaign/inspect")
+async def studio_inspect_campaign(req: StudioCampaignInspectReq):
+    try:
+        return inspect_campaign(req.pack_id)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except KeyError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+
+
+@router.post("/studio/campaign/export")
+async def studio_export_campaign(req: StudioCampaignExportReq):
+    try:
+        return export_campaign_bundle(
+            req.pack_id,
+            name=req.name,
+            description=req.description,
+            include_tech=req.include_tech,
+            include_rules=req.include_rules,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except KeyError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+
+
+@router.post("/studio/campaign/activate")
+async def studio_activate_campaign(req: StudioCampaignActivateReq):
+    target_pid = req.player_id or req.player
+    try:
+        if req.apply_live:
+            async with locked_player_data(target_pid) as (pid, pd):
+                res = activate_campaign_bundle(
+                    req.bundle,
+                    player_data=pd,
+                    apply_live=True,
+                )
+                if res.get("live_applied"):
+                    await pd.save()
+                res["player_id"] = pid
+                return res
+        return activate_campaign_bundle(
+            req.bundle,
+            player_data=None,
+            apply_live=False,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except KeyError as e:
+        raise HTTPException(status_code=404, detail=str(e))
 
 
 # ---------------------------------------------------------------------------

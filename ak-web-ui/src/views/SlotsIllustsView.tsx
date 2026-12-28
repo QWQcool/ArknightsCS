@@ -1,17 +1,27 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   CheckCircle2,
+  Crosshair,
+  FlipHorizontal2,
   FolderPlus,
   ImagePlus,
   Layers,
   Link2,
+  Move,
   RefreshCw,
+  RotateCcw,
+  Save,
   Sparkles,
   Trash2,
   Unlink,
   Upload,
 } from "lucide-react";
-import { api, fmtBytes, fmtTime, qp, readFileAsDataUrl } from "../api/client";
+import { api, fmtBytes, fmtTime, qp, readFileAsDataUrl, safeNum } from "../api/client";
+import {
+  getPortraitTransforms,
+  savePortraitTransform,
+  type PortraitTransform,
+} from "../api/extApi";
 import {
   Badge,
   Button,
@@ -20,6 +30,7 @@ import {
   Input,
   PageHeader,
   Panel,
+  RangeSlider,
   Select,
   ToggleSwitch,
 } from "../components";
@@ -64,8 +75,13 @@ interface IllustStateResp {
   files?: Array<string | IllustFileItem>;
   images?: Array<string | IllustFileItem>;
   suggested_targets?: Array<string | SuggestedTarget>;
-  overrides?: Record<string, string> | Array<{ target_id?: string; id?: string; filename?: string; file?: string }>;
+  overrides?:
+    | Record<string, string>
+    | Array<{ target_id?: string; id?: string; filename?: string; file?: string }>;
 }
+
+const clampOffset = (v: number) => Math.max(-300, Math.min(300, Math.round(v)));
+const clampScale = (v: number) => Number(Math.max(0.4, Math.min(2.2, v)).toFixed(2));
 
 export default function SlotsIllustsView() {
   const {
@@ -86,9 +102,30 @@ export default function SlotsIllustsView() {
   const [illustEnabled, setIllustEnabled] = useState<boolean>(true);
   const [usePlaceholder, setUsePlaceholder] = useState<boolean>(false);
   const [illustFiles, setIllustFiles] = useState<IllustFileItem[]>([]);
-  const [suggestedTargets, setSuggestedTargets] = useState<Array<{ id: string; label: string }>>([]);
+  const [suggestedTargets, setSuggestedTargets] = useState<Array<{ id: string; label: string }>>(
+    [],
+  );
   const [overrides, setOverrides] = useState<Array<[string, string]>>([]);
   const [imgVersion, setImgVersion] = useState<number>(1);
+
+  // --- Ext 4a: Portrait Calibration State ---
+  const [transforms, setTransforms] = useState<Record<string, PortraitTransform>>({});
+  const [calibFilename, setCalibFilename] = useState<string>("");
+  const [calibKey, setCalibKey] = useState<string>("");
+  const [calibOffsetX, setCalibOffsetX] = useState<number>(0);
+  const [calibOffsetY, setCalibOffsetY] = useState<number>(0);
+  const [calibScale, setCalibScale] = useState<number>(1);
+  const [calibFlipX, setCalibFlipX] = useState<boolean>(false);
+  const [isDraggingStage, setIsDraggingStage] = useState<boolean>(false);
+  const dragOriginRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startY: number;
+    origOffsetX: number;
+    origOffsetY: number;
+  } | null>(null);
+  const calibStageRef = useRef<HTMLDivElement | null>(null);
+  const calibSectionRef = useRef<HTMLDivElement | null>(null);
 
   // Upload form
   const [uploadFilename, setUploadFilename] = useState<string>("");
@@ -103,6 +140,17 @@ export default function SlotsIllustsView() {
   const [bindFileSelect, setBindFileSelect] = useState<string>("");
 
   const [busy, setBusy] = useState<string>("");
+
+  const applyTransformToSliders = useCallback(
+    (key: string, fn: string, map: Record<string, PortraitTransform>) => {
+      const t = map[key] || map[fn];
+      setCalibOffsetX(clampOffset(safeNum(t?.offset_x, 0)));
+      setCalibOffsetY(clampOffset(safeNum(t?.offset_y, 0)));
+      setCalibScale(clampScale(safeNum(t?.scale, 1)));
+      setCalibFlipX(Boolean(t?.flip_x));
+    },
+    [],
+  );
 
   const loadSlots = useCallback(async () => {
     if (!playerId) return;
@@ -122,7 +170,10 @@ export default function SlotsIllustsView() {
 
   const loadIllusts = useCallback(async () => {
     try {
-      const data = await api<IllustStateResp>("/api/admin/illusts/state");
+      const [data, txResp] = await Promise.all([
+        api<IllustStateResp>("/api/admin/illusts/state"),
+        getPortraitTransforms().catch(() => ({ ok: true, transforms: {} })),
+      ]);
       const cfg = data.config ?? data;
       setIllustEnabled(Boolean(cfg.enabled));
       setUsePlaceholder(Boolean(cfg.missing_use_placeholder_png));
@@ -152,11 +203,26 @@ export default function SlotsIllustsView() {
             .filter(([k]) => Boolean(k))
         : Object.entries(rawOv);
       setOverrides(entries);
+      setTransforms(txResp.transforms ?? {});
       setImgVersion((v) => v + 1);
+
+      // Auto-select an initial PNG for the Calibration Studio if none is selected
+      setCalibFilename((prevFn) => {
+        const names = normFiles.map((f) => f.filename || f.name || "").filter(Boolean);
+        if (prevFn && names.includes(prevFn)) return prevFn;
+        const preferred = names.find((n) => n !== "_placeholder.png") || names[0] || "";
+        if (preferred) {
+          const matchedOv = entries.find(([, fn]) => fn === preferred);
+          const nextKey = matchedOv ? matchedOv[0] : preferred;
+          setCalibKey(nextKey);
+          applyTransformToSliders(nextKey, preferred, txResp.transforms ?? {});
+        }
+        return preferred;
+      });
     } catch (e) {
       toast(`加载立绘工坊失败: ${e instanceof Error ? e.message : String(e)}`, "err");
     }
-  }, [toast]);
+  }, [toast, applyTransformToSliders]);
 
   useEffect(() => {
     setSlots([]);
@@ -166,6 +232,108 @@ export default function SlotsIllustsView() {
   useEffect(() => {
     void loadIllusts();
   }, [loadIllusts, refreshTick]);
+
+  const handleSelectForCalibration = (
+    filename: string,
+    overrideKey?: string,
+    scrollIntoView = false,
+  ) => {
+    const matchedOv = overrides.find(([, fn]) => fn === filename);
+    const resolvedKey = overrideKey || matchedOv?.[0] || filename;
+    setCalibFilename(filename);
+    setCalibKey(resolvedKey);
+    applyTransformToSliders(resolvedKey, filename, transforms);
+    if (scrollIntoView) {
+      calibSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
+  };
+
+  const handleCalibKeySelect = (nextKey: string) => {
+    setCalibKey(nextKey);
+    const matchedOv = overrides.find(([tid]) => tid === nextKey);
+    const nextFn = matchedOv ? matchedOv[1] : calibFilename;
+    if (matchedOv && matchedOv[1]) {
+      setCalibFilename(matchedOv[1]);
+    }
+    applyTransformToSliders(nextKey, nextFn, transforms);
+  };
+
+  const handleStagePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0 || !calibFilename) return;
+    e.preventDefault();
+    dragOriginRef.current = {
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      origOffsetX: calibOffsetX,
+      origOffsetY: calibOffsetY,
+    };
+    setIsDraggingStage(true);
+    try {
+      calibStageRef.current?.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore if capture is unsupported
+    }
+  };
+
+  const handleStagePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const origin = dragOriginRef.current;
+    if (!origin) return;
+    const dx = e.clientX - origin.startX;
+    const dy = e.clientY - origin.startY;
+    setCalibOffsetX(clampOffset(origin.origOffsetX + dx));
+    setCalibOffsetY(clampOffset(origin.origOffsetY + dy));
+  };
+
+  const finishStageDrag = () => {
+    const origin = dragOriginRef.current;
+    if (!origin) return;
+    dragOriginRef.current = null;
+    setIsDraggingStage(false);
+    try {
+      calibStageRef.current?.releasePointerCapture(origin.pointerId);
+    } catch {
+      // Ignore
+    }
+  };
+
+  const handleSaveTransform = async (reset = false) => {
+    const targetKey = calibKey.trim() || calibFilename.trim();
+    if (!targetKey) {
+      toast("请先选择要校准的 PNG 文件或干员目标 Key", "warn");
+      return;
+    }
+    setBusy(reset ? "calib-reset" : "calib-save");
+    try {
+      const res = await savePortraitTransform({
+        key: targetKey,
+        offset_x: reset ? 0 : calibOffsetX,
+        offset_y: reset ? 0 : calibOffsetY,
+        scale: reset ? 1 : calibScale,
+        flip_x: reset ? false : calibFlipX,
+        reset,
+      });
+      setTransforms(res.transforms ?? {});
+      if (reset) {
+        setCalibOffsetX(0);
+        setCalibOffsetY(0);
+        setCalibScale(1);
+        setCalibFlipX(false);
+        toast(`已重置 ${targetKey} 的校准参数为默认`, "ok");
+      } else {
+        toast(`已保存 ${targetKey} 校准参数 (X:${calibOffsetX}, Y:${calibOffsetY}, ${calibScale}x)`, "ok");
+      }
+    } catch (e) {
+      toast(`保存校准参数失败: ${e instanceof Error ? e.message : String(e)}`, "err");
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const hasSavedTransform = useMemo(() => {
+    const k = calibKey.trim() || calibFilename.trim();
+    return Boolean(k && transforms[k]);
+  }, [calibKey, calibFilename, transforms]);
 
   const handleSaveSlot = async () => {
     const reqEpoch = getPlayerEpoch();
@@ -310,6 +478,7 @@ export default function SlotsIllustsView() {
       setUploadMeta("");
       toast(`已上传自定义立绘 ${filename}`, "ok");
       await loadIllusts();
+      handleSelectForCalibration(filename, filename, false);
     } catch (e) {
       toast(`上传失败: ${e instanceof Error ? e.message : String(e)}`, "err");
     } finally {
@@ -351,7 +520,7 @@ export default function SlotsIllustsView() {
       <PageHeader
         code="10 // PROFILE SLOTS & CUSTOM ILLUST WORKSHOP"
         title="存档槽位与立绘工坊"
-        subtitle="同一玩家账号下自由切换多套独立存档进度（自动备份防误覆盖），并上传/绑定本地自定义 PNG 干员立绘"
+        subtitle="同一玩家账号下自由切换多套独立存档进度（自动备份防误覆盖），并上传/绑定/实时校准本地自定义 PNG 干员立绘"
       />
 
       {/* Section 1: Multi-Save Profile Slots */}
@@ -656,6 +825,312 @@ export default function SlotsIllustsView() {
             </div>
           </div>
 
+          {/* Ext 4a: Interactive Local Portrait Calibration Studio */}
+          <div
+            ref={calibSectionRef}
+            className="ak-panel ak-reticle border-t-2 border-t-[var(--accent-yellow)] p-3.5 space-y-3.5"
+          >
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div className="flex items-center gap-2 min-w-0">
+                <Crosshair size={14} className="text-[var(--accent-yellow)] shrink-0" />
+                <span className="text-[13px] font-semibold text-[var(--text-primary)]">
+                  立绘位置与缩放实时校准台 (Portrait Calibration)
+                </span>
+                <Badge tone={hasSavedTransform ? "emerald" : "neutral"}>
+                  {hasSavedTransform ? "已保存校准参数" : "默认参数"}
+                </Badge>
+              </div>
+              <span className="ak-mono text-[10.5px] text-[var(--text-muted)]">
+                支持在 16:9 预览框内直接按住拖拽，或点击下方 PNG 图库自动切换目标
+              </span>
+            </div>
+
+            {/* Key & PNG Selector Row */}
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+              <Field label="预览 PNG 文件" hint="点击下方图库可快速切换">
+                <Select
+                  compact
+                  mono
+                  value={calibFilename}
+                  onChange={(e) => handleSelectForCalibration(e.target.value)}
+                >
+                  <option value="">(选择本地 PNG 预览...)</option>
+                  {illustFiles.map((f) => {
+                    const fn = f.filename || f.name || "";
+                    return (
+                      <option key={fn} value={fn}>
+                        {fn}
+                      </option>
+                    );
+                  })}
+                </Select>
+              </Field>
+              <Field label="保存校准目标键 (key)" hint="PNG 文件名或干员/立绘 ID">
+                <div className="flex items-center gap-1.5">
+                  <Input
+                    compact
+                    mono
+                    value={calibKey}
+                    onChange={(e) => setCalibKey(e.target.value)}
+                    placeholder="如：touch_e2.png 或 illust_char_618_acrbot_2"
+                    className="flex-1"
+                  />
+                  {overrides.length > 0 && (
+                    <Select
+                      compact
+                      mono
+                      aria-label="选择已绑定目标键"
+                      value={overrides.some(([tid]) => tid === calibKey) ? calibKey : ""}
+                      onChange={(e) => {
+                        if (e.target.value) handleCalibKeySelect(e.target.value);
+                      }}
+                      className="!w-[155px] shrink-0"
+                    >
+                      <option value="">绑定目标...</option>
+                      {overrides.map(([tid]) => (
+                        <option key={tid} value={tid}>
+                          {tid}
+                        </option>
+                      ))}
+                    </Select>
+                  )}
+                </div>
+              </Field>
+            </div>
+
+            <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_320px] gap-4 items-start">
+              {/* Interactive 16:9 Game Operator Portrait Stage */}
+              <div className="space-y-1.5">
+                <div
+                  ref={calibStageRef}
+                  onPointerDown={handleStagePointerDown}
+                  onPointerMove={handleStagePointerMove}
+                  onPointerUp={finishStageDrag}
+                  onPointerCancel={finishStageDrag}
+                  className={`relative w-full aspect-video overflow-hidden rounded-[2px] border border-[var(--border-strong)] bg-[var(--bg-inset)] flex items-center justify-center select-none touch-none ${
+                    calibFilename
+                      ? isDraggingStage
+                        ? "cursor-grabbing ring-1 ring-[var(--accent-yellow)]"
+                        : "cursor-grab"
+                      : ""
+                  }`}
+                >
+                  {/* Subtle PRTS Tactical Alignment Grid */}
+                  <div
+                    className="absolute inset-0 pointer-events-none"
+                    style={{
+                      backgroundImage:
+                        "linear-gradient(to right, var(--border-subtle) 1px, transparent 1px), linear-gradient(to bottom, var(--border-subtle) 1px, transparent 1px)",
+                      backgroundSize: "32px 32px",
+                      opacity: 0.55,
+                    }}
+                  />
+
+                  {/* Rule-of-thirds & Center Crosshairs */}
+                  <div className="absolute inset-0 pointer-events-none">
+                    <div className="absolute left-1/2 top-0 bottom-0 w-[1px] bg-[var(--accent-cyan)]/35" />
+                    <div className="absolute top-1/2 left-0 right-0 h-[1px] bg-[var(--accent-cyan)]/35" />
+                    <div className="absolute left-1/3 top-0 bottom-0 border-l border-dashed border-[var(--border-strong)]/40" />
+                    <div className="absolute left-2/3 top-0 bottom-0 border-l border-dashed border-[var(--border-strong)]/40" />
+                    <div className="absolute top-1/3 left-0 right-0 border-t border-dashed border-[var(--border-strong)]/40" />
+                    <div className="absolute top-2/3 left-0 right-0 border-t border-dashed border-[var(--border-strong)]/40" />
+                  </div>
+
+                  {/* Live Local PNG Portrait */}
+                  {calibFilename ? (
+                    <img
+                      src={`/api/admin/illusts/file/${encodeURIComponent(calibFilename)}?v=${imgVersion}`}
+                      alt={calibFilename}
+                      draggable={false}
+                      className="max-h-[92%] max-w-[92%] object-contain pointer-events-none select-none will-change-transform"
+                      style={{
+                        transform: `translate(${calibOffsetX}px, ${calibOffsetY}px) scale(${
+                          calibFlipX ? -calibScale : calibScale
+                        }, ${calibScale})`,
+                      }}
+                    />
+                  ) : (
+                    <div className="relative z-10 text-center px-4 space-y-1">
+                      <div className="ak-mono text-[11px] text-[var(--text-muted)]">
+                        NO PORTRAIT SELECTED
+                      </div>
+                      <div className="text-[12px] text-[var(--text-dim)]">
+                        请上传或从下方图库选择任意 PNG 立绘开始校准
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Safe-Zone Silhouette Frame Overlay */}
+                  <div className="absolute inset-0 pointer-events-none flex items-center justify-center">
+                    <div className="relative w-[36%] h-[84%] border border-dashed border-[var(--accent-yellow)]/65 rounded-[1px]">
+                      <span className="absolute -top-[1px] -left-[1px] w-3 h-3 border-t-2 border-l-2 border-[var(--accent-yellow)]" />
+                      <span className="absolute -top-[1px] -right-[1px] w-3 h-3 border-t-2 border-r-2 border-[var(--accent-yellow)]" />
+                      <span className="absolute -bottom-[1px] -left-[1px] w-3 h-3 border-b-2 border-l-2 border-[var(--accent-yellow)]" />
+                      <span className="absolute -bottom-[1px] -right-[1px] w-3 h-3 border-b-2 border-r-2 border-[var(--accent-yellow)]" />
+                      {/* Head & Shoulder Guide */}
+                      <div className="absolute top-[11%] left-1/2 -translate-x-1/2 w-[34%] aspect-square rounded-full border border-dashed border-[var(--accent-yellow)]/35" />
+                      <div className="absolute bottom-1.5 left-1/2 -translate-x-1/2 px-1.5 py-0.5 bg-[var(--bg-panel)]/85 border border-[var(--border-default)] ak-mono text-[9px] text-[var(--accent-yellow)] whitespace-nowrap">
+                        SAFE ZONE · STANDING
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Corner HUD Badges */}
+                  <div className="absolute top-2 left-2 pointer-events-none flex items-center gap-1.5">
+                    <span className="px-1.5 py-0.5 bg-[var(--bg-panel)]/90 border border-[var(--border-default)] ak-mono text-[9.5px] text-[var(--text-primary)]">
+                      16:9 STAGE
+                    </span>
+                    {calibKey && (
+                      <span className="px-1.5 py-0.5 bg-[var(--bg-panel)]/90 border border-[var(--accent-cyan-border)] ak-mono text-[9.5px] text-[var(--accent-cyan)] max-w-[200px] truncate">
+                        {calibKey}
+                      </span>
+                    )}
+                  </div>
+                  <div className="absolute top-2 right-2 pointer-events-none">
+                    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 bg-[var(--bg-panel)]/90 border border-[var(--border-default)] ak-mono text-[9.5px] text-[var(--text-muted)]">
+                      <Move size={10} />
+                      拖拽移动
+                    </span>
+                  </div>
+                  <div className="absolute bottom-2 left-2 pointer-events-none">
+                    <span className="px-2 py-0.5 bg-[var(--bg-panel)]/90 border border-[var(--border-default)] ak-mono text-[10px] text-[var(--text-secondary)]">
+                      X:{calibOffsetX} · Y:{calibOffsetY} · {calibScale.toFixed(2)}× ·{" "}
+                      {calibFlipX ? "FLIP" : "NORM"}
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              {/* Right: Sliders, Numeric Inputs, Flip Toggle & Save/Reset */}
+              <div className="p-3 bg-[var(--bg-elevated)] border border-[var(--border-default)] rounded-[2px] space-y-3">
+                {/* Offset X */}
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11.5px] font-medium text-[var(--text-secondary)]">
+                      水平偏移 Offset X
+                    </span>
+                    <Input
+                      type="number"
+                      compact
+                      mono
+                      min={-300}
+                      max={300}
+                      step={1}
+                      value={calibOffsetX}
+                      onChange={(e) => setCalibOffsetX(clampOffset(safeNum(e.target.value, 0)))}
+                      className="!w-[78px] !h-[24px] text-right !text-[11.5px]"
+                    />
+                  </div>
+                  <RangeSlider
+                    value={calibOffsetX}
+                    min={-300}
+                    max={300}
+                    step={1}
+                    presets={[-120, -60, 0, 60, 120]}
+                    onChange={(v) => setCalibOffsetX(clampOffset(v))}
+                  />
+                </div>
+
+                {/* Offset Y */}
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11.5px] font-medium text-[var(--text-secondary)]">
+                      垂直偏移 Offset Y
+                    </span>
+                    <Input
+                      type="number"
+                      compact
+                      mono
+                      min={-300}
+                      max={300}
+                      step={1}
+                      value={calibOffsetY}
+                      onChange={(e) => setCalibOffsetY(clampOffset(safeNum(e.target.value, 0)))}
+                      className="!w-[78px] !h-[24px] text-right !text-[11.5px]"
+                    />
+                  </div>
+                  <RangeSlider
+                    value={calibOffsetY}
+                    min={-300}
+                    max={300}
+                    step={1}
+                    presets={[-100, -40, 0, 40, 100]}
+                    onChange={(v) => setCalibOffsetY(clampOffset(v))}
+                  />
+                </div>
+
+                {/* Scale */}
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11.5px] font-medium text-[var(--text-secondary)]">
+                      缩放比例 Scale
+                    </span>
+                    <Input
+                      type="number"
+                      compact
+                      mono
+                      min={0.4}
+                      max={2.2}
+                      step={0.05}
+                      value={calibScale}
+                      onChange={(e) => setCalibScale(clampScale(safeNum(e.target.value, 1)))}
+                      className="!w-[78px] !h-[24px] text-right !text-[11.5px]"
+                    />
+                  </div>
+                  <RangeSlider
+                    value={calibScale}
+                    min={0.4}
+                    max={2.2}
+                    step={0.05}
+                    unit="×"
+                    presets={[0.75, 1, 1.25, 1.5]}
+                    onChange={(v) => setCalibScale(clampScale(v))}
+                  />
+                </div>
+
+                {/* Flip X */}
+                <div className="flex items-center justify-between gap-2 px-2.5 py-2 bg-[var(--bg-inset)] border border-[var(--border-subtle)] rounded-[2px]">
+                  <span className="inline-flex items-center gap-1.5 text-[12px] font-medium text-[var(--text-primary)]">
+                    <FlipHorizontal2 size={13} className="text-[var(--accent-cyan)]" />
+                    水平镜像 (flip_x)
+                  </span>
+                  <ToggleSwitch
+                    checked={calibFlipX}
+                    accent="cyan"
+                    onChange={setCalibFlipX}
+                    ariaLabel="水平镜像翻转"
+                  />
+                </div>
+
+                {/* Save & Reset */}
+                <div className="flex items-center gap-2 pt-1">
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    chamfer
+                    loading={busy === "calib-save"}
+                    disabled={!calibKey.trim() && !calibFilename.trim()}
+                    onClick={() => void handleSaveTransform(false)}
+                    className="flex-1"
+                  >
+                    <Save size={12} />
+                    保存校准参数
+                  </Button>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    loading={busy === "calib-reset"}
+                    disabled={!calibKey.trim() && !calibFilename.trim()}
+                    onClick={() => void handleSaveTransform(true)}
+                  >
+                    <RotateCcw size={12} />
+                    重置默认
+                  </Button>
+                </div>
+              </div>
+            </div>
+          </div>
+
           {/* Active Overrides Table */}
           <div className="space-y-2">
             <div className="flex items-center justify-between">
@@ -695,21 +1170,31 @@ export default function SlotsIllustsView() {
                           />
                         </td>
                         <td className="py-2 px-3 text-right">
-                          <Button
-                            variant="danger"
-                            size="xs"
-                            loading={busy === `ub-${tid}`}
-                            onClick={() =>
-                              void updateIllustCfg(
-                                { remove_override: tid },
-                                `已解绑 ${tid}`,
-                                `ub-${tid}`,
-                              )
-                            }
-                          >
-                            <Unlink size={11} />
-                            解绑
-                          </Button>
+                          <div className="inline-flex items-center gap-1.5">
+                            <Button
+                              variant="cyan"
+                              size="xs"
+                              onClick={() => handleSelectForCalibration(fn, tid, true)}
+                            >
+                              <Crosshair size={11} />
+                              校准
+                            </Button>
+                            <Button
+                              variant="danger"
+                              size="xs"
+                              loading={busy === `ub-${tid}`}
+                              onClick={() =>
+                                void updateIllustCfg(
+                                  { remove_override: tid },
+                                  `已解绑 ${tid}`,
+                                  `ub-${tid}`,
+                                )
+                              }
+                            >
+                              <Unlink size={11} />
+                              解绑
+                            </Button>
+                          </div>
                         </td>
                       </tr>
                     ))
@@ -721,7 +1206,14 @@ export default function SlotsIllustsView() {
 
           {/* PNG Gallery */}
           <div className="space-y-2">
-            <div className="text-[12px] font-semibold text-[var(--text-primary)]">PNG 图库</div>
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[12px] font-semibold text-[var(--text-primary)]">
+                PNG 图库
+              </span>
+              <span className="text-[11px] text-[var(--text-dim)]">
+                点击任意缩略图即可同步加载到上方校准台
+              </span>
+            </div>
             {illustFiles.length === 0 ? (
               <EmptyState title="暂无自定义 PNG 文件" />
             ) : (
@@ -729,21 +1221,36 @@ export default function SlotsIllustsView() {
                 {illustFiles.map((f) => {
                   const fn = f.filename || f.name || "";
                   const isProtected = fn === "_placeholder.png" || Boolean(f.protected);
+                  const isActiveCalib = calibFilename === fn;
                   const dims = f.width && f.height ? `${f.width}×${f.height}` : "--";
                   const sz = fmtBytes(f.size ?? f.size_bytes);
                   return (
                     <div
                       key={fn}
-                      className="flex flex-col justify-between gap-2 p-2.5 bg-[var(--bg-elevated)] border border-[var(--border-default)] rounded-[2px]"
+                      className={`flex flex-col justify-between gap-2 p-2.5 bg-[var(--bg-elevated)] border rounded-[2px] transition-colors ${
+                        isActiveCalib
+                          ? "border-[var(--accent-yellow)] ring-1 ring-[var(--accent-yellow-border)]"
+                          : "border-[var(--border-default)] hover:border-[var(--border-strong)]"
+                      }`}
                     >
-                      <div className="aspect-square w-full bg-[var(--bg-inset)] border border-[var(--border-subtle)] rounded-[2px] flex items-center justify-center overflow-hidden">
+                      <button
+                        type="button"
+                        onClick={() => handleSelectForCalibration(fn, undefined, true)}
+                        title={`点击校准 ${fn}`}
+                        className="aspect-square w-full bg-[var(--bg-inset)] border border-[var(--border-subtle)] rounded-[2px] flex items-center justify-center overflow-hidden cursor-pointer relative group"
+                      >
                         <img
                           src={`/api/admin/illusts/file/${encodeURIComponent(fn)}?v=${imgVersion}`}
                           alt={fn}
                           loading="lazy"
                           className="max-w-full max-h-full object-contain"
                         />
-                      </div>
+                        {transforms[fn] && (
+                          <span className="absolute top-1 right-1 px-1 py-0.5 bg-[var(--bg-panel)]/90 border border-[var(--accent-emerald-border)] text-[var(--accent-emerald)] ak-mono text-[8.5px] leading-none">
+                            已校准
+                          </span>
+                        )}
+                      </button>
                       <div className="space-y-1">
                         <div className="flex items-center justify-between gap-1">
                           <span
@@ -758,17 +1265,27 @@ export default function SlotsIllustsView() {
                           {dims} · {sz}
                         </div>
                       </div>
-                      <Button
-                        variant="danger"
-                        size="xs"
-                        disabled={isProtected}
-                        loading={busy === `del-il-${fn}`}
-                        onClick={() => void handleDeleteIllust(fn)}
-                        className="w-full"
-                      >
-                        <Trash2 size={11} />
-                        删除
-                      </Button>
+                      <div className="flex items-center gap-1">
+                        <Button
+                          variant={isActiveCalib ? "cyan" : "secondary"}
+                          size="xs"
+                          onClick={() => handleSelectForCalibration(fn, undefined, true)}
+                          className="flex-1"
+                        >
+                          <Crosshair size={11} />
+                          校准
+                        </Button>
+                        <Button
+                          variant="danger"
+                          size="xs"
+                          disabled={isProtected}
+                          loading={busy === `del-il-${fn}`}
+                          onClick={() => void handleDeleteIllust(fn)}
+                          title="删除 PNG"
+                        >
+                          <Trash2 size={11} />
+                        </Button>
+                      </div>
                     </div>
                   );
                 })}

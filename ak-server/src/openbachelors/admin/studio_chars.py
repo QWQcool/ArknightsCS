@@ -24,6 +24,19 @@ BUILTIN_CHAR_IDS: tuple[str, ...] = (
 
 _SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
 _SAFE_PNG_RE = re.compile(r"^[A-Za-z0-9_.-]+\.png$")
+_SAFE_SKILL_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{2,80}$")
+
+_DEFAULT_BASE_STATS: dict[str, Any] = {
+    "max_hp": 2200,
+    "atk": 750,
+    "def": 350,
+    "magic_res": 10.0,
+    "cost": 18,
+    "block_cnt": 2,
+    "attack_speed": 100.0,
+    "base_attack_time": 1.2,
+    "respawn_time": 70,
+}
 
 # Exact mirror of mod_sandbox.MOD_DEFAULTS / clamps so validation stays offline-safe.
 _MOD_DEFAULTS: dict[str, Any] = {
@@ -676,4 +689,422 @@ def apply_custom_char(
         "box_injected": box_injected,
         "rlv2_injected": rlv2_injected,
         "rlv2_inst_id": rlv2_inst_id,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Custom Operator Skill/Stat Combo Validator
+# ---------------------------------------------------------------------------
+
+
+def _load_base_char_stats_safe(
+    base_char_id: str,
+) -> tuple[dict[str, Any], bool | None]:
+    """Load E2-max base stats from CHARACTER_TABLE with safe offline fallback.
+
+    Returns (stats_dict, exists_in_table_or_None_if_offline).
+    """
+    fallback = dict(_DEFAULT_BASE_STATS)
+    try:
+        if CHARACTER_TABLE not in const_json_loader:
+            return fallback, None
+        ct = const_json_loader[CHARACTER_TABLE]
+        if base_char_id not in ct:
+            return fallback, False
+        entry = ct[base_char_id]
+        phases = entry["phases"].copy() if "phases" in entry else []
+        if not isinstance(phases, list) or not phases:
+            return fallback, True
+        last_phase = phases[-1] if isinstance(phases[-1], dict) else {}
+        frames = last_phase.get("attributesKeyFrames") or []
+        attr_data = (
+            frames[-1].get("data")
+            if isinstance(frames, list) and frames and isinstance(frames[-1], dict)
+            else {}
+        )
+        if not isinstance(attr_data, dict):
+            return fallback, True
+        return (
+            {
+                "max_hp": int(attr_data.get("maxHp") or fallback["max_hp"]),
+                "atk": int(attr_data.get("atk") or fallback["atk"]),
+                "def": int(attr_data.get("def") or fallback["def"]),
+                "magic_res": float(
+                    attr_data.get("magicResistance")
+                    if attr_data.get("magicResistance") is not None
+                    else fallback["magic_res"]
+                ),
+                "cost": int(
+                    attr_data.get("cost")
+                    if attr_data.get("cost") is not None
+                    else fallback["cost"]
+                ),
+                "block_cnt": int(
+                    attr_data.get("blockCnt")
+                    if attr_data.get("blockCnt") is not None
+                    else fallback["block_cnt"]
+                ),
+                "attack_speed": float(
+                    attr_data.get("attackSpeed")
+                    if attr_data.get("attackSpeed") is not None
+                    else fallback["attack_speed"]
+                ),
+                "base_attack_time": float(
+                    attr_data.get("baseAttackTime")
+                    if attr_data.get("baseAttackTime") is not None
+                    else fallback["base_attack_time"]
+                ),
+                "respawn_time": int(
+                    attr_data.get("respawnTime")
+                    if attr_data.get("respawnTime") is not None
+                    else fallback["respawn_time"]
+                ),
+            },
+            True,
+        )
+    except Exception:
+        return fallback, None
+
+
+def _parse_combo_num(raw: Any, label: str, errors: list[str]) -> float | None:
+    if isinstance(raw, bool):
+        errors.append(f"参数 {label} 必须为数值")
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        errors.append(f"参数 {label} 必须为有效数值")
+        return None
+    if not math.isfinite(val):
+        errors.append(f"参数 {label} 不能为 NaN 或无穷大")
+        return None
+    return val
+
+
+def validate_custom_char_combo(payload: dict[str, Any]) -> dict[str, Any]:
+    """Validate a custom operator skill/stat/talent combination and score balance."""
+    if not isinstance(payload, dict):
+        raise ValueError("Combo payload must be a JSON object")
+
+    errors: list[str] = []
+    warnings: list[str] = []
+
+    base_char_id = str(payload.get("base_char_id") or "").strip()
+    if not base_char_id or not _is_char_id(base_char_id):
+        errors.append(
+            f"无效的基底干员 ID: {base_char_id!r}（应符合 char_<数字>_<代号> 格式）"
+        )
+        base_stats = dict(_DEFAULT_BASE_STATS)
+    else:
+        base_stats, exists = _load_base_char_stats_safe(base_char_id)
+        if exists is False:
+            errors.append(f"基底干员未在干员表中找到: {base_char_id}")
+
+    effective: dict[str, Any] = dict(base_stats)
+    sp_cost_mult = 1.0
+    init_sp_add = 0
+
+    raw_stats = payload.get("stats")
+    if raw_stats is not None and not isinstance(raw_stats, dict):
+        errors.append("stats 必须为 JSON 对象")
+        raw_stats = {}
+    stats_in: dict[str, Any] = raw_stats if isinstance(raw_stats, dict) else {}
+
+    # 1. Apply optional multiplier/delta modifiers (compatible with akchar/v1 stats)
+    if "hp_mult" in stats_in and stats_in["hp_mult"] is not None:
+        v = _parse_combo_num(stats_in["hp_mult"], "hp_mult", errors)
+        if v is not None:
+            if v <= 0:
+                errors.append("生命倍率 hp_mult 必须大于 0")
+            else:
+                effective["max_hp"] = int(round(effective["max_hp"] * v))
+    if "atk_mult" in stats_in and stats_in["atk_mult"] is not None:
+        v = _parse_combo_num(stats_in["atk_mult"], "atk_mult", errors)
+        if v is not None:
+            if v <= 0:
+                errors.append("攻击倍率 atk_mult 必须大于 0")
+            else:
+                effective["atk"] = int(round(effective["atk"] * v))
+    if "def_mult" in stats_in and stats_in["def_mult"] is not None:
+        v = _parse_combo_num(stats_in["def_mult"], "def_mult", errors)
+        if v is not None:
+            if v < 0:
+                errors.append("防御倍率 def_mult 不能为负数")
+            else:
+                effective["def"] = int(round(effective["def"] * v))
+    if "res_add" in stats_in and stats_in["res_add"] is not None:
+        v = _parse_combo_num(stats_in["res_add"], "res_add", errors)
+        if v is not None:
+            effective["magic_res"] = round(effective["magic_res"] + v, 2)
+    if "cost_delta" in stats_in and stats_in["cost_delta"] is not None:
+        v = _parse_combo_num(stats_in["cost_delta"], "cost_delta", errors)
+        if v is not None:
+            effective["cost"] = max(0, int(round(effective["cost"] + v)))
+    if "block_add" in stats_in and stats_in["block_add"] is not None:
+        v = _parse_combo_num(stats_in["block_add"], "block_add", errors)
+        if v is not None:
+            effective["block_cnt"] = int(round(effective["block_cnt"] + v))
+    if "atk_speed_add" in stats_in and stats_in["atk_speed_add"] is not None:
+        v = _parse_combo_num(stats_in["atk_speed_add"], "atk_speed_add", errors)
+        if v is not None:
+            effective["attack_speed"] = round(effective["attack_speed"] + v, 2)
+    if "respawn_mult" in stats_in and stats_in["respawn_mult"] is not None:
+        v = _parse_combo_num(stats_in["respawn_mult"], "respawn_mult", errors)
+        if v is not None:
+            if v <= 0:
+                errors.append("再部署倍率 respawn_mult 必须大于 0")
+            else:
+                effective["respawn_time"] = int(round(effective["respawn_time"] * v))
+    if "sp_cost_mult" in stats_in and stats_in["sp_cost_mult"] is not None:
+        v = _parse_combo_num(stats_in["sp_cost_mult"], "sp_cost_mult", errors)
+        if v is not None:
+            if v <= 0:
+                errors.append("技力消耗倍率 sp_cost_mult 必须大于 0")
+            else:
+                sp_cost_mult = v
+    if "init_sp_add" in stats_in and stats_in["init_sp_add"] is not None:
+        v = _parse_combo_num(stats_in["init_sp_add"], "init_sp_add", errors)
+        if v is not None:
+            init_sp_add = int(round(v))
+
+    # 2. Apply direct absolute stat overrides
+    int_stat_keys = ("max_hp", "atk", "def", "cost", "block_cnt", "respawn_time")
+    float_stat_keys = ("magic_res", "attack_speed", "base_attack_time")
+    for k in int_stat_keys:
+        if k in stats_in and stats_in[k] is not None:
+            v = _parse_combo_num(stats_in[k], k, errors)
+            if v is not None:
+                effective[k] = int(round(v))
+    for k in float_stat_keys:
+        if k in stats_in and stats_in[k] is not None:
+            v = _parse_combo_num(stats_in[k], k, errors)
+            if v is not None:
+                effective[k] = round(v, 4)
+
+    # 3. Stat sanity errors & balance warnings
+    if effective["max_hp"] <= 0:
+        errors.append("生命上限 max_hp 必须大于 0")
+    elif effective["max_hp"] > 20000:
+        warnings.append(f"生命上限过高 ({effective['max_hp']} > 20000)，生存数值明显超模")
+
+    if effective["atk"] < 0:
+        errors.append("攻击力 atk 不能为负数")
+    elif effective["atk"] > 5000:
+        warnings.append(f"攻击力过高 ({effective['atk']} > 5000)，存在伤害溢出风险")
+
+    if effective["def"] < 0:
+        errors.append("防御力 def 不能为负数")
+    elif effective["def"] > 3000:
+        warnings.append(f"防御力过高 ({effective['def']} > 3000)，接近物理免疫")
+
+    if effective["magic_res"] < 0:
+        errors.append("法术抗性 magic_res 不能为负数")
+    elif effective["magic_res"] > 100:
+        warnings.append(f"法术抗性超过 100 ({effective['magic_res']})，可能导致法伤计算异常")
+    elif effective["magic_res"] >= 80:
+        warnings.append(f"法术抗性较高 ({effective['magic_res']} >= 80)，接近法伤免疫")
+
+    if effective["cost"] < 0:
+        errors.append("部署费用 cost 不能为负数")
+    elif effective["cost"] <= 3:
+        warnings.append(f"部署费用极低 ({effective['cost']} <= 3)，前期节奏偏强")
+
+    if effective["block_cnt"] < 0:
+        errors.append("阻挡数 block_cnt 不能为负数")
+    elif effective["block_cnt"] >= 6:
+        warnings.append(f"阻挡数过高 ({effective['block_cnt']} >= 6)")
+
+    if effective["attack_speed"] <= 0:
+        errors.append("攻击速度 attack_speed 必须大于 0")
+    elif effective["attack_speed"] > 300:
+        warnings.append(f"攻击速度过高 ({effective['attack_speed']} > 300)，可能触及帧率收益上限")
+
+    if effective["base_attack_time"] <= 0:
+        errors.append("基础攻击间隔 base_attack_time 必须大于 0")
+    elif effective["base_attack_time"] < 0.3:
+        warnings.append(f"基础攻击间隔极短 ({effective['base_attack_time']}s < 0.3s)")
+
+    if effective["respawn_time"] < 0:
+        errors.append("再部署时间 respawn_time 不能为负数")
+    elif effective["respawn_time"] < 10:
+        warnings.append(f"再部署时间极短 ({effective['respawn_time']}s < 10s)")
+
+    if sp_cost_mult < 0.5:
+        warnings.append(f"技力消耗倍率偏低 ({sp_cost_mult:.2f}x < 0.5x)，技能回转超模")
+    if init_sp_add >= 30:
+        warnings.append(f"初始技力加成偏高 (+{init_sp_add})，可能落地即开技能")
+
+    # 4. Skills catalog validation (with safe offline fallback)
+    raw_skills = (
+        payload.get("skills")
+        if "skills" in payload
+        else payload.get("grafted_skills")
+    )
+    skill_ids: list[str] = []
+    if raw_skills is not None:
+        if not isinstance(raw_skills, list):
+            errors.append("skills 必须为列表")
+        else:
+            for idx, entry in enumerate(raw_skills):
+                if isinstance(entry, str):
+                    sid = entry.strip()
+                elif isinstance(entry, dict):
+                    raw_sid = (
+                        entry.get("skill_id")
+                        if "skill_id" in entry
+                        else entry.get("skillId")
+                    )
+                    sid = str(raw_sid or "").strip() if isinstance(raw_sid, str) else ""
+                else:
+                    errors.append(f"skills[{idx}] 必须为字符串或包含 skill_id 的对象")
+                    continue
+                if sid:
+                    skill_ids.append(sid)
+
+    if len(skill_ids) > 3:
+        errors.append(f"最多支持装配 3 个技能（当前 {len(skill_ids)} 个）")
+
+    st = None
+    try:
+        if SKILL_TABLE in const_json_loader:
+            st = const_json_loader[SKILL_TABLE]
+    except Exception:
+        st = None
+
+    skill_previews: list[dict[str, Any]] = []
+    seen_skills: set[str] = set()
+    for sid in skill_ids:
+        if sid in seen_skills:
+            warnings.append(f"技能列表包含重复技能: {sid}")
+        seen_skills.add(sid)
+
+        if ".." in sid or not _SAFE_SKILL_ID_RE.fullmatch(sid):
+            errors.append(f"无效的技能 ID 格式: {sid!r}")
+            skill_previews.append(
+                {
+                    "skill_id": sid,
+                    "name": sid,
+                    "sp_cost": 0,
+                    "duration": 0.0,
+                    "valid": False,
+                }
+            )
+            continue
+
+        if st is not None:
+            try:
+                if sid in st:
+                    sk_raw = st[sid]
+                    sk_obj = sk_raw.copy() if hasattr(sk_raw, "copy") else sk_raw
+                    levels = sk_obj.get("levels") or [] if isinstance(sk_obj, dict) else []
+                    max_lvl = levels[-1] if levels and isinstance(levels[-1], dict) else {}
+                    sp_data = max_lvl.get("spData") or {}
+                    sp_cost = int(sp_data.get("spCost") or 0)
+                    init_sp = int(sp_data.get("initSp") or 0)
+                    eff_sp_cost = max(1, int(round(sp_cost * sp_cost_mult))) if sp_cost > 0 else 0
+                    eff_init_sp = max(0, init_sp + init_sp_add)
+                    skill_previews.append(
+                        {
+                            "skill_id": sid,
+                            "name": str(max_lvl.get("name") or sid),
+                            "sp_cost": sp_cost,
+                            "effective_sp_cost": eff_sp_cost,
+                            "init_sp": init_sp,
+                            "effective_init_sp": eff_init_sp,
+                            "duration": float(max_lvl.get("duration") or 0.0),
+                            "valid": True,
+                        }
+                    )
+                else:
+                    errors.append(f"技能表中未找到技能 ID: {sid}")
+                    skill_previews.append(
+                        {
+                            "skill_id": sid,
+                            "name": sid,
+                            "sp_cost": 0,
+                            "duration": 0.0,
+                            "valid": False,
+                        }
+                    )
+            except Exception:
+                skill_previews.append(
+                    {
+                        "skill_id": sid,
+                        "name": sid,
+                        "sp_cost": 0,
+                        "duration": 0.0,
+                        "valid": True,
+                    }
+                )
+        else:
+            skill_previews.append(
+                {
+                    "skill_id": sid,
+                    "name": sid,
+                    "sp_cost": 0,
+                    "duration": 0.0,
+                    "valid": True,
+                }
+            )
+
+    # 5. Talents check
+    raw_talents = payload.get("talents")
+    valid_talent_count = 0
+    if raw_talents is not None:
+        if not isinstance(raw_talents, list):
+            errors.append("talents 必须为列表")
+        else:
+            for idx, t in enumerate(raw_talents):
+                if not isinstance(t, dict):
+                    errors.append(f"talents[{idx}] 必须为对象")
+                else:
+                    valid_talent_count += 1
+            if valid_talent_count > 6:
+                warnings.append(f"天赋数量过多 ({valid_talent_count} > 6)")
+
+    # 6. Power score (0..999) & tier classification
+    bat = max(0.1, float(effective["base_attack_time"]))
+    eff_dps = (
+        max(0.0, float(effective["atk"]))
+        * (max(1.0, float(effective["attack_speed"])) / 100.0)
+        / bat
+    )
+    dps_pts = min(520.0, (eff_dps / 625.0) * 90.0)
+
+    res_factor = 1.0 + min(95.0, max(0.0, float(effective["magic_res"]))) / 100.0
+    ehp = (max(0.0, float(effective["max_hp"])) + max(0.0, float(effective["def"])) * 3.0) * res_factor
+    surv_pts = min(360.0, (ehp / 3575.0) * 65.0)
+
+    cost_pts = max(0.0, min(60.0, (22.0 - float(effective["cost"])) * 2.5))
+    block_pts = min(60.0, max(0, int(effective["block_cnt"])) * 8.0)
+    respawn_pts = max(0.0, min(60.0, (70.0 - float(effective["respawn_time"])) * 0.8))
+    valid_skill_count = sum(1 for item in skill_previews if item["valid"])
+    skill_pts = min(40.0, valid_skill_count * 12.0)
+    sp_pts = max(
+        0.0,
+        min(80.0, (1.0 / max(0.05, sp_cost_mult) - 1.0) * 35.0 + max(0, init_sp_add) * 1.2),
+    )
+    talent_pts = min(60.0, valid_talent_count * 12.0)
+
+    raw_score = dps_pts + surv_pts + cost_pts + block_pts + respawn_pts + skill_pts + sp_pts + talent_pts
+    power_score = max(0, min(999, int(round(raw_score))))
+
+    if power_score < 300:
+        tier_label = "标准均衡"
+    elif power_score < 550:
+        tier_label = "高难特化"
+    elif power_score < 800:
+        tier_label = "破格超模"
+    else:
+        tier_label = "数值失控"
+
+    return {
+        "ok": True,
+        "valid": len(errors) == 0,
+        "power_score": power_score,
+        "tier_label": tier_label,
+        "effective_stats": effective,
+        "skill_previews": skill_previews,
+        "warnings": warnings,
+        "errors": errors,
     }

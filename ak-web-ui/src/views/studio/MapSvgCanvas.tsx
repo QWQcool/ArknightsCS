@@ -8,6 +8,7 @@ import {
   STUDIO_STEP_X,
   STUDIO_STEP_Y,
   gridToPx,
+  hasCustomRewards,
   nodeEdgeRadii,
   nodeMeta,
   pxToGrid,
@@ -33,7 +34,10 @@ export interface MapSvgCanvasProps {
   theme: ThemeMode;
   onSelectNode: (nodeId: string) => void;
   onLinkClick: (nodeId: string) => void;
-  onMoveNode: (nodeId: string, targetX: number, targetY: number) => void;
+  onMoveNode?: (nodeId: string, targetX: number, targetY: number) => void;
+  cursorNodeId?: string;
+  readOnlyDrag?: boolean;
+  emptyText?: string;
 }
 
 interface DragState {
@@ -57,6 +61,9 @@ export const MapSvgCanvas: React.FC<MapSvgCanvasProps> = ({
   onSelectNode,
   onLinkClick,
   onMoveNode,
+  cursorNodeId = "",
+  readOnlyDrag = false,
+  emptyText = "当前层暂无节点，点击上方「+ 添加节点」开始设计路线",
 }) => {
   const svgRef = useRef<SVGSVGElement | null>(null);
   const [drag, setDrag] = useState<DragState | null>(null);
@@ -75,7 +82,11 @@ export const MapSvgCanvas: React.FC<MapSvgCanvasProps> = ({
             crosshair: "#9aa6b8",
             edgeDefault: "#0284c7",
             edgeSelected: "#ca8a04",
+            edgeSpliced: "#d97706",
             reticle: "#0284c7",
+            cursorRing: "#0284c7",
+            cursorBg: "#e0f2fe",
+            cursorText: "#0369a1",
             linkHalo: "#d97706",
             bossOuter: "#d97706",
             nodeText: "#0e1116",
@@ -89,6 +100,18 @@ export const MapSvgCanvas: React.FC<MapSvgCanvasProps> = ({
             starFill: "#0e1116",
             starStroke: "#ffe600",
             starText: "#ffe600",
+            winFill: "#991b1b",
+            winStroke: "#ffe600",
+            winText: "#ffe600",
+            rewardFill: "#fef3c7",
+            rewardStroke: "#b45309",
+            rewardText: "#92400e",
+            storyFill: "#ede9fe",
+            storyStroke: "#6d28d9",
+            storyText: "#5b21b6",
+            levelFill: "#e0f2fe",
+            levelStroke: "#0369a1",
+            levelText: "#075985",
             snapFill: "rgba(2, 132, 199, 0.14)",
             snapStroke: "#0284c7",
           }
@@ -101,7 +124,11 @@ export const MapSvgCanvas: React.FC<MapSvgCanvasProps> = ({
             crosshair: "#2e3542",
             edgeDefault: "#22d3ee",
             edgeSelected: "#ffe600",
+            edgeSpliced: "#f59e0b",
             reticle: "#22d3ee",
+            cursorRing: "#22d3ee",
+            cursorBg: "#082f49",
+            cursorText: "#38bdf8",
             linkHalo: "#ffe600",
             bossOuter: "#ffd24c",
             nodeText: "#f3f5f8",
@@ -115,6 +142,18 @@ export const MapSvgCanvas: React.FC<MapSvgCanvasProps> = ({
             starFill: "#2b1e06",
             starStroke: "#ffd24c",
             starText: "#ffe600",
+            winFill: "#5c0d16",
+            winStroke: "#ffe600",
+            winText: "#ffe600",
+            rewardFill: "#2b1f06",
+            rewardStroke: "#fbbf24",
+            rewardText: "#fde68a",
+            storyFill: "#23153b",
+            storyStroke: "#a78bfa",
+            storyText: "#ddd6fe",
+            levelFill: "#082534",
+            levelStroke: "#38bdf8",
+            levelText: "#7dd3fc",
             snapFill: "rgba(255, 230, 0, 0.1)",
             snapStroke: "#ffe600",
           },
@@ -141,6 +180,7 @@ export const MapSvgCanvas: React.FC<MapSvgCanvasProps> = ({
       return;
     }
     onSelectNode(node.id);
+    if (readOnlyDrag || !onMoveNode) return;
     const pt = clientToSvg(ev.clientX, ev.clientY);
     const origPx = gridToPx(node.x, node.y);
     setDrag({
@@ -181,7 +221,7 @@ export const MapSvgCanvas: React.FC<MapSvgCanvasProps> = ({
     } catch {
       // Ignore
     }
-    if (activeDrag.moved) {
+    if (activeDrag.moved && onMoveNode) {
       const pt = clientToSvg(ev.clientX, ev.clientY);
       const target = pxToGrid(pt.x + activeDrag.offsetX, pt.y + activeDrag.offsetY);
       onMoveNode(activeDrag.nodeId, target.x, target.y);
@@ -202,9 +242,10 @@ export const MapSvgCanvas: React.FC<MapSvgCanvasProps> = ({
     return pxToGrid(drag.curX, drag.curY);
   }, [drag]);
 
-  const { dimEdges, hiEdges } = useMemo(() => {
-    const dim: Array<{ key: string; x1: number; y1: number; x2: number; y2: number }> = [];
-    const hi: Array<{ key: string; x1: number; y1: number; x2: number; y2: number }> = [];
+  const { dimEdges, spliceEdges, hiEdges } = useMemo(() => {
+    const dim: Array<{ key: string; x1: number; y1: number; x2: number; y2: number; spliced: boolean }> = [];
+    const spl: Array<{ key: string; x1: number; y1: number; x2: number; y2: number; spliced: boolean }> = [];
+    const hi: Array<{ key: string; x1: number; y1: number; x2: number; y2: number; spliced: boolean }> = [];
     nodes.forEach((src) => {
       src.next.forEach((tid) => {
         const dst = nodeMap.get(String(tid));
@@ -216,21 +257,25 @@ export const MapSvgCanvas: React.FC<MapSvgCanvasProps> = ({
         const dist = Math.hypot(dx, dy) || 1;
         const { srcR } = nodeEdgeRadii(src.type);
         const { dstR } = nodeEdgeRadii(dst.type);
+        const isSpliced = Boolean(src.spliced || dst.spliced);
         const seg = {
           key: `${src.id}->${dst.id}`,
           x1: a.cx + (dx / dist) * srcR,
           y1: a.cy + (dy / dist) * srcR,
           x2: b.cx - (dx / dist) * dstR,
           y2: b.cy - (dy / dist) * dstR,
+          spliced: isSpliced,
         };
         if (src.id === selectedNodeId || dst.id === selectedNodeId) {
           hi.push(seg);
+        } else if (isSpliced) {
+          spl.push(seg);
         } else {
           dim.push(seg);
         }
       });
     });
-    return { dimEdges: dim, hiEdges: hi };
+    return { dimEdges: dim, spliceEdges: spl, hiEdges: hi };
   }, [nodes, nodeMap, selectedNodeId, drag]);
 
   return (
@@ -277,6 +322,18 @@ export const MapSvgCanvas: React.FC<MapSvgCanvasProps> = ({
             orient="auto-start-reverse"
           >
             <path d="M 0 1 L 10 5 L 0 9 L 2.5 5 z" fill={palette.edgeSelected} />
+          </marker>
+          <marker
+            id="studio-arrow-splice"
+            viewBox="0 0 10 10"
+            refX="7.5"
+            refY="5"
+            markerWidth="10.5"
+            markerHeight="10.5"
+            markerUnits="userSpaceOnUse"
+            orient="auto-start-reverse"
+          >
+            <path d="M 0 1 L 10 5 L 0 9 L 2.5 5 z" fill={palette.edgeSpliced} />
           </marker>
         </defs>
 
@@ -397,7 +454,7 @@ export const MapSvgCanvas: React.FC<MapSvgCanvasProps> = ({
           })()}
         </g>
 
-        {/* Directed Edges: Unselected first, Selected highlighted on top */}
+        {/* Directed Edges: Unselected first, Spliced golden-dashed next, Selected highlighted on top */}
         <g>
           {dimEdges.map((e) => (
             <line
@@ -412,6 +469,20 @@ export const MapSvgCanvas: React.FC<MapSvgCanvasProps> = ({
               markerEnd="url(#studio-arrow)"
             />
           ))}
+          {spliceEdges.map((e) => (
+            <line
+              key={e.key}
+              x1={e.x1.toFixed(1)}
+              y1={e.y1.toFixed(1)}
+              x2={e.x2.toFixed(1)}
+              y2={e.y2.toFixed(1)}
+              stroke={palette.edgeSpliced}
+              strokeOpacity="0.95"
+              strokeWidth="2.3"
+              strokeDasharray="6,4"
+              markerEnd="url(#studio-arrow-splice)"
+            />
+          ))}
           {hiEdges.map((e) => (
             <line
               key={e.key}
@@ -422,6 +493,7 @@ export const MapSvgCanvas: React.FC<MapSvgCanvasProps> = ({
               stroke={palette.edgeSelected}
               strokeOpacity="0.98"
               strokeWidth="2.6"
+              strokeDasharray={e.spliced ? "6,3" : undefined}
               markerEnd="url(#studio-arrow-sel)"
             />
           ))}
@@ -433,6 +505,7 @@ export const MapSvgCanvas: React.FC<MapSvgCanvasProps> = ({
             const m = nodeMeta(n.type);
             const { cx, cy } = getVisualCenter(n);
             const isSelected = n.id === selectedNodeId;
+            const isCursor = Boolean(cursorNodeId) && n.id === cursorNodeId;
             const isLinkSrc = linkMode && n.id === linkSourceId;
             const tail = stageTail(n.stage);
             const label = tail || n.id;
@@ -448,14 +521,92 @@ export const MapSvgCanvas: React.FC<MapSvgCanvasProps> = ({
             const s = m.isBoss ? 30 : 26;
             const arm = 8;
 
+            const microBadges: Array<{ key: string; text: string; fill: string; stroke: string; color: string }> = [];
+            if (hasCustomRewards(n.custom_rewards)) {
+              microBadges.push({
+                key: "reward",
+                text: "奖",
+                fill: palette.rewardFill,
+                stroke: palette.rewardStroke,
+                color: palette.rewardText,
+              });
+            }
+            if (n.story_pack_id) {
+              microBadges.push({
+                key: "story",
+                text: "剧",
+                fill: palette.storyFill,
+                stroke: palette.storyStroke,
+                color: palette.storyText,
+              });
+            }
+            if (n.custom_level_id) {
+              microBadges.push({
+                key: "level",
+                text: "S5",
+                fill: palette.levelFill,
+                stroke: palette.levelStroke,
+                color: palette.levelText,
+              });
+            }
+            const badgeX = m.isBoss ? -31 : -27;
+
             return (
               <g
                 key={n.id}
                 data-node-id={n.id}
                 transform={`translate(${cx.toFixed(1)},${cy.toFixed(1)})`}
                 onPointerDown={(ev) => handleNodePointerDown(ev, n)}
-                className={linkMode ? "cursor-crosshair" : "cursor-grab"}
+                className={linkMode ? "cursor-crosshair" : readOnlyDrag ? "cursor-pointer" : "cursor-grab"}
               >
+                {/* Live Spliced Golden Dashed Halo */}
+                {n.spliced && (
+                  <polygon
+                    points={m.isBoss ? LINK_OCT_BOSS : LINK_OCT_STD}
+                    fill="none"
+                    stroke={palette.edgeSpliced}
+                    strokeWidth="1.7"
+                    strokeDasharray="4,3"
+                    pointerEvents="none"
+                  />
+                )}
+
+                {/* Current Player Cursor Cyan Ring */}
+                {isCursor && (
+                  <g pointerEvents="none">
+                    <circle
+                      cx="0"
+                      cy="0"
+                      r={m.isBoss ? 35 : 30}
+                      fill="none"
+                      stroke={palette.cursorRing}
+                      strokeWidth="2.4"
+                      strokeDasharray="8,3"
+                    />
+                    <rect
+                      x="-18"
+                      y={m.isBoss ? -42 : -37}
+                      width="36"
+                      height="12"
+                      rx="1"
+                      fill={palette.cursorBg}
+                      stroke={palette.cursorRing}
+                      strokeWidth="1"
+                    />
+                    <text
+                      x="0"
+                      y={m.isBoss ? -33 : -28}
+                      textAnchor="middle"
+                      fill={palette.cursorText}
+                      fontSize="8.5"
+                      fontWeight="700"
+                      fontFamily="Consolas, monospace"
+                    >
+                      当前
+                    </text>
+                  </g>
+                )}
+
                 {isLinkSrc ? (
                   <polygon
                     points={m.isBoss ? LINK_OCT_BOSS : LINK_OCT_STD}
@@ -555,20 +706,20 @@ export const MapSvgCanvas: React.FC<MapSvgCanvasProps> = ({
                   {label}
                 </text>
 
-                {/* Zone End Golden Star Crown */}
-                {n.zone_end && (
-                  <g transform={`translate(${m.isBoss ? 19 : 17},${m.isBoss ? -19 : -17})`} pointerEvents="none">
+                {/* Top-Right Crown / Star: clear_run_on_win takes crimson-gold crown star; zone_end gets classic star */}
+                {(n.clear_run_on_win || n.zone_end) && (
+                  <g transform={`translate(${m.isBoss ? 20 : 18},${m.isBoss ? -20 : -18})`} pointerEvents="none">
                     <polygon
-                      points={`0,${-(m.isBoss ? 9 : 8.5)} ${m.isBoss ? 9 : 8.5},0 0,${m.isBoss ? 9 : 8.5} ${-(m.isBoss ? 9 : 8.5)},0`}
-                      fill={palette.starFill}
-                      stroke={palette.starStroke}
-                      strokeWidth="1.4"
+                      points={`0,${-(m.isBoss ? 10 : 9)} ${m.isBoss ? 10 : 9},0 0,${m.isBoss ? 10 : 9} ${-(m.isBoss ? 10 : 9)},0`}
+                      fill={n.clear_run_on_win ? palette.winFill : palette.starFill}
+                      stroke={n.clear_run_on_win ? palette.winStroke : palette.starStroke}
+                      strokeWidth={n.clear_run_on_win ? "1.8" : "1.4"}
                     />
                     <text
                       x="0"
-                      y="3.2"
+                      y="3.3"
                       textAnchor="middle"
-                      fill={palette.starText}
+                      fill={n.clear_run_on_win ? palette.winText : palette.starText}
                       fontSize="9.5"
                       fontWeight="700"
                     >
@@ -576,6 +727,36 @@ export const MapSvgCanvas: React.FC<MapSvgCanvasProps> = ({
                     </text>
                   </g>
                 )}
+
+                {/* Left-Flank Micro-Badges: 奖 (Custom Rewards), 剧 (S3 Story), S5 (Custom Level) */}
+                {microBadges.map((b, bIdx) => {
+                  const by = -18 + bIdx * 14;
+                  return (
+                    <g key={b.key} transform={`translate(${badgeX},${by})`} pointerEvents="none">
+                      <rect
+                        x="-8"
+                        y="-6"
+                        width="16"
+                        height="12"
+                        rx="1.5"
+                        fill={b.fill}
+                        stroke={b.stroke}
+                        strokeWidth="1.1"
+                      />
+                      <text
+                        x="0"
+                        y="3"
+                        textAnchor="middle"
+                        fill={b.color}
+                        fontSize="8"
+                        fontWeight="700"
+                        fontFamily="Consolas, monospace"
+                      >
+                        {b.text}
+                      </text>
+                    </g>
+                  );
+                })}
               </g>
             );
           })}
@@ -583,7 +764,7 @@ export const MapSvgCanvas: React.FC<MapSvgCanvasProps> = ({
 
         {!nodes.length && (
           <text x="440" y="210" textAnchor="middle" fill={palette.axisText} fontSize="13.5">
-            当前层暂无节点，点击上方「+ 添加节点」开始设计路线
+            {emptyText}
           </text>
         )}
       </svg>

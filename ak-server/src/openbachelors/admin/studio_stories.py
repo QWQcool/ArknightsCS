@@ -880,7 +880,7 @@ def _pending_has_scene(player: Any) -> tuple[bool, str | None, str]:
     return False, None, ""
 
 
-def _get_cursor_node_type(cur: Any) -> int | None:
+def _get_cursor_node_obj(cur: Any) -> dict[str, Any] | None:
     try:
         player = _mget(cur, "player")
         cursor = _mget(player, "cursor")
@@ -894,6 +894,35 @@ def _get_cursor_node_type(cur: Any) -> int | None:
         zone_obj = _copy_mapping(zones.get(str(zone_idx)))
         nodes = _copy_mapping(zone_obj.get("nodes"))
         node_obj = _copy_mapping(nodes.get(nid))
+        if node_obj:
+            return node_obj
+        for cand in nodes.values():
+            cand_dict = _copy_mapping(cand)
+            cand_pos = _copy_mapping(cand_dict.get("pos"))
+            if cand_pos.get("x") == x and cand_pos.get("y") == y:
+                return cand_dict
+        return None
+    except Exception:
+        return None
+
+
+def get_cursor_node_story_id(player_data: Any) -> str:
+    """Return node-bound `_studio_story_id` on the current cursor node, or empty string."""
+    try:
+        cur = _mget(_mget(player_data, "rlv2"), "current")
+        if not cur or not _copy_mapping(_mget(cur, "game")):
+            return ""
+        node_obj = _get_cursor_node_obj(cur)
+        if not node_obj:
+            return ""
+        return str(node_obj.get("_studio_story_id") or "").strip()
+    except Exception:
+        return ""
+
+
+def _get_cursor_node_type(cur: Any) -> int | None:
+    try:
+        node_obj = _get_cursor_node_obj(cur)
         if not node_obj or node_obj.get("type") is None:
             return None
         return int(node_obj["type"])
@@ -997,35 +1026,55 @@ def _apply_story_effects(
 
 
 def on_rlv2_move_to_story(player_data: Any) -> bool:
-    """Replace an ENCOUNTER/SCENE node pending entry with the active custom story."""
-    if not is_story_hook_active():
-        return False
-
-    state = get_story_state()
-    active_id = str(state.get("active_story_id") or "").strip()
-    if not active_id:
-        return False
-    try:
-        story = get_story(active_id)
-    except (KeyError, ValueError):
-        return False
-
+    """Replace an ENCOUNTER/SCENE or node-bound custom story node with a custom story."""
     cur = _mget(_mget(player_data, "rlv2"), "current")
     if not cur or not _copy_mapping(_mget(cur, "game")):
         return False
 
     player = cur["player"]
     has_scene, existing_idx, existing_scene_id = _pending_has_scene(player)
-    node_type = _get_cursor_node_type(cur)
-    if node_type is not None:
-        # Only hijack ENCOUNTER (32); explicitly skip REST (16), WISH (512), SACRIFICE (1024), FINAL/BOSS (4), etc.
-        if node_type != 32:
+    node_obj = _get_cursor_node_obj(cur)
+    node_type = (
+        int(node_obj["type"])
+        if node_obj and node_obj.get("type") is not None
+        else None
+    )
+
+    story: dict[str, Any] | None = None
+    node_bound = False
+    node_story_id = str(node_obj.get("_studio_story_id") or "").strip() if node_obj else ""
+    if node_story_id:
+        try:
+            story = get_story(node_story_id)
+            node_bound = True
+        except (KeyError, ValueError):
+            story = None
+
+    state = get_story_state()
+    if story is None:
+        if not is_story_hook_active():
             return False
+        active_id = str(state.get("active_story_id") or "").strip()
+        if not active_id:
+            return False
+        try:
+            story = get_story(active_id)
+        except (KeyError, ValueError):
+            return False
+
+        if node_type is not None:
+            # Global active story only hijacks ENCOUNTER (32); skip REST/WISH/SACRIFICE/BOSS.
+            if node_type != 32:
+                return False
+        else:
+            if not has_scene:
+                return False
+            sid_low = existing_scene_id.lower()
+            if any(tok in sid_low for tok in ("final", "_fin", "rest_", "wish_", "sacrifice_")):
+                return False
     else:
-        if not has_scene:
-            return False
-        sid_low = existing_scene_id.lower()
-        if any(tok in sid_low for tok in ("final", "_fin", "rest_", "wish_", "sacrifice_")):
+        # Node-bound `_studio_story_id`: allow INCIDENT/SCENE/custom non-battle event nodes seamlessly
+        if node_type in (1, 2, 4) and not has_scene:
             return False
 
     flags: dict[str, Any] = {}
@@ -1051,6 +1100,7 @@ def on_rlv2_move_to_story(player_data: Any) -> bool:
             "carrier_scene_id": carrier_sid,
             "choice_map": choice_map,
             "flags": flags,
+            "node_bound": node_bound,
         },
     )
 

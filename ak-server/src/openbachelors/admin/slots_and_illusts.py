@@ -6,6 +6,7 @@ import base64
 import binascii
 from copy import deepcopy
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -46,7 +47,16 @@ PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 MAX_ILLUST_BYTES = 12 * 1024 * 1024  # 12 MB
 MAX_ILLUST_DIM = 8192
 _SAFE_ILLUST_FILENAME_RE = re.compile(r"^[A-Za-z0-9_.-]+\.png$")
+_SAFE_TRANSFORM_KEY_RE = re.compile(r"^[A-Za-z0-9_.-]{1,120}$")
+_CHAR_ID_TOKEN_RE = re.compile(r"^(?:illust_)?(char_\d+_[A-Za-z0-9]+)(?:([._#-].*))?$")
 _DATA_URL_PNG_PREFIX = "data:image/png;base64,"
+
+DEFAULT_ILLUST_TRANSFORM: dict[str, Any] = {
+    "offset_x": 0.0,
+    "offset_y": 0.0,
+    "scale": 1.0,
+    "flip_x": False,
+}
 
 STARTER_RLV2_CHAR_IDS: tuple[str, ...] = (
     "char_002_amiya",
@@ -69,6 +79,7 @@ DEFAULT_ILLUST_CONFIG: dict[str, Any] = {
     "missing_use_placeholder_png": False,
     "placeholder_png": "_placeholder.png",
     "overrides": {},
+    "transforms": {},
 }
 
 
@@ -582,6 +593,48 @@ def _illust_config_path() -> Path:
     return CUSTOM_ILLUSTS_DIR / ILLUST_CONFIG_FILENAME
 
 
+def _validate_transform_key(key: str) -> str:
+    if not isinstance(key, str):
+        raise ValueError("Invalid transform key")
+    cleaned = key.strip()
+    if (
+        not cleaned
+        or cleaned in (".", "..")
+        or ".." in cleaned
+        or "/" in cleaned
+        or "\\" in cleaned
+        or "\x00" in cleaned
+        or not _SAFE_TRANSFORM_KEY_RE.fullmatch(cleaned)
+    ):
+        raise ValueError(f"Invalid transform key: {key!r}")
+    return cleaned
+
+
+def _clamp_transform_float(raw: Any, lo: float, hi: float, default: float, label: str) -> float:
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        raise ValueError(f"Invalid numeric value for {label}: {raw!r}")
+    try:
+        val = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid numeric value for {label}: {raw!r}") from exc
+    if not math.isfinite(val):
+        raise ValueError(f"Non-finite value for {label}: {raw!r}")
+    return round(max(lo, min(hi, val)), 4)
+
+
+def _normalize_transform(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise ValueError("Transform entry must be a JSON object")
+    return {
+        "offset_x": _clamp_transform_float(raw.get("offset_x"), -500.0, 500.0, 0.0, "offset_x"),
+        "offset_y": _clamp_transform_float(raw.get("offset_y"), -500.0, 500.0, 0.0, "offset_y"),
+        "scale": _clamp_transform_float(raw.get("scale"), 0.25, 3.0, 1.0, "scale"),
+        "flip_x": bool(raw.get("flip_x", False)),
+    }
+
+
 def _load_illust_config() -> dict[str, Any]:
     cfg = deepcopy(DEFAULT_ILLUST_CONFIG)
     cfg_path = _illust_config_path()
@@ -591,7 +644,7 @@ def _load_illust_config() -> dict[str, Any]:
                 raw = json.load(f)
             if isinstance(raw, dict):
                 for key, val in raw.items():
-                    if key == "overrides":
+                    if key in ("overrides", "transforms"):
                         continue
                     cfg[key] = val
                 raw_ov = raw.get("overrides")
@@ -599,6 +652,16 @@ def _load_illust_config() -> dict[str, Any]:
                     cfg["overrides"] = {
                         str(k): str(v) for k, v in raw_ov.items() if k and v
                     }
+                raw_tf = raw.get("transforms")
+                if isinstance(raw_tf, dict):
+                    parsed_tf: dict[str, dict[str, Any]] = {}
+                    for k, v in raw_tf.items():
+                        try:
+                            sk = _validate_transform_key(str(k))
+                            parsed_tf[sk] = _normalize_transform(v)
+                        except ValueError:
+                            continue
+                    cfg["transforms"] = parsed_tf
         except Exception:
             pass
     return cfg
@@ -793,3 +856,180 @@ def delete_illust_file(filename: str, trigger_reload: bool = True) -> dict[str, 
         trainer_state_store.update_state({"command": "reload_illusts"})
 
     return {"ok": True, "deleted": safe_fn}
+
+
+def get_illust_transforms() -> dict[str, Any]:
+    """Return all saved portrait transform entries from illust_fallback.json."""
+    cfg = _load_illust_config()
+    return {
+        "ok": True,
+        "transforms": deepcopy(cfg.get("transforms") or {}),
+    }
+
+
+def update_illust_transform(
+    key: str,
+    *,
+    offset_x: float = 0.0,
+    offset_y: float = 0.0,
+    scale: float = 1.0,
+    flip_x: bool = False,
+    reset: bool = False,
+) -> dict[str, Any]:
+    """Upsert or reset a single portrait transform entry in illust_fallback.json."""
+    safe_key = _validate_transform_key(key)
+    cfg = _load_illust_config()
+    transforms = dict(cfg.get("transforms") or {})
+
+    if reset:
+        transforms.pop(safe_key, None)
+        effective = deepcopy(DEFAULT_ILLUST_TRANSFORM)
+    else:
+        effective = _normalize_transform(
+            {
+                "offset_x": offset_x,
+                "offset_y": offset_y,
+                "scale": scale,
+                "flip_x": flip_x,
+            }
+        )
+        transforms[safe_key] = effective
+
+    cfg["transforms"] = transforms
+    _atomic_write_json(_illust_config_path(), cfg)
+    return {
+        "ok": True,
+        "key": safe_key,
+        "transform": effective,
+        "transforms": deepcopy(transforms),
+    }
+
+
+def _match_char_id_token(token: str) -> tuple[str | None, int]:
+    """Extract (char_id, priority) from a filename or override key.
+
+    Priority ranks E2/direct matches ahead of E1/other suffixes so the richest
+    portrait wins when multiple files exist for the same operator.
+    """
+    raw = str(token or "").strip()
+    if raw.lower().endswith(".png"):
+        raw = raw[:-4]
+    m = _CHAR_ID_TOKEN_RE.match(raw)
+    if not m:
+        return None, -1
+    char_id = m.group(1)
+    suffix = (m.group(2) or "").lower()
+    if not suffix:
+        return char_id, 3
+    if suffix in ("_2", "#2", "_e2"):
+        return char_id, 4
+    if suffix in ("_1", "#1", "_e1"):
+        return char_id, 2
+    return char_id, 1
+
+
+def _resolve_portrait_transform(
+    transforms: dict[str, dict[str, Any]],
+    *,
+    char_id: str,
+    filename: str,
+    override_key: str = "",
+) -> dict[str, Any]:
+    candidates = [
+        char_id,
+        override_key,
+        filename,
+        f"illust_{char_id}_2",
+        f"illust_{char_id}_1",
+    ]
+    for cand in candidates:
+        if cand and cand in transforms:
+            return deepcopy(transforms[cand])
+    return deepcopy(DEFAULT_ILLUST_TRANSFORM)
+
+
+def get_portrait_index() -> dict[str, Any]:
+    """Scan local custom_illusts PNGs + overrides + transforms into a char_id portrait index."""
+    cfg = _load_illust_config()
+    overrides: dict[str, str] = dict(cfg.get("overrides") or {})
+    transforms: dict[str, dict[str, Any]] = deepcopy(cfg.get("transforms") or {})
+
+    files: list[dict[str, Any]] = []
+    if CUSTOM_ILLUSTS_DIR.is_dir():
+        png_paths = sorted(
+            CUSTOM_ILLUSTS_DIR.glob("*.png"), key=lambda p: p.name.lower()
+        )
+        for p in png_paths:
+            if not p.is_file():
+                continue
+            try:
+                fn = validate_illust_filename(p.name)
+            except ValueError:
+                continue
+            width, height = _read_png_dimensions(p)
+            files.append(
+                {
+                    "filename": fn,
+                    "size_bytes": int(p.stat().st_size),
+                    "width": width,
+                    "height": height,
+                    "protected": fn in PROTECTED_ILLUST_FILES,
+                    "url": f"/api/admin/illusts/file/{fn}",
+                }
+            )
+
+    char_map: dict[str, dict[str, Any]] = {}
+    priorities: dict[str, int] = {}
+
+    # 1. Filename matches across local PNGs (skipping protected placeholders)
+    for item in files:
+        fn = item["filename"]
+        if fn in PROTECTED_ILLUST_FILES:
+            continue
+        cid, prio = _match_char_id_token(fn)
+        if not cid:
+            continue
+        if prio >= priorities.get(cid, -1):
+            priorities[cid] = prio
+            char_map[cid] = {
+                "url": f"/api/admin/illusts/file/{fn}",
+                "filename": fn,
+                "source": "filename_match",
+                "transform": _resolve_portrait_transform(
+                    transforms, char_id=cid, filename=fn
+                ),
+            }
+
+    # 2. Explicit overrides (always take precedence over filename_match)
+    override_priorities: dict[str, int] = {}
+    for target_key, raw_fn in overrides.items():
+        try:
+            fn = validate_illust_filename(str(raw_fn))
+        except ValueError:
+            continue
+        cid, prio = _match_char_id_token(str(target_key))
+        if not cid:
+            continue
+        # Direct exact char_id override beats suffixed illust_char_X_2 / _1
+        if str(target_key).strip() == cid:
+            prio = 10
+        if prio >= override_priorities.get(cid, -1):
+            override_priorities[cid] = prio
+            char_map[cid] = {
+                "url": f"/api/admin/illusts/file/{fn}",
+                "filename": fn,
+                "source": "override",
+                "transform": _resolve_portrait_transform(
+                    transforms,
+                    char_id=cid,
+                    filename=fn,
+                    override_key=str(target_key).strip(),
+                ),
+            }
+
+    return {
+        "ok": True,
+        "files": files,
+        "transforms": transforms,
+        "char_map": char_map,
+    }

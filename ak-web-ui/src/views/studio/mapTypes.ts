@@ -175,6 +175,16 @@ export const ROGUE_THEMES = [
   { value: "rogue_6", label: "rogue_6 沉沦者的黑流树海" },
 ] as const;
 
+export interface NodeCustomRewards {
+  gold?: number;
+  hope?: number;
+  hp?: number;
+  shield?: number;
+  relics?: string[];
+  tickets?: string[];
+  replace_default_rewards?: boolean;
+}
+
 export interface StudioMapNode {
   id: string;
   x: number;
@@ -183,6 +193,15 @@ export interface StudioMapNode {
   zone_end: boolean;
   stage: string;
   next: string[];
+  clear_run_on_win?: boolean;
+  ending_id?: string;
+  custom_rewards?: NodeCustomRewards | null;
+  story_pack_id?: string;
+  custom_level_id?: string;
+  spliced?: boolean;
+  visited?: boolean;
+  state?: number;
+  label?: string;
 }
 
 export interface StudioMapZone {
@@ -304,6 +323,120 @@ export function nodeEdgeRadii(nodeType: StudioNodeType): { srcR: number; dstR: n
   return { srcR: 23, dstR: 27 };
 }
 
+export function normalizeCustomRewards(raw: unknown): NodeCustomRewards | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const r = raw as Record<string, unknown>;
+  const gold = Math.max(0, Math.round(safeNum(r.gold, 0)));
+  const hope = Math.max(0, Math.round(safeNum(r.hope, 0)));
+  const hp = Math.max(0, Math.round(safeNum(r.hp, 0)));
+  const shield = Math.max(0, Math.round(safeNum(r.shield, 0)));
+  const relics = Array.isArray(r.relics)
+    ? [...new Set(r.relics.map((v) => String(v ?? "").trim()).filter(Boolean))]
+    : [];
+  const tickets = Array.isArray(r.tickets)
+    ? [...new Set(r.tickets.map((v) => String(v ?? "").trim()).filter(Boolean))]
+    : [];
+  const replace_default_rewards = Boolean(r.replace_default_rewards);
+  if (!gold && !hope && !hp && !shield && !relics.length && !tickets.length && !replace_default_rewards) {
+    return undefined;
+  }
+  return {
+    gold,
+    hope,
+    hp,
+    shield,
+    relics,
+    tickets,
+    replace_default_rewards,
+  };
+}
+
+export function hasCustomRewards(rewards?: NodeCustomRewards | null): boolean {
+  if (!rewards) return false;
+  return Boolean(
+    (rewards.gold && rewards.gold > 0) ||
+      (rewards.hope && rewards.hope > 0) ||
+      (rewards.hp && rewards.hp > 0) ||
+      (rewards.shield && rewards.shield > 0) ||
+      (Array.isArray(rewards.relics) && rewards.relics.length > 0) ||
+      (Array.isArray(rewards.tickets) && rewards.tickets.length > 0) ||
+      rewards.replace_default_rewards,
+  );
+}
+
+export function normalizeStudioZone(z: any, fallbackIndex = 1): StudioMapZone {
+  const rawNodes = z?.nodes;
+  let zNodes: any[] = [];
+  if (Array.isArray(rawNodes)) {
+    zNodes = rawNodes;
+  } else if (rawNodes && typeof rawNodes === "object") {
+    zNodes = Object.entries(rawNodes).map(([key, val]) =>
+      val && typeof val === "object" ? { id: key, ...(val as Record<string, unknown>) } : { id: key },
+    );
+  }
+
+  const coordToId = new Map<string, string>();
+  const staged = zNodes.map((n: any) => {
+    const nx = Math.max(0, Math.min(STUDIO_GRID_COLS - 1, Math.round(safeNum(n?.x ?? n?.pos?.x, 0))));
+    const ny = Math.max(0, Math.min(STUDIO_GRID_ROWS - 1, Math.round(safeNum(n?.y ?? n?.pos?.y, 2))));
+    const rawId = n?.id ?? n?.index ?? n?.node_id;
+    const nid = rawId != null && String(rawId).trim() !== "" ? String(rawId).trim() : nodeIdFor(nx, ny);
+    coordToId.set(`${nx},${ny}`, nid);
+    return { raw: n, nx, ny, nid };
+  });
+
+  const zoneIndex = Math.max(
+    1,
+    Math.round(safeNum(z?.zone_index ?? z?.zone ?? z?.index ?? z?.id, fallbackIndex)),
+  );
+
+  return {
+    zone_index: zoneIndex,
+    name: String(z?.name || `第 ${zoneIndex} 层`),
+    nodes: staged.map(({ raw: n, nx, ny, nid }) => {
+      const nextRaw = Array.isArray(n?.next) ? n.next : Array.isArray(n?.edges) ? n.edges : [];
+      const nextIds = nextRaw
+        .map((e: any) => {
+          if (e && typeof e === "object") {
+            if (e.id != null && String(e.id) !== "") return String(e.id);
+            if (e.x != null && e.y != null) {
+              const ex = Math.max(0, Math.min(STUDIO_GRID_COLS - 1, Math.round(safeNum(e.x, 0))));
+              const ey = Math.max(0, Math.min(STUDIO_GRID_ROWS - 1, Math.round(safeNum(e.y, 0))));
+              return coordToId.get(`${ex},${ey}`) || nodeIdFor(ex, ey);
+            }
+            return "";
+          }
+          return String(e ?? "").trim();
+        })
+        .filter(Boolean);
+
+      const customRewards = normalizeCustomRewards(n?.custom_rewards ?? n?.customRewards);
+      const endingId = String(n?.ending_id ?? n?.endingId ?? "").trim();
+      const storyPackId = String(n?.story_pack_id ?? n?.storyPackId ?? "").trim();
+      const customLevelId = String(n?.custom_level_id ?? n?.customLevelId ?? "").trim();
+
+      return {
+        id: nid,
+        x: nx,
+        y: ny,
+        type: normalizeNodeType(n?.type),
+        zone_end: Boolean(n?.zone_end ?? n?.zoneEnd ?? n?.is_zone_end),
+        stage: String(n?.stage ?? n?.stage_id ?? n?.stageId ?? ""),
+        next: [...new Set<string>(nextIds)],
+        clear_run_on_win: Boolean(n?.clear_run_on_win ?? n?.clearRunOnWin),
+        ending_id: endingId || undefined,
+        custom_rewards: customRewards,
+        story_pack_id: storyPackId || undefined,
+        custom_level_id: customLevelId || undefined,
+        spliced: Boolean(n?.spliced ?? n?.is_spliced),
+        visited: Boolean(n?.visited ?? n?.cleared ?? (typeof n?.state === "number" && n.state >= 2)),
+        state: typeof n?.state === "number" ? n.state : undefined,
+        label: n?.label ? String(n.label) : undefined,
+      };
+    }),
+  };
+}
+
 export function clonePack(raw: unknown): StudioMapPack {
   const src = raw && typeof raw === "object" ? (raw as Record<string, any>) : {};
   const bonus = src.start_bonus && typeof src.start_bonus === "object" ? (src.start_bonus as Record<string, any>) : {};
@@ -312,48 +445,8 @@ export function clonePack(raw: unknown): StudioMapPack {
     : [];
   const rawZones = Array.isArray(src.zones) ? src.zones : [];
   const zones: StudioMapZone[] = rawZones.length
-    ? rawZones.map((z: any, idx: number) => {
-        const zNodes = Array.isArray(z?.nodes) ? z.nodes : [];
-        const coordToId = new Map<string, string>();
-        const staged = zNodes.map((n: any) => {
-          const nx = Math.max(0, Math.min(STUDIO_GRID_COLS - 1, Math.round(safeNum(n?.x ?? n?.pos?.x, 0))));
-          const ny = Math.max(0, Math.min(STUDIO_GRID_ROWS - 1, Math.round(safeNum(n?.y ?? n?.pos?.y, 2))));
-          const nid = n?.id != null && String(n.id) !== "" ? String(n.id) : nodeIdFor(nx, ny);
-          coordToId.set(`${nx},${ny}`, nid);
-          return { raw: n, nx, ny, nid };
-        });
-        return {
-          zone_index: Math.max(1, Math.round(safeNum(z?.zone_index ?? z?.zone ?? z?.index, idx + 1))),
-          name: String(z?.name || ""),
-          nodes: staged.map(({ raw: n, nx, ny, nid }: { raw: any; nx: number; ny: number; nid: string }) => {
-            const nextRaw = Array.isArray(n?.next) ? n.next : Array.isArray(n?.edges) ? n.edges : [];
-            const nextIds = nextRaw
-              .map((e: any) => {
-                if (e && typeof e === "object") {
-                  if (e.id != null && String(e.id) !== "") return String(e.id);
-                  if (e.x != null && e.y != null) {
-                    const ex = Math.max(0, Math.min(STUDIO_GRID_COLS - 1, Math.round(safeNum(e.x, 0))));
-                    const ey = Math.max(0, Math.min(STUDIO_GRID_ROWS - 1, Math.round(safeNum(e.y, 0))));
-                    return coordToId.get(`${ex},${ey}`) || nodeIdFor(ex, ey);
-                  }
-                  return "";
-                }
-                return String(e ?? "").trim();
-              })
-              .filter(Boolean);
-            return {
-              id: nid,
-              x: nx,
-              y: ny,
-              type: normalizeNodeType(n?.type),
-              zone_end: Boolean(n?.zone_end ?? n?.zoneEnd),
-              stage: String(n?.stage ?? n?.stage_id ?? n?.stageId ?? ""),
-              next: [...new Set<string>(nextIds)],
-            };
-          }),
-        };
-      })
-    : [{ zone_index: 1, name: "", nodes: [] }];
+    ? rawZones.map((z: any, idx: number) => normalizeStudioZone(z, idx + 1))
+    : [{ zone_index: 1, name: "第 1 层", nodes: [] }];
 
   return {
     id: String(src.id || ""),
@@ -417,15 +510,24 @@ export function buildPackPayload(p: StudioMapPack) {
     zones: p.zones.map((z, idx) => ({
       zone_index: Math.max(1, Math.round(safeNum(z.zone_index, idx + 1))),
       name: z.name || "",
-      nodes: z.nodes.map((n) => ({
-        id: n.id,
-        x: n.x,
-        y: n.y,
-        type: normalizeNodeType(n.type),
-        zone_end: Boolean(n.zone_end),
-        stage: n.stage || "",
-        next: Array.isArray(n.next) ? n.next : [],
-      })),
+      nodes: z.nodes.map((n) => {
+        const rewards = normalizeCustomRewards(n.custom_rewards);
+        const out: Record<string, unknown> = {
+          id: n.id,
+          x: n.x,
+          y: n.y,
+          type: normalizeNodeType(n.type),
+          zone_end: Boolean(n.zone_end),
+          stage: n.stage || "",
+          next: Array.isArray(n.next) ? n.next : [],
+        };
+        if (n.clear_run_on_win) out.clear_run_on_win = true;
+        if (n.ending_id && n.ending_id.trim()) out.ending_id = n.ending_id.trim();
+        if (rewards) out.custom_rewards = rewards;
+        if (n.story_pack_id && n.story_pack_id.trim()) out.story_pack_id = n.story_pack_id.trim();
+        if (n.custom_level_id && n.custom_level_id.trim()) out.custom_level_id = n.custom_level_id.trim();
+        return out;
+      }),
     })),
   };
 }

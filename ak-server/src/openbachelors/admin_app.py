@@ -20,6 +20,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 import uvicorn
 
+from .admin.director_router import router as director_router
 from .admin.gameplay_router import router as gameplay_router
 from .admin.mod_router import router as mod_router
 from .admin.router import router as admin_router
@@ -67,6 +68,7 @@ app.include_router(gameplay_router)
 app.include_router(workshop_router)
 app.include_router(mod_router)
 app.include_router(studio_router)
+app.include_router(director_router)
 
 
 def _serve_web_gm_file(filename: str, media_type: str | None = None) -> FileResponse:

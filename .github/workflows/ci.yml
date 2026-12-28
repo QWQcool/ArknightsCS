@@ -81,7 +81,7 @@ jobs:
         working-directory: ak-server
         env:
           PYTHONPATH: src
-        run: pytest -W ignore::pytest.PytestConfigWarning tests/test_verify_client_symbols.py tests/test_sync_gamedata.py tests/test_studio_offline_contracts.py -v
+        run: pytest -W ignore::pytest.PytestConfigWarning tests/test_verify_client_symbols.py tests/test_sync_gamedata.py tests/test_studio_offline_contracts.py tests/test_director_offline_contracts.py -v
 
       - name: Parse PowerShell AST for scripts and native build
         shell: pwsh

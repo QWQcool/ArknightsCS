@@ -337,3 +337,148 @@ def clear_battle_reports() -> dict[str, Any]:
                 pass
     _write_index([])
     return {"ok": True, "cleared": removed}
+
+
+def aggregate_reports_for_run(
+    start_ts: int = 0,
+    end_ts: int = 0,
+    stage_ids: list[str] | None = None,
+    limit: int = 30,
+) -> dict[str, Any]:
+    """Aggregate saved battle reports matching a time window and/or stage IDs."""
+    safe_limit = max(1, int(limit or 30))
+    start_bound = max(0, int(start_ts or 0))
+    end_bound = max(0, int(end_ts or 0))
+    stage_filter = {str(s).strip() for s in (stage_ids or []) if str(s).strip()}
+
+    entries = _read_index()
+    matched_reports: list[dict[str, Any]] = []
+    for entry in entries:
+        rid = str(entry.get("id") or "").strip()
+        if not rid:
+            continue
+        created_at = _to_int(entry.get("created_at"))
+        if start_bound > 0 and created_at < start_bound:
+            continue
+        if end_bound > 0 and created_at > end_bound:
+            continue
+        stage_id = str(entry.get("stage_id") or "").strip()
+        if stage_filter and stage_id not in stage_filter:
+            continue
+        try:
+            full = get_battle_report(rid)
+        except (KeyError, ValueError):
+            continue
+        matched_reports.append(full)
+        if len(matched_reports) >= safe_limit:
+            break
+
+    matched_reports.sort(key=lambda r: _to_int(r.get("created_at")))
+
+    total_damage = 0.0
+    total_heal = 0.0
+    total_taken = 0.0
+    total_duration_sec = 0.0
+    op_acc: dict[str, dict[str, Any]] = {}
+    zone_battles: list[dict[str, Any]] = []
+
+    for rep in matched_reports:
+        rep_dmg = _to_number(rep.get("total_damage"))
+        rep_heal = _to_number(rep.get("total_heal"))
+        rep_taken = _to_number(rep.get("total_taken"))
+        rep_dur = _to_number(rep.get("duration_sec"))
+        total_damage += rep_dmg
+        total_heal += rep_heal
+        total_taken += rep_taken
+        total_duration_sec += rep_dur
+
+        zone_battles.append(
+            {
+                "id": str(rep.get("id") or ""),
+                "stage_id": str(rep.get("stage_id") or ""),
+                "stage_code": str(rep.get("stage_code") or rep.get("stage_id") or ""),
+                "stage_name": str(rep.get("stage_name") or rep.get("stage_id") or ""),
+                "total_damage": round(rep_dmg, 1),
+                "duration_sec": round(rep_dur, 2),
+                "victory": bool(rep.get("victory", True)),
+                "created_at": _to_int(rep.get("created_at")),
+            }
+        )
+
+        for op in rep.get("operators") or []:
+            if not isinstance(op, dict):
+                continue
+            cid = str(op.get("char_id") or "").strip()
+            if not cid:
+                continue
+            op_dmg = _to_number(op.get("total_dmg"))
+            op_dps = _to_number(op.get("dps"))
+            bucket = op_acc.get(cid)
+            if bucket is None:
+                cname = str(op.get("name") or "").strip()
+                prof = str(op.get("profession") or "").strip()
+                if not cname or not prof or prof == "UNKNOWN":
+                    resolved_name, resolved_prof = _resolve_char_meta(cid)
+                    cname = cname or resolved_name
+                    if not prof or prof == "UNKNOWN":
+                        prof = resolved_prof
+                bucket = {
+                    "char_id": cid,
+                    "char_name": cname or cid,
+                    "profession": prof or "UNKNOWN",
+                    "phys_dmg": 0.0,
+                    "arts_dmg": 0.0,
+                    "true_dmg": 0.0,
+                    "elem_dmg": 0.0,
+                    "heal": 0.0,
+                    "dmg_taken": 0.0,
+                    "total_damage": 0.0,
+                    "dps_sum": 0.0,
+                    "battles": 0,
+                }
+                op_acc[cid] = bucket
+            bucket["phys_dmg"] += _to_number(op.get("phys_dmg"))
+            bucket["arts_dmg"] += _to_number(op.get("arts_dmg"))
+            bucket["true_dmg"] += _to_number(op.get("true_dmg"))
+            bucket["elem_dmg"] += _to_number(op.get("elem_dmg"))
+            bucket["heal"] += _to_number(op.get("heal"))
+            bucket["dmg_taken"] += _to_number(op.get("dmg_taken"))
+            bucket["total_damage"] += op_dmg
+            bucket["dps_sum"] += op_dps
+            bucket["battles"] += 1
+
+    operators: list[dict[str, Any]] = []
+    for bucket in op_acc.values():
+        battles = max(1, int(bucket["battles"]))
+        operators.append(
+            {
+                "char_id": bucket["char_id"],
+                "char_name": bucket["char_name"],
+                "profession": bucket["profession"],
+                "phys_dmg": round(bucket["phys_dmg"], 1),
+                "arts_dmg": round(bucket["arts_dmg"], 1),
+                "true_dmg": round(bucket["true_dmg"], 1),
+                "elem_dmg": round(bucket["elem_dmg"], 1),
+                "heal": round(bucket["heal"], 1),
+                "dmg_taken": round(bucket["dmg_taken"], 1),
+                "total_damage": round(bucket["total_damage"], 1),
+                "avg_dps": round(bucket["dps_sum"] / battles, 1),
+                "battles": int(bucket["battles"]),
+            }
+        )
+
+    operators.sort(key=lambda o: (o["total_damage"], o["avg_dps"]), reverse=True)
+    mvp_char = dict(operators[0]) if operators else None
+    total_dps = round(total_damage / max(total_duration_sec, 0.1), 1) if matched_reports else 0.0
+
+    return {
+        "battles_count": len(matched_reports),
+        "total_damage": round(total_damage, 1),
+        "total_heal": round(total_heal, 1),
+        "total_taken": round(total_taken, 1),
+        "total_dps": total_dps,
+        "total_duration_sec": round(total_duration_sec, 2),
+        "mvp_char": mvp_char,
+        "operators": operators,
+        "zone_battles": zone_battles,
+    }
