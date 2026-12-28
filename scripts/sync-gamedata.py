@@ -17,10 +17,13 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timezone
 import json
+import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import urllib.parse
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -102,19 +105,111 @@ VERSION_ENDPOINTS = {
     "cn_network": "https://ak-conf.hypergryph.com/config/prod/official/network_config",
 }
 
-GITHUB_API_COMMITS = {
-    "pfyy/OpenBachelorS": "https://api.github.com/repos/pfyy/OpenBachelorS/commits?per_page=1",
-    "Kengxxiao/ArknightsGameData": "https://api.github.com/repos/Kengxxiao/ArknightsGameData/commits?per_page=1",
+GITHUB_MIRRORS = {
+    "pfyy/OpenBachelorS": {
+        "api_url": "https://api.github.com/repos/pfyy/OpenBachelorS/commits?per_page=1",
+        "git_url": "https://github.com/pfyy/OpenBachelorS.git",
+        "raw_data_version_url": "https://raw.githubusercontent.com/pfyy/OpenBachelorS/master/res/excel/data_version.txt",
+    },
+    "Kengxxiao/ArknightsGameData": {
+        "api_url": "https://api.github.com/repos/Kengxxiao/ArknightsGameData/commits?per_page=1",
+        "git_url": "https://github.com/Kengxxiao/ArknightsGameData.git",
+        "raw_data_version_url": "https://raw.githubusercontent.com/Kengxxiao/ArknightsGameData/master/zh_CN/gamedata/excel/data_version.txt",
+    },
 }
 
+GITHUB_API_COMMITS = {label: info["api_url"] for label, info in GITHUB_MIRRORS.items()}
 
-def fetch_json(url: str, timeout: int = 20) -> Any | None:
+_HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
+
+
+def _get_github_token() -> str | None:
+    for env_key in ("GITHUB_TOKEN", "GH_TOKEN"):
+        val = (os.environ.get(env_key) or "").strip()
+        if val:
+            return val
+    gh_exe = shutil.which("gh")
+    if gh_exe:
+        try:
+            proc = subprocess.run(
+                [gh_exe, "auth", "token"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+            )
+            if proc.returncode == 0:
+                tok = (proc.stdout or "").strip()
+                if tok:
+                    return tok
+        except Exception:
+            pass
+    return None
+
+
+def build_request_headers(
+    url: str,
+    token: str | None = None,
+    *,
+    use_env_token: bool = True,
+) -> dict[str, str]:
+    headers = {"User-Agent": "ArknightsCS/1.0"}
+    host = urllib.parse.urlparse(url).netloc.lower()
+    if host == "api.github.com":
+        headers["Accept"] = "application/vnd.github+json"
+        resolved = token if token is not None else (_get_github_token() if use_env_token else None)
+        if resolved:
+            headers["Authorization"] = f"Bearer {resolved}"
+    return headers
+
+
+def parse_git_ls_remote_head(stdout: str) -> str | None:
+    for line in (stdout or "").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        sha = line.split()[0]
+        if _HEX_SHA_RE.match(sha):
+            return sha[:7]
+    return None
+
+
+def _git_ls_remote_head(git_url: str, timeout: int = 12) -> str | None:
+    git_exe = shutil.which("git")
+    if not git_exe:
+        return None
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "ArknightsCS/1.0"})
+        proc = subprocess.run(
+            [git_exe, "ls-remote", git_url, "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        if proc.returncode != 0:
+            return None
+        return parse_git_ls_remote_head(proc.stdout)
+    except Exception:
+        return None
+
+
+def fetch_text(url: str, timeout: int = 12, quiet: bool = False) -> str | None:
+    try:
+        req = urllib.request.Request(url, headers=build_request_headers(url))
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.read().decode("utf-8", errors="replace")
+    except Exception as exc:
+        if not quiet:
+            print(f"[warn] failed to fetch {url}: {exc}", flush=True)
+        return None
+
+
+def fetch_json(url: str, timeout: int = 20, quiet: bool = False) -> Any | None:
+    try:
+        req = urllib.request.Request(url, headers=build_request_headers(url))
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
     except Exception as exc:
-        print(f"[warn] failed to fetch {url}: {exc}", flush=True)
+        if not quiet:
+            print(f"[warn] failed to fetch {url}: {exc}", flush=True)
         return None
 
 
@@ -257,16 +352,42 @@ def cmd_check_live() -> int:
             flush=True,
         )
 
-    for label, api_url in GITHUB_API_COMMITS.items():
-        data = fetch_json(api_url, timeout=12)
+    local_data_ver = _read_data_version(EXCEL_DIR)
+    excel_stale = False
+    for label, info in GITHUB_MIRRORS.items():
+        data = fetch_json(info["api_url"], timeout=12, quiet=True)
+        mirror_dv_raw = fetch_text(info["raw_data_version_url"], timeout=10, quiet=True)
+        mirror_dv = (
+            mirror_dv_raw.strip().replace("\r\n", "\n").replace("\n", " | ")
+            if mirror_dv_raw and mirror_dv_raw.strip()
+            else ""
+        )
+        if mirror_dv and local_data_ver != "unknown" and mirror_dv != local_data_ver:
+            excel_stale = True
+        dv_label = mirror_dv or "unknown"
         if isinstance(data, list) and data:
             c = data[0]
             sha = str(c.get("sha") or "")[:7]
             dt = str((c.get("commit") or {}).get("committer", {}).get("date") or "")
             msg = str((c.get("commit") or {}).get("message") or "").splitlines()[0]
-            print(f"[MIRROR] {label}: {sha} ({dt}) {msg}", flush=True)
+            print(f"[MIRROR] {label}: {sha} ({dt}) {msg} | data_version={dv_label}", flush=True)
+        else:
+            fallback_sha = _git_ls_remote_head(info["git_url"]) or "?"
+            print(
+                f"[MIRROR] {label}: {fallback_sha} "
+                f"(via git ls-remote; set GITHUB_TOKEN for commit metadata) | data_version={dv_label}",
+                flush=True,
+            )
 
-    print(f"[SUMMARY] local_data_version={_read_data_version(EXCEL_DIR)} stale={stale}", flush=True)
+    if excel_stale:
+        stale = True
+        print(
+            "[STALE] local res/excel data_version differs from upstream mirror "
+            "(run --from-github --analyze to update)",
+            flush=True,
+        )
+
+    print(f"[SUMMARY] local_data_version={local_data_ver} stale={stale}", flush=True)
     return 0
 
 

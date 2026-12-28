@@ -85,3 +85,36 @@ def test_snapshot_diff_and_markdown_report(tmp_path: Path):
     assert "char_619_newsp" in md
     assert "rogue_6" in md
     assert "2.8.11" in md
+
+
+def test_github_headers_scoped_only_to_github_api():
+    mod = _load_sync_module()
+
+    gh_headers = mod.build_request_headers(
+        "https://api.github.com/repos/pfyy/OpenBachelorS/commits?per_page=1",
+        token="dummy_tok_123",
+    )
+    assert gh_headers["Authorization"] == "Bearer dummy_tok_123"
+    assert gh_headers["Accept"] == "application/vnd.github+json"
+
+    hg_headers = mod.build_request_headers(
+        "https://ak-conf.hypergryph.com/config/prod/official/Android/version",
+        token="dummy_tok_123",
+    )
+    assert "Authorization" not in hg_headers
+    assert "Accept" not in hg_headers
+
+    raw_headers = mod.build_request_headers(
+        "https://raw.githubusercontent.com/pfyy/OpenBachelorS/master/res/excel/data_version.txt",
+        token="dummy_tok_123",
+    )
+    assert "Authorization" not in raw_headers
+
+
+def test_parse_git_ls_remote_head():
+    mod = _load_sync_module()
+
+    sample = "b42b00e60dfb804add91d8195fd48c78b26e9cd4\tHEAD\n"
+    assert mod.parse_git_ls_remote_head(sample) == "b42b00e"
+    assert mod.parse_git_ls_remote_head("") is None
+    assert mod.parse_git_ls_remote_head("not-a-sha\tHEAD\n") is None

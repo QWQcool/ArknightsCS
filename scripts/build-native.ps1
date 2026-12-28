@@ -12,6 +12,7 @@ if (-not (Test-Path $NativeBuild)) {
     throw "ak-native/build.ps1 not found."
 }
 
+$global:LASTEXITCODE = 0
 $argsMap = @{ Target = $Target }
 if ($Clean) { $argsMap["Clean"] = $true }
 & $NativeBuild @argsMap

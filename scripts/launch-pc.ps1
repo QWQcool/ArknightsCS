@@ -564,16 +564,30 @@ function Test-PcPatchStatus {
         if ((Normalize-PathString $clientSaved) -ine (Normalize-PathString $DetectedExe)) {
             $issues += "client/ak_exe_filepath.txt 未指向当前路径"
         }
+    } elseif ($hasFridaImport) {
+        $issues += "Mode=$Mode 但 $VictimDllName 仍残留 $FridaDllName 导入"
     }
 
     if ($NeedNative) {
         if (-not $hasNativeImport) { $issues += "$VictimDllName 未导入 ak_bootstrap.dll" }
-        if (-not (Test-Path -LiteralPath $GameBootDllPath -PathType Leaf)) { $issues += "缺少 ak_bootstrap.dll" }
+        if (-not (Test-Path -LiteralPath $GameBootDllPath -PathType Leaf)) {
+            $issues += "缺少 ak_bootstrap.dll"
+        } elseif (Test-Path -LiteralPath $NativeBootDll -PathType Leaf) {
+            $gameBootHash = (Get-FileHash -LiteralPath $GameBootDllPath -Algorithm SHA256).Hash
+            $buildBootHash = (Get-FileHash -LiteralPath $NativeBootDll -Algorithm SHA256).Hash
+            if ($gameBootHash -ne $buildBootHash) {
+                $issues += "游戏目录 ak_bootstrap.dll 与最新编译产物不一致（SHA256 过期）"
+            }
+        }
         if (-not (Test-Path -LiteralPath $GameIniPath -PathType Leaf)) {
             $issues += "缺少 ak_native.ini"
-        } elseif ($DisableImgui) {
+        } else {
             $iniRaw = Get-Content -LiteralPath $GameIniPath -Raw -Encoding UTF8 -ErrorAction SilentlyContinue
-            if ($iniRaw -match '(?m)^enable_imgui=1\s*$') {
+            $expectedNetRedirect = if ($Mode -eq "Native") { "1" } else { "0" }
+            if ($iniRaw -notmatch "(?m)^enable_net_redirect=$expectedNetRedirect\s*$") {
+                $issues += "ak_native.ini 的 enable_net_redirect 与 Mode=$Mode 不一致（期望 $expectedNetRedirect）"
+            }
+            if ($DisableImgui -and ($iniRaw -match '(?m)^enable_imgui=1\s*$')) {
                 $issues += "ak_native.ini 当前 enable_imgui=1（与 -DisableImgui 不一致）"
             }
         }
@@ -581,6 +595,8 @@ function Test-PcPatchStatus {
         if ((Normalize-PathString $rootSaved) -ine (Normalize-PathString $DetectedExe)) {
             $issues += "ak_exe_filepath.txt 未指向当前路径"
         }
+    } elseif ($hasNativeImport) {
+        $issues += "Mode=$Mode 但 $VictimDllName 仍残留 ak_bootstrap.dll 导入"
     }
 
     return @{

@@ -94,8 +94,24 @@ function Invoke-LinkDll {
         [string[]]$Libs
     )
 
-    Write-Host "  LINK  $(Split-Path -Leaf $OutDll)" -ForegroundColor Magenta
     $defArg = (Resolve-Path $DefFile).Path
+    $newestInput = (Get-Item $defArg).LastWriteTime
+    $buildScriptTime = (Get-Item (Join-Path $PSScriptRoot "build.ps1")).LastWriteTime
+    if ($buildScriptTime -gt $newestInput) { $newestInput = $buildScriptTime }
+    foreach ($obj in $Objs) {
+        if (-not (Test-Path $obj)) {
+            $newestInput = [datetime]::MaxValue
+            break
+        }
+        $objTime = (Get-Item $obj).LastWriteTime
+        if ($objTime -gt $newestInput) { $newestInput = $objTime }
+    }
+    if ((Test-Path $OutDll) -and ((Get-Item $OutDll).LastWriteTime -ge $newestInput)) {
+        Write-Host "  skip  LINK $(Split-Path -Leaf $OutDll)" -ForegroundColor DarkGray
+        return
+    }
+
+    Write-Host "  LINK  $(Split-Path -Leaf $OutDll)" -ForegroundColor Magenta
     if ($tc.kind -eq "zig") {
         $out = & $tc.zig "c++" "-target" $tc.target "-shared" "-o" $OutDll @Objs @LinkFlags $defArg @Libs 2>&1 | Out-String
     } else {

@@ -9,7 +9,7 @@ $ServerDir = Join-Path $Root "ak-server"
 $ServerPy = Join-Path $ServerDir ".venv\Scripts\python.exe"
 
 Write-Host "=== [1/4] Checking gamedata tables & versions ===" -ForegroundColor Cyan
-python (Join-Path $Root "scripts\sync-gamedata.py") --check
+& $ServerPy (Join-Path $Root "scripts\sync-gamedata.py") --check
 if ($LASTEXITCODE -ne 0) { throw "sync-gamedata.py --check failed" }
 
 Write-Host "`n=== [2/4] Building & verifying ak-native Dual-DLL ===" -ForegroundColor Cyan
@@ -41,11 +41,11 @@ for path, required in [
 "@
 if ($LASTEXITCODE -ne 0) { throw "PE verification failed" }
 
-Write-Host "`n=== [3/4] Running Admin API / Roguelike GM / SL / Web GM pytest suite ===" -ForegroundColor Cyan
+Write-Host "`n=== [3/4] Running all pytest suites (Admin / Save Importer / Gamedata Sync) ===" -ForegroundColor Cyan
 Push-Location $ServerDir
 try {
-    & $ServerPy -m pytest tests/test_admin_rlv2.py -v
-    if ($LASTEXITCODE -ne 0) { throw "test_admin_rlv2.py failed" }
+    & $ServerPy -m pytest tests -v
+    if ($LASTEXITCODE -ne 0) { throw "pytest suite failed" }
 } finally {
     Pop-Location
 }
@@ -61,4 +61,4 @@ if ($lingering) {
     throw "Lingering listeners found on ports 8443/8444/31416"
 }
 
-Write-Host "`n==> ALL M0-M3 AUTOMATED CHECKS PASSED!" -ForegroundColor Green
+Write-Host "`n==> ALL AUTOMATED CHECKS PASSED!" -ForegroundColor Green
