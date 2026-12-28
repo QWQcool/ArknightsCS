@@ -104,6 +104,12 @@ const char *const kProfLabels[] = {
 };
 constexpr int kProfCount = (int)(sizeof(kProfs) / sizeof(kProfs[0]));
 
+bool IsStandaloneOffline()
+{
+    const AkConfig *cfg = ak::mod::GetConfig();
+    return cfg && (cfg->standalone_mode != 0 || cfg->enable_admin_sync == 0);
+}
+
 void CopyToBuf(char *dst, size_t cap, const std::string &src)
 {
     if (!dst || cap == 0) return;
@@ -1488,58 +1494,101 @@ void DrawIllustTab()
 void DrawTrainerSyncSubTab()
 {
     auto st = ak::battle_trainer::GetState();
-    DrawToastBar();
+    const bool offline = IsStandaloneOffline();
+    if (!offline)
+        DrawToastBar();
 
-    ui::Dot(st.synced ? ui::kOk : ui::kWarn);
-    ImGui::SameLine(0, 6);
-    ImGui::Text(":8444 TrainerState 双向同步 (rev=#%d | IL2CPP 钩子=%d/%d | 战斗中=%s | 待处理=%d | 已执行=%llu)",
-                st.revision, st.active_hooks, st.total_hooks,
-                st.in_battle ? "是" : "否",
-                st.pending_count,
-                (unsigned long long)st.commands_executed);
+    if (offline)
+    {
+        ui::Dot(st.hooks_installed ? ui::kOk : ui::kWarn);
+        ImGui::SameLine(0, 6);
+        ImGui::TextColored(ui::kOk,
+                           "本地独立战斗修改器（官服/离线模式，无 :8444 通信 | IL2CPP 钩子=%d/%d | 战斗中=%s | 已执行=%llu）",
+                           st.active_hooks, st.total_hooks,
+                           st.in_battle ? "是" : "否",
+                           (unsigned long long)st.commands_executed);
+    }
+    else
+    {
+        ui::Dot(st.synced ? ui::kOk : ui::kWarn);
+        ImGui::SameLine(0, 6);
+        ImGui::Text(":8444 TrainerState 双向同步 (rev=#%d | IL2CPP 钩子=%d/%d | 战斗中=%s | 待处理=%d | 已执行=%llu)",
+                    st.revision, st.active_hooks, st.total_hooks,
+                    st.in_battle ? "是" : "否",
+                    st.pending_count,
+                    (unsigned long long)st.commands_executed);
+    }
     if (!st.hook_summary.empty())
         ImGui::TextDisabled("%s", st.hook_summary.c_str());
     if (!st.last_error.empty())
         ImGui::TextColored(ui::kWarn, "提示: %s", st.last_error.c_str());
 
-    if (ui::Secondary("从 :8444 拉取"))
-        ak::gm_store::SyncTrainerState(false);
-    ImGui::SameLine();
-    if (ui::Primary("推送当前状态到 :8444"))
-        ak::gm_store::PushTrainerState(ak::battle_trainer::ToAdminJsonValue());
-    ImGui::SameLine();
+    if (!offline)
+    {
+        if (ui::Secondary("从 :8444 拉取"))
+            ak::gm_store::SyncTrainerState(false);
+        ImGui::SameLine();
+        if (ui::Primary("推送当前状态到 :8444"))
+            ak::gm_store::PushTrainerState(ak::battle_trainer::ToAdminJsonValue());
+        ImGui::SameLine();
+    }
     if (ui::Danger("清场秒杀全敌"))
     {
-        ak::json::Value p = ak::json::Value::MakeObject();
-        p["command"] = "kill_all_enemies";
-        ak::gm_store::PushTrainerState(p);
+        if (offline)
+        {
+            ak::battle_trainer::TriggerKillAllEnemies();
+        }
+        else
+        {
+            ak::json::Value p = ak::json::Value::MakeObject();
+            p["command"] = "kill_all_enemies";
+            ak::gm_store::PushTrainerState(p);
+        }
     }
     ImGui::SameLine();
     if (ui::Primary("直接战斗胜利"))
     {
-        ak::json::Value p = ak::json::Value::MakeObject();
-        p["command"] = "win_battle";
-        ak::gm_store::PushTrainerState(p);
+        if (offline)
+        {
+            ak::battle_trainer::TriggerWinBattle();
+        }
+        else
+        {
+            ak::json::Value p = ak::json::Value::MakeObject();
+            p["command"] = "win_battle";
+            ak::gm_store::PushTrainerState(p);
+        }
     }
     ImGui::SameLine();
     if (ui::Secondary("全部重置"))
     {
         ak::battle_trainer::ResetLocalDefaults();
-        ak::json::Value p = ak::json::Value::MakeObject();
-        p["reset"] = true;
-        ak::gm_store::PushTrainerState(p);
+        if (!offline)
+        {
+            ak::json::Value p = ak::json::Value::MakeObject();
+            p["reset"] = true;
+            ak::gm_store::PushTrainerState(p);
+        }
     }
     ImGui::SameLine();
     if (ui::Secondary("重载立绘"))
     {
-        ak::json::Value p = ak::json::Value::MakeObject();
-        p["command"] = "reload_illusts";
-        ak::gm_store::PushTrainerState(p);
+        if (offline)
+        {
+            ak::illust_fallback::ReloadConfigAndClearCache();
+        }
+        else
+        {
+            ak::json::Value p = ak::json::Value::MakeObject();
+            p["command"] = "reload_illusts";
+            ak::gm_store::PushTrainerState(p);
+        }
     }
 
     ImGui::Separator();
 
-    auto pushBoolField = [](const char *key, bool val) {
+    auto pushBoolField = [offline](const char *key, bool val) {
+        if (offline) return;
         ak::json::Value p = ak::json::Value::MakeObject();
         p[key] = val;
         ak::gm_store::PushTrainerState(p);
@@ -1588,7 +1637,7 @@ void DrawTrainerSyncSubTab()
     ImGui::SetNextItemWidth(220.0f);
     if (ImGui::SliderFloat("伤害倍率 (damage_mult)", &st.damage_mult, 0.1f, 100.0f, "%.2fx"))
         localChanged = true;
-    if (ImGui::IsItemDeactivatedAfterEdit())
+    if (ImGui::IsItemDeactivatedAfterEdit() && !offline)
     {
         ak::json::Value p = ak::json::Value::MakeObject();
         p["damage_mult"] = (double)st.damage_mult;
@@ -1598,7 +1647,7 @@ void DrawTrainerSyncSubTab()
     ImGui::SetNextItemWidth(220.0f);
     if (ImGui::SliderFloat("倍速倍率 (speed_mult)", &st.speed_mult, 0.25f, 8.0f, "%.2fx"))
         localChanged = true;
-    if (ImGui::IsItemDeactivatedAfterEdit())
+    if (ImGui::IsItemDeactivatedAfterEdit() && !offline)
     {
         ak::json::Value p = ak::json::Value::MakeObject();
         p["speed_mult"] = (double)st.speed_mult;
@@ -1621,21 +1670,26 @@ void DrawTrainerSyncSubTab()
     ImGui::TextDisabled("  F7 开关修改器 | F8 倍速循环 (1x->2x->4x->1x) | F9 秒杀全敌 | F10 直接胜利 (仅战斗中且 ImGui 未捕获键盘时生效)");
 
     ImGui::Separator();
-    ImGui::TextColored(ui::kAccent, "实时 DPS 浮窗 & 干员魔改注入");
+    ImGui::TextColored(ui::kAccent, offline ? "实时 DPS 浮窗 (本地)" : "实时 DPS 浮窗 & 干员魔改注入");
     bool dpsVis = ak::dps_meter::IsVisible();
     if (ImGui::Checkbox("显示实时 DPS 浮窗 (F6)", &dpsVis))
         ak::dps_meter::SetVisible(dpsVis);
-    ImGui::SameLine(0, 18);
-    bool autoUp = ak::dps_meter::IsAutoUpload();
-    if (ImGui::Checkbox("战后自动上报战报至 :8444", &autoUp))
-        ak::dps_meter::SetAutoUpload(autoUp);
-    ImGui::SameLine(0, 14);
-    if (ui::Primary("立即上报战报"))
-        ak::dps_meter::UploadNow();
+    if (!offline)
+    {
+        ImGui::SameLine(0, 18);
+        bool autoUp = ak::dps_meter::IsAutoUpload();
+        if (ImGui::Checkbox("战后自动上报战报至 :8444", &autoUp))
+            ak::dps_meter::SetAutoUpload(autoUp);
+        ImGui::SameLine(0, 14);
+        if (ui::Primary("立即上报战报"))
+            ak::dps_meter::UploadNow();
+    }
     ImGui::SameLine();
     if (ui::Secondary("清空 DPS 统计"))
         ak::dps_meter::Reset();
 
+    if (!offline)
+    {
     {
         auto ms = ak::op_mods::GetSummary();
         ui::Dot(ms.il2cpp_ready ? (ms.rule_count > 0 ? ui::kOk : ui::kAccent) : ui::kWarn);
@@ -1727,11 +1781,13 @@ void DrawTrainerSyncSubTab()
         if (!ls.last_injected_key.empty())
             ImGui::TextDisabled("  最近注入关卡: %s", ls.last_injected_key.c_str());
     }
+    } // !offline
 
     if (!st.recent_commands.empty())
     {
         ImGui::Separator();
-        ImGui::Text("近期同步命令 (%d 条)", (int)st.recent_commands.size());
+        ImGui::Text(offline ? "近期本地命令 (%d 条)" : "近期同步命令 (%d 条)",
+                    (int)st.recent_commands.size());
         ImGui::BeginChild("##trainer_cmds", ImVec2(0, 90.0f), ImGuiChildFlags_Border);
         for (auto it = st.recent_commands.rbegin(); it != st.recent_commands.rend(); ++it)
         {
@@ -1766,6 +1822,26 @@ void DrawToolboxAndSyncTab()
 
 void DrawTabs()
 {
+    if (IsStandaloneOffline())
+    {
+        if (ImGui::BeginTabItem("战斗修改器"))
+        {
+            DrawTrainerSyncSubTab();
+            ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem("立绘替换"))
+        {
+            DrawIllustTab();
+            ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem("IL2CPP 工具箱"))
+        {
+            ToolboxBridge_DrawTab();
+            ImGui::EndTabItem();
+        }
+        return;
+    }
+
     if (ImGui::BeginTabItem("总览与联动"))
     {
         DrawOverviewTab();

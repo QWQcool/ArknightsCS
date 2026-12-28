@@ -70,7 +70,7 @@ if ($AllRoguelike) { $rlArgs["All"] = $true }
 if ($LASTEXITCODE -ne 0) { throw "test-roguelike.ps1 failed" }
 
 if ($NativeSmoke) {
-    Write-Host "`n=== [5/$TotalSteps] Native Dual-DLL headless smoke test (ABI v2 + hot reload) ===" -ForegroundColor Cyan
+    Write-Host "`n=== [5/$TotalSteps] Native Dual-DLL headless smoke test (ABI v3 + hot reload) ===" -ForegroundColor Cyan
     $smokePort = 18444
     $smokeDir = Join-Path $env:TEMP ("akcs_native_smoke_" + [guid]::NewGuid().ToString("N"))
     $adminProc = $null
@@ -131,9 +131,9 @@ dll.AkBoot_IsLoaded.restype = ctypes.c_int
 dll.AkBoot_RequestReload.restype = None
 
 abi = dll.AkBoot_GetAbiVersion()
-assert abi == 2, f'Expected ABI v2, got {abi}'
+assert abi == 3, f'Expected ABI v3, got {abi}'
 init_rc = dll._ak_bootstrap_init()
-assert init_rc == 2, f'Expected _ak_bootstrap_init() == 2, got {init_rc}'
+assert init_rc == 3, f'Expected _ak_bootstrap_init() == 3, got {init_rc}'
 
 def wait_loaded(label: str, timeout: float = 5.0) -> None:
     end = time.monotonic() + timeout
@@ -148,11 +148,18 @@ def wait_log_marker(marker: str, timeout: float = 5.0) -> str:
     end = time.monotonic() + timeout
     while time.monotonic() < end:
         if log_path.exists():
-            text = log_path.read_text(encoding='utf-8', errors='replace')
+            try:
+                text = log_path.read_text(encoding='utf-8', errors='replace')
+            except PermissionError:
+                time.sleep(0.05)
+                continue
             if marker in text:
                 return text
         time.sleep(0.05)
-    tail = log_path.read_text(encoding='utf-8', errors='replace')[-500:] if log_path.exists() else '<missing>'
+    try:
+        tail = log_path.read_text(encoding='utf-8', errors='replace')[-500:] if log_path.exists() else '<missing>'
+    except OSError as exc:
+        tail = f'<unreadable: {exc}>'
     raise AssertionError(f'Timed out waiting for log marker {marker!r}; tail={tail!r}')
 
 wait_loaded('initial')

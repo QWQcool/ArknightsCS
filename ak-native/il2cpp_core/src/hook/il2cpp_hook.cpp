@@ -327,7 +327,7 @@ struct SavedPatch
     BYTE  orig[32];           // 原始字节（kLen <= 32，InstallDetour 已保证）
     bool  used;
 };
-static constexpr int kMaxSavedPatches = 64;
+static constexpr int kMaxSavedPatches = 128;
 SavedPatch g_saved[kMaxSavedPatches] = {};
 CRITICAL_SECTION g_savedLock;
 volatile LONG g_savedLockState = 0; // 0=uninit, 1=initing, 2=ready

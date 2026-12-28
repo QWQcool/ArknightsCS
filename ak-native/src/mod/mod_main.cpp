@@ -174,13 +174,22 @@ DWORD WINAPI ModWorkerThread(LPVOID)
     //    (works cleanly even in headless mode before GameAssembly.dll loads!)
     if (InterlockedCompareExchange(&g_stop, 0, 0))
         return 0;
-    ak::admin_client::Init(g_cfg.admin_url);
+    const bool adminSyncEnabled = (g_cfg.standalone_mode == 0 && g_cfg.enable_admin_sync != 0);
+    if (adminSyncEnabled)
+        ak::admin_client::Init(g_cfg.admin_url);
+    else
+        Log("[mod] standalone/offline client mode active: skipping :8444 admin_client, gm_store & director_store polling");
     ak::battle_trainer::Init(&g_cfg);
     ak::illust_fallback::InitConfig(&g_cfg);
+    if (!adminSyncEnabled)
+        ak::dps_meter::SetAutoUpload(false);
     if (InterlockedCompareExchange(&g_stop, 0, 0))
         return 0;
-    ak::gm_store::Init();
-    ak::director_store::Init();
+    if (adminSyncEnabled)
+    {
+        ak::gm_store::Init();
+        ak::director_store::Init();
+    }
 
     // 2. Wait for GameAssembly.dll
     SetStatusText("waiting for GameAssembly.dll");
@@ -256,8 +265,11 @@ DWORD WINAPI ModWorkerThread(LPVOID)
             ak::net_redirect::Init(&g_cfg);
             ak::illust_fallback::InstallHooks();
             ak::battle_trainer::OnIl2CppReady();
-            ak::story_injector::OnIl2CppReady();
-            ak::level_injector::OnIl2CppReady();
+            if (g_cfg.standalone_mode == 0)
+            {
+                ak::story_injector::OnIl2CppReady();
+                ak::level_injector::OnIl2CppReady();
+            }
 
             SetStatusText("ready");
             InterlockedExchange(&g_il2cppReady, 1);
@@ -426,7 +438,8 @@ int AkMod_Init(const AkBootApi *api)
 
 void AkMod_Tick(void)
 {
-    ak::gm_store::OnWorkerTick();
+    if (g_cfg.standalone_mode == 0 && g_cfg.enable_admin_sync != 0)
+        ak::gm_store::OnWorkerTick();
     ak::battle_trainer::OnWorkerTick();
     // In headless mode (enable_imgui=0), poll hotkeys from worker tick too
     if (g_apiValid && g_api.is_dx11_active && !g_api.is_dx11_active())

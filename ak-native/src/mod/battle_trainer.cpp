@@ -14,7 +14,9 @@
 #include <cmath>
 #include <cstring>
 #include <mutex>
+#include <string>
 #include <unordered_set>
+#include <vector>
 
 namespace ir = il2cpp::runtime;
 namespace ih = il2cpp::hook;
@@ -101,9 +103,12 @@ MethodInfo *g_miBcMarkAlwaysWin = nullptr;
 MethodInfo *g_miBcFinishGame = nullptr;
 MethodInfo *g_miBcSetTimeScale = nullptr;
 MethodInfo *g_miUmGetEnemies = nullptr;
+MethodInfo *g_miUmGetEnemyCnt = nullptr;
 MethodInfo *g_miUmGetCharacters = nullptr;
+MethodInfo *g_miBobjGetSide = nullptr;
 MethodInfo *g_miEntGetIsAlive = nullptr;
-MethodInfo *g_miEntSetHpDirectly = nullptr;
+MethodInfo *g_miEntSetHpInternal = nullptr;
+MethodInfo *g_miEntOnHpZero = nullptr;
 MethodInfo *g_miEntFinishMe = nullptr;
 MethodInfo *g_miCharGetSkill = nullptr;
 MethodInfo *g_miCharIsInSkill = nullptr;
@@ -117,58 +122,73 @@ MethodInfo *g_miTsGetOwner = nullptr;
 
 // Original detour trampolines (all carry trailing const MethodInfo*)
 using BcFixedUpdateFn     = void (*)(Il2CppObject *self, const MethodInfo *method);
-using BcDoFinishGameFn    = void (*)(Il2CppObject *self, uintptr_t a1, uintptr_t a2, const MethodInfo *method);
+using BcUpdateFn          = void (*)(Il2CppObject *self, const MethodInfo *method);
+using BcDoFinishGameFn    = void (*)(Il2CppObject *self, int32_t result, uint8_t silent, const MethodInfo *method);
 using BcOnUnitBornFn      = void (*)(Il2CppObject *self, Il2CppObject *unit, const MethodInfo *method);
-using BcGetAvailCntFn     = int32_t (*)(Il2CppObject *self, uintptr_t side, const MethodInfo *method);
+using BcGetAvailCntFn     = int32_t (*)(Il2CppObject *self, int32_t side, const MethodInfo *method);
 using BcSetTimeScaleFn    = void (*)(Il2CppObject *self, float scale, const MethodInfo *method);
 using BcBool0Fn           = bool (*)(Il2CppObject *self, const MethodInfo *method);
-using CostIsEnoughFn      = bool (*)(Il2CppObject *self, uintptr_t side, uintptr_t cost, const MethodInfo *method);
+using CostIsEnoughFn      = bool (*)(Il2CppObject *self, int32_t costToConsume, int32_t side, const MethodInfo *method);
 using CardGetIntFn        = int32_t (*)(Il2CppObject *self, const MethodInfo *method);
 using CardGetBoolFn       = bool (*)(Il2CppObject *self, const MethodInfo *method);
 using CardGetFpFn         = int64_t (*)(Il2CppObject *self, const MethodInfo *method);
 using TileCheck2Fn        = bool (*)(Il2CppObject *self, uintptr_t a1, uintptr_t a2, const MethodInfo *method);
 using TileCheck1Fn        = bool (*)(Il2CppObject *self, uintptr_t a1, const MethodInfo *method);
-using SkillReduceSpFn     = void (*)(Il2CppObject *self, uintptr_t delta, const MethodInfo *method);
+using SkillReduceSpFn     = bool (*)(Il2CppObject *self, int32_t delta, const MethodInfo *method);
 using SkillIsAutoFn       = bool (*)(Il2CppObject *self, uintptr_t a1, const MethodInfo *method);
-using LimitConsumeFn      = void (*)(Il2CppObject *self, uintptr_t a1, uintptr_t a2, const MethodInfo *method);
-using EntApplyModFn       = void (*)(Il2CppObject *self, Il2CppObject *mod, uintptr_t a2, const MethodInfo *method);
+using LimitConsumeFn      = void (*)(Il2CppObject *self, int32_t count, uint8_t triggerConsumeEvt, const MethodInfo *method);
+using EntApplyModFn       = bool (*)(Il2CppObject *self, void *mod, uint8_t force, const MethodInfo *method);
 using FogMarkNotInViewFn  = void (*)(Il2CppObject *self, uintptr_t a1, const MethodInfo *method);
+using LimitMaxNumFn       = int32_t (*)(int32_t maxNum, int32_t blockNum, uint8_t allowZeroBlockCntLimit, const MethodInfo *method);
 
-void *g_origBcFixedUpdateRaw     = nullptr;
-void *g_origBcDoFinishRaw        = nullptr;
-void *g_origBcOnUnitBornRaw      = nullptr;
-void *g_origBcGetAvailCntRaw     = nullptr;
-void *g_origBcSetTimeScaleRaw    = nullptr;
-void *g_origBcDisableDragRaw     = nullptr;
+void *g_origBcFixedUpdateRaw       = nullptr;
+void *g_origBcUpdateRaw            = nullptr;
+void *g_origBcDoFinishRaw          = nullptr;
+void *g_origBcOnUnitBornRaw        = nullptr;
+void *g_origBcGetAvailCntRaw       = nullptr;
+void *g_origBcSetTimeScaleRaw      = nullptr;
+void *g_origBcDisableDragRaw       = nullptr;
 void *g_origBcDisableDragForcedRaw = nullptr;
-void *g_origCostIsEnoughRaw      = nullptr;
-void *g_origCardGetCostRaw       = nullptr;
-void *g_origCardDontOccupyRaw    = nullptr;
-void *g_origCardDontOccupyMaxRaw = nullptr;
-void *g_origCardRespawnRemRaw    = nullptr;
-void *g_origCardRespawnValidRaw  = nullptr;
-void *g_origCardIsAvailRaw       = nullptr;
-void *g_origCardIsMaxDeployedRaw = nullptr;
-void *g_origTokIsMaxDeployedRaw  = nullptr;
-void *g_origTokMaxDeployRaw      = nullptr;
-void *g_origTokMaxStackRaw       = nullptr;
-void *g_origTileCheckBuildRaw    = nullptr;
-void *g_origTileCheckExtraRaw    = nullptr;
-void *g_origSkillSpEnoughRaw     = nullptr;
-void *g_origSkillNoSpRaw         = nullptr;
-void *g_origSkillSpZeroRaw       = nullptr;
-void *g_origSkillReduceSpRaw     = nullptr;
-void *g_origSkillIsAutoRaw       = nullptr;
-void *g_origCharWithdrawableRaw  = nullptr;
-void *g_origCharManualWithdrawRaw = nullptr;
-void *g_origLimitConsumeRaw      = nullptr;
-void *g_origEntApplyModRaw       = nullptr;
-void *g_origEntIsHealFreeRaw     = nullptr;
-void *g_origEntCanRecoverHpRaw   = nullptr;
-void *g_origTsIgnoreRangeRaw     = nullptr;
-void *g_origTsIgnoreLayerRaw     = nullptr;
-void *g_origTsIgnoreCamoRaw      = nullptr;
-void *g_origFogMarkNotInViewRaw  = nullptr;
+void *g_origCostIsEnoughRaw        = nullptr;
+void *g_origCardGetCostRaw         = nullptr;
+void *g_origTokGetCostRaw          = nullptr;
+void *g_origCardDontOccupyRaw      = nullptr;
+void *g_origCardDontOccupyMaxRaw   = nullptr;
+void *g_origCardRespawnRemRaw      = nullptr;
+void *g_origCardRespawnValidRaw    = nullptr;
+void *g_origCardGetStateRaw        = nullptr;
+void *g_origCardIsAvailRaw         = nullptr;
+void *g_origCardIsMaxDeployedRaw   = nullptr;
+void *g_origCardRemCntRaw          = nullptr;
+void *g_origTokIsMaxDeployedRaw    = nullptr;
+void *g_origTokReadyToSpawnRaw     = nullptr;
+void *g_origTokCardPolicyRaw       = nullptr;
+void *g_origTileBuildableTypeRaw   = nullptr;
+void *g_origTileCheckBuildRaw      = nullptr;
+void *g_origTileCheckExtraRaw      = nullptr;
+void *g_origEntGetSpRaw            = nullptr;
+void *g_origSkillSpEnoughRaw       = nullptr;
+void *g_origSkillNoSpRaw           = nullptr;
+void *g_origSkillSpZeroRaw         = nullptr;
+void *g_origSkillAvailCntRaw       = nullptr;
+void *g_origSkillIsUsedUpRaw       = nullptr;
+void *g_origSkillReduceSpRaw       = nullptr;
+void *g_origSkillIsAutoRaw         = nullptr;
+void *g_origCharWithdrawableRaw    = nullptr;
+void *g_origCharManualWithdrawRaw  = nullptr;
+void *g_origTrapWithdrawableRaw    = nullptr;
+void *g_origLimitConsumeRaw        = nullptr;
+void *g_origCounterMaxCntRaw       = nullptr;
+void *g_origEntApplyModRaw         = nullptr;
+void *g_origEntIsHealFreeRaw       = nullptr;
+void *g_origEntCanRecoverHpRaw     = nullptr;
+void *g_origTsIgnoreRangeRaw       = nullptr;
+void *g_origTsIgnoreLayerRaw       = nullptr;
+void *g_origTsIgnoreCamoRaw        = nullptr;
+void *g_origAdvSelTargetMotionRaw  = nullptr;
+void *g_origAdvSelMaxTargetRaw     = nullptr;
+void *g_origLimitMaxNumRaw         = nullptr;
+void *g_origFogMarkNotInViewRaw    = nullptr;
 
 void SyncFastFromStateLocked()
 {
@@ -256,12 +276,35 @@ bool IsInstanceOf(Il2CppObject *obj, Il2CppClass *baseCls)
     return objCls && api.il2cpp_class_is_assignable_from(baseCls, objCls);
 }
 
+Il2CppObject *InvokeVirtualChecked(MethodInfo *mi, Il2CppObject *obj, void **params)
+{
+    if (!mi || !obj)
+        return nullptr;
+    Il2CppApi &api = ir::Api();
+    MethodInfo *target = mi;
+    if (api.il2cpp_object_get_virtual_method)
+    {
+        if (MethodInfo *virt = api.il2cpp_object_get_virtual_method(obj, mi))
+            target = virt;
+    }
+    return InvokeChecked(target, obj, params);
+}
+
+bool IsEntityAlly(Il2CppObject *ent)
+{
+    if (!g_metaReady.load(std::memory_order_acquire) || !ent)
+        return false;
+    if (g_miBobjGetSide)
+        return UnboxInt32(InvokeVirtualChecked(g_miBobjGetSide, ent, nullptr), 0) == 1; // SideType.ALLY
+    return IsInstanceOf(ent, g_clsCharacter);
+}
+
 bool IsTargetSelectorPlayerOwned(Il2CppObject *ts)
 {
-    if (!g_metaReady.load(std::memory_order_acquire) || !ts || !g_miTsGetOwner || !g_clsCharacter)
+    if (!g_metaReady.load(std::memory_order_acquire) || !ts || !g_miTsGetOwner)
         return false;
     Il2CppObject *owner = InvokeChecked(g_miTsGetOwner, ts, nullptr);
-    return IsInstanceOf(owner, g_clsCharacter);
+    return IsEntityAlly(owner);
 }
 
 int64_t FloatToFp(float v)
@@ -334,52 +377,192 @@ Il2CppClass *FindNestedClass(Il2CppClass *parentCls, const char *nestedName)
     return nullptr;
 }
 
-// Helper to iterate C# List<T> via reflection (get_Count / get_Item)
-void ForEachListItem(Il2CppObject *listObj, void (*cb)(Il2CppObject *item))
+MethodInfo *FindConcreteMethodInHierarchy(Il2CppClass *klass, const char *name, int argc)
 {
-    if (!listObj || !cb || !ir::Api().il2cpp_object_get_class)
-        return;
-    Il2CppClass *listCls = ir::Api().il2cpp_object_get_class(listObj);
-    if (!listCls) return;
-    MethodInfo *miCount = FindConcreteMethod(listCls, "get_Count", 0);
-    MethodInfo *miItem = FindConcreteMethod(listCls, "get_Item", 1);
-    if (!miCount || !miItem) return;
-
-    int32_t count = UnboxInt32(InvokeChecked(miCount, listObj, nullptr), 0);
-    // Snapshot backward so removing/finishing units during iteration stays safe
-    for (int32_t i = count - 1; i >= 0; --i)
+    Il2CppApi &api = ir::Api();
+    for (Il2CppClass *c = klass; c; c = api.il2cpp_class_get_parent ? api.il2cpp_class_get_parent(c) : nullptr)
     {
-        int32_t idx = i;
-        void *params[1] = { &idx };
-        Il2CppObject *item = InvokeChecked(miItem, listObj, params);
-        if (item) cb(item);
+        if (MethodInfo *mi = FindConcreteMethod(c, name, argc))
+            return mi;
     }
+    return nullptr;
 }
 
-void KillEnemyItem(Il2CppObject *enemyObj)
+FieldInfo *FindFieldInHierarchy(Il2CppClass *klass, const char *name)
 {
-    if (!enemyObj || !g_miEntGetIsAlive) return;
-    if (!UnboxBool(InvokeChecked(g_miEntGetIsAlive, enemyObj, nullptr), false))
+    if (!klass || !name) return nullptr;
+    Il2CppApi &api = ir::Api();
+    if (!api.il2cpp_class_get_field_from_name)
+        return nullptr;
+    for (Il2CppClass *c = klass; c; c = api.il2cpp_class_get_parent ? api.il2cpp_class_get_parent(c) : nullptr)
+    {
+        if (FieldInfo *fi = api.il2cpp_class_get_field_from_name(c, name))
+            return fi;
+    }
+    return nullptr;
+}
+
+// Snapshot items from List<T>, DoubleBufferedList<T>, ListSet<T>, ListEnumerable<T>, or IEnumerable
+void SnapshotListItems(Il2CppObject *listObj, std::vector<Il2CppObject *> &out, std::string *diagOut)
+{
+    out.clear();
+    if (!listObj)
+    {
+        if (diagOut) *diagOut = "null";
         return;
-    if (g_miEntSetHpDirectly)
+    }
+    Il2CppApi &api = ir::Api();
+    if (!api.il2cpp_object_get_class)
+    {
+        if (diagOut) *diagOut = "no_api";
+        return;
+    }
+
+    Il2CppObject *curObj = listObj;
+    Il2CppClass *curCls = api.il2cpp_object_get_class(curObj);
+    if (!curCls)
+    {
+        if (diagOut) *diagOut = "null_cls";
+        return;
+    }
+
+    std::string origName = ir::ClassFullName(curCls);
+    bool isValType = api.il2cpp_class_is_valuetype ? api.il2cpp_class_is_valuetype(curCls) : false;
+
+    static const char *kInnerFields[] = { "m_internalList", "m_items", "m_list", "list" };
+    for (int hop = 0; hop < 2 && curObj && curCls; ++hop)
+    {
+        Il2CppObject *inner = nullptr;
+        if (api.il2cpp_field_get_value)
+        {
+            for (const char *fname : kInnerFields)
+            {
+                if (FieldInfo *fi = FindFieldInHierarchy(curCls, fname))
+                {
+                    Il2CppObject *cand = nullptr;
+                    api.il2cpp_field_get_value(curObj, fi, &cand);
+                    if (cand && cand != curObj)
+                    {
+                        inner = cand;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!inner)
+        {
+            if (MethodInfo *miInner = FindConcreteMethodInHierarchy(curCls, "GetInternalList", 0))
+            {
+                void *target = (isValType && api.il2cpp_object_unbox) ? api.il2cpp_object_unbox(curObj) : (void *)curObj;
+                Il2CppObject *cand = InvokeChecked(miInner, target, nullptr);
+                if (cand && cand != curObj)
+                    inner = cand;
+            }
+        }
+        if (!inner)
+            break;
+        curObj = inner;
+        curCls = api.il2cpp_object_get_class(curObj);
+        isValType = (curCls && api.il2cpp_class_is_valuetype) ? api.il2cpp_class_is_valuetype(curCls) : false;
+    }
+
+    std::string curName = curCls ? ir::ClassFullName(curCls) : "null_cls";
+    if (!curObj || !curCls)
+    {
+        if (diagOut) *diagOut = origName + " -> " + curName + " (unwrap_null)";
+        return;
+    }
+
+    void *target = (isValType && api.il2cpp_object_unbox) ? api.il2cpp_object_unbox(curObj) : (void *)curObj;
+
+    // Path A: indexable (get_Count / get_count + get_Item)
+    MethodInfo *miCount = FindConcreteMethodInHierarchy(curCls, "get_Count", 0);
+    if (!miCount) miCount = FindConcreteMethodInHierarchy(curCls, "get_count", 0);
+    MethodInfo *miItem = FindConcreteMethodInHierarchy(curCls, "get_Item", 1);
+    if (miCount && miItem)
+    {
+        int32_t count = std::clamp(UnboxInt32(InvokeChecked(miCount, target, nullptr), 0), 0, 4096);
+        out.reserve((size_t)count);
+        for (int32_t i = 0; i < count; ++i)
+        {
+            int32_t idx = i;
+            void *params[1] = { &idx };
+            if (Il2CppObject *item = InvokeChecked(miItem, target, params))
+                out.push_back(item);
+        }
+        if (diagOut)
+            *diagOut = origName + " -> " + curName + " (index,vt=" + std::to_string((int)isValType) + ")";
+        return;
+    }
+
+    // Path B: enumerator fallback
+    MethodInfo *miGetEnum = FindConcreteMethodInHierarchy(curCls, "GetEnumerator", 0);
+    if (!miGetEnum)
+        miGetEnum = FindConcreteMethodInHierarchy(curCls, "System.Collections.IEnumerable.GetEnumerator", 0);
+    if (miGetEnum)
+    {
+        if (Il2CppObject *en = InvokeChecked(miGetEnum, target, nullptr))
+        {
+            Il2CppClass *enCls = api.il2cpp_object_get_class(en);
+            bool enValType = (enCls && api.il2cpp_class_is_valuetype) ? api.il2cpp_class_is_valuetype(enCls) : false;
+            void *enTarget = (enValType && api.il2cpp_object_unbox) ? api.il2cpp_object_unbox(en) : (void *)en;
+            MethodInfo *miMoveNext = enCls ? FindConcreteMethodInHierarchy(enCls, "MoveNext", 0) : nullptr;
+            MethodInfo *miCurrent = enCls ? FindConcreteMethodInHierarchy(enCls, "get_Current", 0) : nullptr;
+            MethodInfo *miDispose = enCls ? FindConcreteMethodInHierarchy(enCls, "Dispose", 0) : nullptr;
+            if (miMoveNext && miCurrent)
+            {
+                for (int step = 0; step < 4096; ++step)
+                {
+                    if (!UnboxBool(InvokeChecked(miMoveNext, enTarget, nullptr), false))
+                        break;
+                    if (Il2CppObject *item = InvokeChecked(miCurrent, enTarget, nullptr))
+                        out.push_back(item);
+                }
+            }
+            if (miDispose)
+                InvokeChecked(miDispose, enTarget, nullptr);
+            if (diagOut)
+                *diagOut = origName + " -> " + curName + " (enum,vt=" + std::to_string((int)isValType) + ")";
+            return;
+        }
+    }
+
+    if (diagOut)
+        *diagOut = origName + " -> " + curName + " (unresolved,vt=" + std::to_string((int)isValType) + ")";
+}
+
+bool KillEnemyItem(Il2CppObject *enemyObj)
+{
+    if (!enemyObj || !g_miEntGetIsAlive) return false;
+    if (!UnboxBool(InvokeVirtualChecked(g_miEntGetIsAlive, enemyObj, nullptr), false))
+        return false;
+
+    uint8_t bTrue = 1, bFalse = 0;
+    if (g_miEntSetHpInternal)
     {
         int64_t zeroFp = 0;
-        void *p[1] = { &zeroFp };
-        InvokeChecked(g_miEntSetHpDirectly, enemyObj, p);
+        void *p[4] = { &zeroFp, &bTrue, &bFalse, &bTrue };
+        InvokeVirtualChecked(g_miEntSetHpInternal, enemyObj, p);
     }
-    if (g_miEntFinishMe)
+    if (UnboxBool(InvokeVirtualChecked(g_miEntGetIsAlive, enemyObj, nullptr), false) && g_miEntOnHpZero)
     {
-        int32_t reason = 1; // KILLED
-        void *p[1] = { &reason };
-        InvokeChecked(g_miEntFinishMe, enemyObj, p);
+        void *p[2] = { &bFalse, &bTrue };
+        InvokeVirtualChecked(g_miEntOnHpZero, enemyObj, p);
     }
+    if (UnboxBool(InvokeVirtualChecked(g_miEntGetIsAlive, enemyObj, nullptr), false) && g_miEntFinishMe)
+    {
+        int32_t reason = 2; // Entity.FinishReason.HP_ZERO = 2
+        void *p[1] = { &reason };
+        InvokeVirtualChecked(g_miEntFinishMe, enemyObj, p);
+    }
+    return true;
 }
 
 void TriggerCharSkillItem(Il2CppObject *charObj)
 {
     if (!charObj || !g_miCharGetSkill || !g_miCharTriggerAutoSkill)
         return;
-    if (g_miEntGetIsAlive && !UnboxBool(InvokeChecked(g_miEntGetIsAlive, charObj, nullptr), false))
+    if (g_miEntGetIsAlive && !UnboxBool(InvokeVirtualChecked(g_miEntGetIsAlive, charObj, nullptr), false))
         return;
     if (g_miCharIsInSkill && UnboxBool(InvokeChecked(g_miCharIsInSkill, charObj, nullptr), false))
         return;
@@ -394,6 +577,15 @@ void ExecutePendingCommandsOnBattleThread(Il2CppObject *bc)
 {
     if (!bc) return;
 
+    if (g_miBcGetIsFinished && UnboxBool(InvokeChecked(g_miBcGetIsFinished, bc, nullptr), false))
+    {
+        g_pendingKillAll.store(false, std::memory_order_release);
+        g_pendingWinBattle.store(false, std::memory_order_release);
+        if (g_battleCtrl.load(std::memory_order_relaxed) == bc)
+            g_battleCtrl.store(nullptr, std::memory_order_release);
+        return;
+    }
+
     if (g_pendingKillAll.exchange(false, std::memory_order_acq_rel))
     {
         if (g_miBcGetUnitMgr && g_miUmGetEnemies)
@@ -402,14 +594,29 @@ void ExecutePendingCommandsOnBattleThread(Il2CppObject *bc)
             if (um)
             {
                 Il2CppObject *enemies = InvokeChecked(g_miUmGetEnemies, um, nullptr);
-                ForEachListItem(enemies, KillEnemyItem);
-                Log("[battle_trainer] kill_all_enemies executed");
+                std::vector<Il2CppObject *> items;
+                std::string diag;
+                SnapshotListItems(enemies, items, &diag);
+                int killed = 0;
+                for (auto it = items.rbegin(); it != items.rend(); ++it)
+                {
+                    if (KillEnemyItem(*it))
+                        ++killed;
+                }
+                int32_t enemyCnt = g_miUmGetEnemyCnt
+                                       ? UnboxInt32(InvokeChecked(g_miUmGetEnemyCnt, um, nullptr), -1)
+                                       : -1;
+                Log("[battle_trainer] kill_all_enemies: %s snapshot=%zu enemyCnt=%d killed=%d",
+                    diag.c_str(), items.size(), enemyCnt, killed);
             }
         }
     }
 
     if (g_pendingWinBattle.exchange(false, std::memory_order_acq_rel))
     {
+        bool isPaused = g_miBcGetIsPaused
+                            ? UnboxBool(InvokeChecked(g_miBcGetIsPaused, bc, nullptr), false)
+                            : false;
         if (g_miBcMarkAlwaysWin)
         {
             uint8_t yes = 1;
@@ -418,11 +625,16 @@ void ExecutePendingCommandsOnBattleThread(Il2CppObject *bc)
         }
         if (g_miBcFinishGame)
         {
-            uint8_t win = 1;
-            int32_t z1 = 0, z2 = 0;
-            void *p[3] = { &win, &z1, &z2 };
+            int32_t winResult = 1; // BattleController.GameResult.WIN = 1
+            uint8_t silent = 0;
+            void *p[3] = { &winResult, &silent, nullptr }; // nullptr System.Action callback
             InvokeChecked(g_miBcFinishGame, bc, p);
-            Log("[battle_trainer] win_battle executed");
+            Log("[battle_trainer] win_battle executed (isPaused=%d)", (int)isPaused);
+        }
+        if (g_miBcGetIsFinished && UnboxBool(InvokeChecked(g_miBcGetIsFinished, bc, nullptr), false))
+        {
+            if (g_battleCtrl.load(std::memory_order_relaxed) == bc)
+                g_battleCtrl.store(nullptr, std::memory_order_release);
         }
     }
 }
@@ -460,6 +672,7 @@ void DetourBcFixedUpdate(Il2CppObject *self, const MethodInfo *method)
 
     g_battleCtrl.store(self, std::memory_order_release);
     ak::dps_meter::OnBattleTick(self);
+    if (orig) orig(self, method);
     if (g_fast.enabled.load(std::memory_order_relaxed) && self)
     {
         ExecutePendingCommandsOnBattleThread(self);
@@ -472,15 +685,54 @@ void DetourBcFixedUpdate(Il2CppObject *self, const MethodInfo *method)
                 if (um)
                 {
                     Il2CppObject *chars = InvokeChecked(g_miUmGetCharacters, um, nullptr);
-                    ForEachListItem(chars, TriggerCharSkillItem);
+                    std::vector<Il2CppObject *> items;
+                    SnapshotListItems(chars, items, nullptr);
+                    for (auto it = items.rbegin(); it != items.rend(); ++it)
+                        TriggerCharSkillItem(*it);
                 }
             }
         }
     }
-    if (orig) orig(self, method);
 }
 
-void DetourBcDoFinishGame(Il2CppObject *self, uintptr_t a1, uintptr_t a2, const MethodInfo *method)
+void DetourBcUpdate(Il2CppObject *self, const MethodInfo *method)
+{
+    DetourScope scope(g_inFlightDetours);
+    BcUpdateFn orig = LoadTramp<BcUpdateFn>(g_origBcUpdateRaw);
+    if (!g_metaReady.load(std::memory_order_acquire))
+    {
+        if (orig) orig(self, method);
+        return;
+    }
+    bool isFinished = false;
+    if (self && g_miBcGetIsFinished)
+        isFinished = UnboxBool(InvokeChecked(g_miBcGetIsFinished, self, nullptr), false);
+
+    if (isFinished)
+    {
+        if (g_battleCtrl.load(std::memory_order_relaxed) == self)
+        {
+            ak::dps_meter::OnBattleEnd(false);
+            ak::op_mods::OnBattleEnd();
+            g_battleCtrl.store(nullptr, std::memory_order_release);
+            g_pendingKillAll.store(false, std::memory_order_release);
+            g_pendingWinBattle.store(false, std::memory_order_release);
+        }
+        if (orig) orig(self, method);
+        return;
+    }
+
+    g_battleCtrl.store(self, std::memory_order_release);
+    if (orig) orig(self, method);
+    if (g_fast.enabled.load(std::memory_order_relaxed) && self &&
+        (g_pendingKillAll.load(std::memory_order_relaxed) ||
+         g_pendingWinBattle.load(std::memory_order_relaxed)))
+    {
+        ExecutePendingCommandsOnBattleThread(self);
+    }
+}
+
+void DetourBcDoFinishGame(Il2CppObject *self, int32_t result, uint8_t silent, const MethodInfo *method)
 {
     DetourScope scope(g_inFlightDetours);
     if (g_battleCtrl.load(std::memory_order_relaxed) == self)
@@ -492,7 +744,7 @@ void DetourBcDoFinishGame(Il2CppObject *self, uintptr_t a1, uintptr_t a2, const 
         g_pendingWinBattle.store(false, std::memory_order_release);
     }
     if (auto orig = LoadTramp<BcDoFinishGameFn>(g_origBcDoFinishRaw))
-        orig(self, a1, a2, method);
+        orig(self, result, silent, method);
 }
 
 void DetourBcOnUnitBorn(Il2CppObject *self, Il2CppObject *unit, const MethodInfo *method)
@@ -503,7 +755,7 @@ void DetourBcOnUnitBorn(Il2CppObject *self, Il2CppObject *unit, const MethodInfo
     ak::op_mods::OnUnitBorn(unit);
 }
 
-int32_t DetourBcGetAvailCnt(Il2CppObject *self, uintptr_t side, const MethodInfo *method)
+int32_t DetourBcGetAvailCnt(Il2CppObject *self, int32_t side, const MethodInfo *method)
 {
     DetourScope scope(g_inFlightDetours);
     if (g_fast.enabled.load(std::memory_order_relaxed) && g_fast.zero_deploy_cnt.load(std::memory_order_relaxed))
@@ -543,13 +795,13 @@ bool DetourBcDisableDragForced(Il2CppObject *self, const MethodInfo *method)
     return orig ? orig(self, method) : false;
 }
 
-bool DetourCostIsEnough(Il2CppObject *self, uintptr_t side, uintptr_t cost, const MethodInfo *method)
+bool DetourCostIsEnough(Il2CppObject *self, int32_t costToConsume, int32_t side, const MethodInfo *method)
 {
     DetourScope scope(g_inFlightDetours);
     if (g_fast.enabled.load(std::memory_order_relaxed) && g_fast.zero_cost.load(std::memory_order_relaxed))
         return true;
     auto orig = LoadTramp<CostIsEnoughFn>(g_origCostIsEnoughRaw);
-    return orig ? orig(self, side, cost, method) : false;
+    return orig ? orig(self, costToConsume, side, method) : false;
 }
 
 int32_t DetourCardGetCost(Il2CppObject *self, const MethodInfo *method)
@@ -558,6 +810,15 @@ int32_t DetourCardGetCost(Il2CppObject *self, const MethodInfo *method)
     if (g_fast.enabled.load(std::memory_order_relaxed) && g_fast.zero_cost.load(std::memory_order_relaxed))
         return 0;
     auto orig = LoadTramp<CardGetIntFn>(g_origCardGetCostRaw);
+    return orig ? ak::op_mods::AdjustCardCost(self, orig(self, method)) : 0;
+}
+
+int32_t DetourTokGetCost(Il2CppObject *self, const MethodInfo *method)
+{
+    DetourScope scope(g_inFlightDetours);
+    if (g_fast.enabled.load(std::memory_order_relaxed) && g_fast.zero_cost.load(std::memory_order_relaxed))
+        return 0;
+    auto orig = LoadTramp<CardGetIntFn>(g_origTokGetCostRaw);
     return orig ? ak::op_mods::AdjustCardCost(self, orig(self, method)) : 0;
 }
 
@@ -597,6 +858,17 @@ bool DetourCardRespawnValid(Il2CppObject *self, const MethodInfo *method)
     return orig ? orig(self, method) : false;
 }
 
+int32_t DetourCardGetState(Il2CppObject *self, const MethodInfo *method)
+{
+    DetourScope scope(g_inFlightDetours);
+    auto orig = LoadTramp<CardGetIntFn>(g_origCardGetStateRaw);
+    int32_t st = orig ? orig(self, method) : 0;
+    if (g_fast.enabled.load(std::memory_order_relaxed) && g_fast.zero_cooldown.load(std::memory_order_relaxed) &&
+        st == 3 /* Card.State.RESPAWNING */)
+        return 1; // Card.State.READY
+    return st;
+}
+
 bool DetourCardIsAvail(Il2CppObject *self, const MethodInfo *method)
 {
     DetourScope scope(g_inFlightDetours);
@@ -615,6 +887,15 @@ bool DetourCardIsMaxDeployed(Il2CppObject *self, const MethodInfo *method)
     return orig ? orig(self, method) : false;
 }
 
+int32_t DetourCardRemCnt(Il2CppObject *self, const MethodInfo *method)
+{
+    DetourScope scope(g_inFlightDetours);
+    if (g_fast.enabled.load(std::memory_order_relaxed) && g_fast.unlimited_token.load(std::memory_order_relaxed))
+        return 999;
+    auto orig = LoadTramp<CardGetIntFn>(g_origCardRemCntRaw);
+    return orig ? orig(self, method) : 0;
+}
+
 bool DetourTokIsMaxDeployed(Il2CppObject *self, const MethodInfo *method)
 {
     DetourScope scope(g_inFlightDetours);
@@ -624,21 +905,30 @@ bool DetourTokIsMaxDeployed(Il2CppObject *self, const MethodInfo *method)
     return orig ? orig(self, method) : false;
 }
 
-int32_t DetourTokMaxDeploy(Il2CppObject *self, const MethodInfo *method)
+bool DetourTokReadyToSpawn(Il2CppObject *self, const MethodInfo *method)
 {
     DetourScope scope(g_inFlightDetours);
     if (g_fast.enabled.load(std::memory_order_relaxed) && g_fast.unlimited_token.load(std::memory_order_relaxed))
-        return 99;
-    auto orig = LoadTramp<CardGetIntFn>(g_origTokMaxDeployRaw);
+        return true;
+    auto orig = LoadTramp<CardGetBoolFn>(g_origTokReadyToSpawnRaw);
+    return orig ? orig(self, method) : false;
+}
+
+int32_t DetourTokCardPolicy(Il2CppObject *self, const MethodInfo *method)
+{
+    DetourScope scope(g_inFlightDetours);
+    if (g_fast.enabled.load(std::memory_order_relaxed) && g_fast.unlimited_token.load(std::memory_order_relaxed))
+        return 2; // Card.CardPolicy.QUEUED
+    auto orig = LoadTramp<CardGetIntFn>(g_origTokCardPolicyRaw);
     return orig ? orig(self, method) : 0;
 }
 
-int32_t DetourTokMaxStack(Il2CppObject *self, const MethodInfo *method)
+int32_t DetourTileBuildableType(Il2CppObject *self, const MethodInfo *method)
 {
     DetourScope scope(g_inFlightDetours);
-    if (g_fast.enabled.load(std::memory_order_relaxed) && g_fast.unlimited_token.load(std::memory_order_relaxed))
-        return 99;
-    auto orig = LoadTramp<CardGetIntFn>(g_origTokMaxStackRaw);
+    if (g_fast.enabled.load(std::memory_order_relaxed) && g_fast.deploy_everywhere.load(std::memory_order_relaxed))
+        return 3; // BuildableType.ALL
+    auto orig = LoadTramp<CardGetIntFn>(g_origTileBuildableTypeRaw);
     return orig ? orig(self, method) : 0;
 }
 
@@ -658,6 +948,16 @@ bool DetourTileCheckExtra(Il2CppObject *self, uintptr_t a1, const MethodInfo *me
         return true;
     auto orig = LoadTramp<TileCheck1Fn>(g_origTileCheckExtraRaw);
     return orig ? orig(self, a1, method) : false;
+}
+
+int64_t DetourEntGetSp(Il2CppObject *self, const MethodInfo *method)
+{
+    DetourScope scope(g_inFlightDetours);
+    if (g_fast.enabled.load(std::memory_order_relaxed) && g_fast.no_sp.load(std::memory_order_relaxed) &&
+        IsEntityAlly(self))
+        return FloatToFp(99999.0f);
+    auto orig = LoadTramp<CardGetFpFn>(g_origEntGetSpRaw);
+    return orig ? orig(self, method) : 0;
 }
 
 bool DetourSkillSpEnough(Il2CppObject *self, const MethodInfo *method)
@@ -687,13 +987,31 @@ bool DetourSkillSpZero(Il2CppObject *self, const MethodInfo *method)
     return orig ? orig(self, method) : false;
 }
 
-void DetourSkillReduceSp(Il2CppObject *self, uintptr_t delta, const MethodInfo *method)
+int32_t DetourSkillAvailCnt(Il2CppObject *self, const MethodInfo *method)
 {
     DetourScope scope(g_inFlightDetours);
     if (g_fast.enabled.load(std::memory_order_relaxed) && g_fast.no_sp.load(std::memory_order_relaxed))
-        return;
-    if (auto orig = LoadTramp<SkillReduceSpFn>(g_origSkillReduceSpRaw))
-        orig(self, delta, method);
+        return 9;
+    auto orig = LoadTramp<CardGetIntFn>(g_origSkillAvailCntRaw);
+    return orig ? orig(self, method) : 0;
+}
+
+bool DetourSkillIsUsedUp(Il2CppObject *self, const MethodInfo *method)
+{
+    DetourScope scope(g_inFlightDetours);
+    if (g_fast.enabled.load(std::memory_order_relaxed) && g_fast.no_sp.load(std::memory_order_relaxed))
+        return false;
+    auto orig = LoadTramp<BcBool0Fn>(g_origSkillIsUsedUpRaw);
+    return orig ? orig(self, method) : false;
+}
+
+bool DetourSkillReduceSp(Il2CppObject *self, int32_t delta, const MethodInfo *method)
+{
+    DetourScope scope(g_inFlightDetours);
+    if (g_fast.enabled.load(std::memory_order_relaxed) && g_fast.no_sp.load(std::memory_order_relaxed))
+        return false;
+    auto orig = LoadTramp<SkillReduceSpFn>(g_origSkillReduceSpRaw);
+    return orig ? orig(self, delta, method) : false;
 }
 
 bool DetourSkillIsAuto(Il2CppObject *self, uintptr_t a1, const MethodInfo *method)
@@ -723,16 +1041,34 @@ bool DetourCharManualWithdraw(Il2CppObject *self, const MethodInfo *method)
     return orig ? orig(self, method) : false;
 }
 
-void DetourLimitConsume(Il2CppObject *self, uintptr_t a1, uintptr_t a2, const MethodInfo *method)
+bool DetourTrapWithdrawable(Il2CppObject *self, const MethodInfo *method)
+{
+    DetourScope scope(g_inFlightDetours);
+    if (g_fast.enabled.load(std::memory_order_relaxed) && g_fast.withdraw_everything.load(std::memory_order_relaxed))
+        return true;
+    auto orig = LoadTramp<BcBool0Fn>(g_origTrapWithdrawableRaw);
+    return orig ? orig(self, method) : false;
+}
+
+void DetourLimitConsume(Il2CppObject *self, int32_t count, uint8_t triggerConsumeEvt, const MethodInfo *method)
 {
     DetourScope scope(g_inFlightDetours);
     if (g_fast.enabled.load(std::memory_order_relaxed) && g_fast.unlimited_ammo.load(std::memory_order_relaxed))
         return;
     if (auto orig = LoadTramp<LimitConsumeFn>(g_origLimitConsumeRaw))
-        orig(self, a1, a2, method);
+        orig(self, count, triggerConsumeEvt, method);
 }
 
-void DetourEntApplyMod(Il2CppObject *self, Il2CppObject *mod, uintptr_t a2, const MethodInfo *method)
+int32_t DetourCounterMaxCnt(Il2CppObject *self, const MethodInfo *method)
+{
+    DetourScope scope(g_inFlightDetours);
+    if (g_fast.enabled.load(std::memory_order_relaxed) && g_fast.unlimited_ammo.load(std::memory_order_relaxed))
+        return 99999;
+    auto orig = LoadTramp<CardGetIntFn>(g_origCounterMaxCntRaw);
+    return orig ? orig(self, method) : 0;
+}
+
+bool DetourEntApplyMod(Il2CppObject *self, void *mod, uint8_t force, const MethodInfo *method)
 {
     DetourScope scope(g_inFlightDetours);
     if (g_metaReady.load(std::memory_order_acquire) &&
@@ -751,7 +1087,7 @@ void DetourEntApplyMod(Il2CppObject *self, Il2CppObject *mod, uintptr_t a2, cons
 
             if (isDmg)
             {
-                if (god && IsInstanceOf(self, g_clsCharacter))
+                if (god && IsEntityAlly(self))
                 {
                     if (g_modValueSize == 8)
                     {
@@ -765,7 +1101,7 @@ void DetourEntApplyMod(Il2CppObject *self, Il2CppObject *mod, uintptr_t a2, cons
                         void *p[1] = { &zeroF };
                         InvokeChecked(g_miModSetValue, mod, p);
                     }
-                    return;
+                    return false;
                 }
                 if (IsInstanceOf(self, g_clsEnemy))
                 {
@@ -823,9 +1159,11 @@ void DetourEntApplyMod(Il2CppObject *self, Il2CppObject *mod, uintptr_t a2, cons
             }
         }
     }
+    bool applied = false;
     if (auto orig = LoadTramp<EntApplyModFn>(g_origEntApplyModRaw))
-        orig(self, mod, a2, method);
-    ak::dps_meter::OnModifierApplied(self, mod);
+        applied = orig(self, mod, force, method);
+    ak::dps_meter::OnModifierApplied(self, static_cast<Il2CppObject *>(mod));
+    return applied;
 }
 
 bool DetourEntIsHealFree(Il2CppObject *self, const MethodInfo *method)
@@ -874,6 +1212,36 @@ bool DetourTsIgnoreCamo(Il2CppObject *self, const MethodInfo *method)
         return true;
     auto orig = LoadTramp<BcBool0Fn>(g_origTsIgnoreCamoRaw);
     return orig ? orig(self, method) : false;
+}
+
+int32_t DetourAdvSelTargetMotion(Il2CppObject *self, const MethodInfo *method)
+{
+    DetourScope scope(g_inFlightDetours);
+    if (g_fast.enabled.load(std::memory_order_relaxed) && g_fast.anti_air.load(std::memory_order_relaxed) &&
+        IsTargetSelectorPlayerOwned(self))
+        return 3; // MotionMask.ALL
+    auto orig = LoadTramp<CardGetIntFn>(g_origAdvSelTargetMotionRaw);
+    return orig ? orig(self, method) : 0;
+}
+
+int32_t DetourAdvSelMaxTarget(Il2CppObject *self, const MethodInfo *method)
+{
+    DetourScope scope(g_inFlightDetours);
+    if (g_fast.enabled.load(std::memory_order_relaxed) && g_fast.true_aoe.load(std::memory_order_relaxed) &&
+        IsTargetSelectorPlayerOwned(self))
+        return 128;
+    auto orig = LoadTramp<CardGetIntFn>(g_origAdvSelMaxTargetRaw);
+    return orig ? orig(self, method) : 0;
+}
+
+// Static IL2CPP method: no `self` pointer!
+int32_t DetourLimitMaxNum(int32_t maxNum, int32_t blockNum, uint8_t allowZeroBlockCntLimit, const MethodInfo *method)
+{
+    DetourScope scope(g_inFlightDetours);
+    if (g_fast.enabled.load(std::memory_order_relaxed) && g_fast.true_aoe.load(std::memory_order_relaxed))
+        return 128;
+    auto orig = LoadTramp<LimitMaxNumFn>(g_origLimitMaxNumRaw);
+    return orig ? orig(maxNum, blockNum, allowZeroBlockCntLimit, method) : maxNum;
 }
 
 void DetourFogMarkNotInView(Il2CppObject *self, uintptr_t a1, const MethodInfo *method)
@@ -927,9 +1295,14 @@ void InstallBattleHooks()
     Il2CppClass *clsTile     = ir::FindClass("Torappu.Battle.Tile");
     Il2CppClass *clsBasicSk  = ir::FindClass("Torappu.Battle.BasicSkill");
     Il2CppClass *clsLimitSk  = ir::FindClass("Torappu.Battle.CastSkillWithLimitTimes");
+    Il2CppClass *clsCounter  = ir::FindClass("Torappu.Battle.Abilities.AbilityEventCounter");
+    Il2CppClass *clsTrap     = ir::FindClass("Torappu.Battle.Trap");
+    Il2CppClass *clsBobj     = ir::FindClass("Torappu.Battle.BObject");
     Il2CppClass *clsEntity   = ir::FindClass("Torappu.Battle.Entity");
     Il2CppClass *clsUnitMgr  = ir::FindClass("Torappu.Battle.UnitManager");
     Il2CppClass *clsMod      = ir::FindClass("Torappu.Battle.Modifier");
+    Il2CppClass *clsAdvSel   = ir::FindClass("Torappu.Battle.AdvancedSelector");
+    Il2CppClass *clsBtlUtil  = ir::FindClass("Torappu.Battle.BattleUtil");
     Il2CppClass *clsFog      = ir::FindClass("Torappu.Battle.ViewRangeFogManager");
     Il2CppClass *clsFp       = ir::FindClass("Torappu.FP");
 
@@ -961,9 +1334,12 @@ void InstallBattleHooks()
     g_miBcFinishGame         = FindConcreteMethod(g_clsBattleCtrl, "FinishGame", 3);
     g_miBcSetTimeScale       = FindConcreteMethod(g_clsBattleCtrl, "set_timeScale", 1);
     g_miUmGetEnemies         = FindConcreteMethod(clsUnitMgr, "get_enemies", 0);
+    g_miUmGetEnemyCnt        = FindConcreteMethod(clsUnitMgr, "get_enemyCnt", 0);
     g_miUmGetCharacters      = FindConcreteMethod(clsUnitMgr, "get_characters", 0);
+    g_miBobjGetSide          = FindConcreteMethod(clsBobj, "get_side", 0);
     g_miEntGetIsAlive        = FindConcreteMethod(clsEntity, "get_isAlive", 0);
-    g_miEntSetHpDirectly     = FindConcreteMethod(clsEntity, "SetHpDirectly", 1);
+    g_miEntSetHpInternal     = FindConcreteMethod(clsEntity, "SetHpInternal", 4);
+    g_miEntOnHpZero          = FindConcreteMethod(clsEntity, "OnHpZero", 2);
     g_miEntFinishMe          = FindConcreteMethod(clsEntity, "FinishMe", 1);
     g_miCharGetSkill         = FindConcreteMethod(g_clsCharacter, "get_skill", 0);
     g_miCharIsInSkill        = FindConcreteMethod(g_clsCharacter, "get_isInSkillState", 0);
@@ -1015,6 +1391,7 @@ void InstallBattleHooks()
 
     int active = 0, total = 0;
     TryHook(g_clsBattleCtrl, "FixedUpdate", 0, (void *)DetourBcFixedUpdate, g_origBcFixedUpdateRaw, active, total);
+    TryHook(g_clsBattleCtrl, "Update", 0, (void *)DetourBcUpdate, g_origBcUpdateRaw, active, total);
     TryHook(g_clsBattleCtrl, "_DoFinishGame", 2, (void *)DetourBcDoFinishGame, g_origBcDoFinishRaw, active, total);
     TryHook(g_clsBattleCtrl, "OnUnitBorn", 1, (void *)DetourBcOnUnitBorn, g_origBcOnUnitBornRaw, active, total);
     TryHook(g_clsBattleCtrl, "GetRemainingAvailableCharacterCnt", 1, (void *)DetourBcGetAvailCnt, g_origBcGetAvailCntRaw, active, total);
@@ -1024,30 +1401,39 @@ void InstallBattleHooks()
 
     TryHook(clsCostMgr, "IsCostEnough", 2, (void *)DetourCostIsEnough, g_origCostIsEnoughRaw, active, total);
     TryHook(clsCard, "get_cost", 0, (void *)DetourCardGetCost, g_origCardGetCostRaw, active, total);
+    TryHook(clsToken, "get_cost", 0, (void *)DetourTokGetCost, g_origTokGetCostRaw, active, total);
     TryHook(clsCard, "get_dontOccupyDeployCnt", 0, (void *)DetourCardDontOccupy, g_origCardDontOccupyRaw, active, total);
     TryHook(clsCard, "get_dontOccupyMaxDeployCnt", 0, (void *)DetourCardDontOccupyMax, g_origCardDontOccupyMaxRaw, active, total);
     TryHook(clsCard, "get_respawnRemainingTime", 0, (void *)DetourCardRespawnRem, g_origCardRespawnRemRaw, active, total);
     TryHook(clsCard, "get_respawnValid", 0, (void *)DetourCardRespawnValid, g_origCardRespawnValidRaw, active, total);
+    TryHook(clsCard, "get_state", 0, (void *)DetourCardGetState, g_origCardGetStateRaw, active, total);
     TryHook(clsCard, "get_isAvailable", 0, (void *)DetourCardIsAvail, g_origCardIsAvailRaw, active, total);
     TryHook(clsCard, "get_isMaxDeployed", 0, (void *)DetourCardIsMaxDeployed, g_origCardIsMaxDeployedRaw, active, total);
+    TryHook(clsCard, "get_remainingCnt", 0, (void *)DetourCardRemCnt, g_origCardRemCntRaw, active, total);
 
     TryHook(clsToken, "get_isMaxDeployed", 0, (void *)DetourTokIsMaxDeployed, g_origTokIsMaxDeployedRaw, active, total);
-    TryHook(clsToken, "get_maxDeployCnt", 0, (void *)DetourTokMaxDeploy, g_origTokMaxDeployRaw, active, total);
-    TryHook(clsToken, "get_maxDeckStackCnt", 0, (void *)DetourTokMaxStack, g_origTokMaxStackRaw, active, total);
+    TryHook(clsToken, "get_readyToSpawn", 0, (void *)DetourTokReadyToSpawn, g_origTokReadyToSpawnRaw, active, total);
+    TryHook(clsToken, "get_cardPolicy", 0, (void *)DetourTokCardPolicy, g_origTokCardPolicyRaw, active, total);
 
+    TryHook(clsTile, "get_buildableType", 0, (void *)DetourTileBuildableType, g_origTileBuildableTypeRaw, active, total);
     TryHook(clsTile, "CheckBuildable", 2, (void *)DetourTileCheckBuild, g_origTileCheckBuildRaw, active, total);
     TryHook(clsTile, "CheckExtraBuildable", 1, (void *)DetourTileCheckExtra, g_origTileCheckExtraRaw, active, total);
 
+    TryHook(clsEntity, "get_sp", 0, (void *)DetourEntGetSp, g_origEntGetSpRaw, active, total);
     TryHook(clsBasicSk, "get_spEnough", 0, (void *)DetourSkillSpEnough, g_origSkillSpEnoughRaw, active, total);
     TryHook(clsBasicSk, "get_canCastWithNoSp", 0, (void *)DetourSkillNoSp, g_origSkillNoSpRaw, active, total);
     TryHook(clsBasicSk, "get_spCostZero", 0, (void *)DetourSkillSpZero, g_origSkillSpZeroRaw, active, total);
+    TryHook(clsBasicSk, "get_availableCnt", 0, (void *)DetourSkillAvailCnt, g_origSkillAvailCntRaw, active, total);
+    TryHook(clsBasicSk, "get_isUsedUp", 0, (void *)DetourSkillIsUsedUp, g_origSkillIsUsedUpRaw, active, total);
     TryHook(clsBasicSk, "ReduceSp", 1, (void *)DetourSkillReduceSp, g_origSkillReduceSpRaw, active, total);
     TryHook(clsBasicSk, "IsAutoSkillTriggerable", 1, (void *)DetourSkillIsAuto, g_origSkillIsAutoRaw, active, total);
 
     TryHook(g_clsCharacter, "get_withdrawable", 0, (void *)DetourCharWithdrawable, g_origCharWithdrawableRaw, active, total);
     TryHook(g_clsCharacter, "get_manuallyWithdrawable", 0, (void *)DetourCharManualWithdraw, g_origCharManualWithdrawRaw, active, total);
+    TryHook(clsTrap, "get_withdrawable", 0, (void *)DetourTrapWithdrawable, g_origTrapWithdrawableRaw, active, total);
 
     TryHook(clsLimitSk, "ConsumeEventCount", 2, (void *)DetourLimitConsume, g_origLimitConsumeRaw, active, total);
+    TryHook(clsCounter, "get_maxCount", 0, (void *)DetourCounterMaxCnt, g_origCounterMaxCntRaw, active, total);
 
     TryHook(clsEntity, "ApplyModifier", 2, (void *)DetourEntApplyMod, g_origEntApplyModRaw, active, total);
     TryHook(clsEntity, "get_isHealFree", 0, (void *)DetourEntIsHealFree, g_origEntIsHealFreeRaw, active, total);
@@ -1056,6 +1442,9 @@ void InstallBattleHooks()
     TryHook(g_clsTargetSelector, "get_ignoreHitRange", 0, (void *)DetourTsIgnoreRange, g_origTsIgnoreRangeRaw, active, total);
     TryHook(g_clsTargetSelector, "get_ignoreMapLayer", 0, (void *)DetourTsIgnoreLayer, g_origTsIgnoreLayerRaw, active, total);
     TryHook(g_clsTargetSelector, "get_forceIgnoreCamouflage", 0, (void *)DetourTsIgnoreCamo, g_origTsIgnoreCamoRaw, active, total);
+    TryHook(clsAdvSel, "get_targetMotion", 0, (void *)DetourAdvSelTargetMotion, g_origAdvSelTargetMotionRaw, active, total);
+    TryHook(clsAdvSel, "get_maxTargetNum", 0, (void *)DetourAdvSelMaxTarget, g_origAdvSelMaxTargetRaw, active, total);
+    TryHook(clsBtlUtil, "LimitMaxNumToBlockCnt", 3, (void *)DetourLimitMaxNum, g_origLimitMaxNumRaw, active, total);
 
     TryHook(clsFog, "MarkNotInView", 1, (void *)DetourFogMarkNotInView, g_origFogMarkNotInViewRaw, active, total);
 
@@ -1066,10 +1455,13 @@ void InstallBattleHooks()
     g_state.hook_summary = "M4 IL2CPP hooks " + std::to_string(active) + "/" + std::to_string(total) +
                            " (fpScale=" + std::to_string(g_fpOneRaw) +
                            ", modValSz=" + std::to_string(g_modValueSize) + ")";
-    Log("[battle_trainer] %s (Card=%s Token=%s)",
+    Log("[battle_trainer] %s (Card=%s Token=%s side=%s hpInt=%s onZero=%s)",
         g_state.hook_summary.c_str(),
         clsCard ? "ok" : "miss",
-        clsToken ? "ok" : "miss");
+        clsToken ? "ok" : "miss",
+        g_miBobjGetSide ? "ok" : "miss",
+        g_miEntSetHpInternal ? "ok" : "miss",
+        g_miEntOnHpZero ? "ok" : "miss");
 }
 
 } // namespace
@@ -1266,6 +1658,7 @@ void Shutdown()
     g_wantCaptureKeyboard.store(false, std::memory_order_relaxed);
 
     ClearTramp(g_origBcFixedUpdateRaw);
+    ClearTramp(g_origBcUpdateRaw);
     ClearTramp(g_origBcDoFinishRaw);
     ClearTramp(g_origBcOnUnitBornRaw);
     ClearTramp(g_origBcGetAvailCntRaw);
@@ -1274,31 +1667,43 @@ void Shutdown()
     ClearTramp(g_origBcDisableDragForcedRaw);
     ClearTramp(g_origCostIsEnoughRaw);
     ClearTramp(g_origCardGetCostRaw);
+    ClearTramp(g_origTokGetCostRaw);
     ClearTramp(g_origCardDontOccupyRaw);
     ClearTramp(g_origCardDontOccupyMaxRaw);
     ClearTramp(g_origCardRespawnRemRaw);
     ClearTramp(g_origCardRespawnValidRaw);
+    ClearTramp(g_origCardGetStateRaw);
     ClearTramp(g_origCardIsAvailRaw);
     ClearTramp(g_origCardIsMaxDeployedRaw);
+    ClearTramp(g_origCardRemCntRaw);
     ClearTramp(g_origTokIsMaxDeployedRaw);
-    ClearTramp(g_origTokMaxDeployRaw);
-    ClearTramp(g_origTokMaxStackRaw);
+    ClearTramp(g_origTokReadyToSpawnRaw);
+    ClearTramp(g_origTokCardPolicyRaw);
+    ClearTramp(g_origTileBuildableTypeRaw);
     ClearTramp(g_origTileCheckBuildRaw);
     ClearTramp(g_origTileCheckExtraRaw);
+    ClearTramp(g_origEntGetSpRaw);
     ClearTramp(g_origSkillSpEnoughRaw);
     ClearTramp(g_origSkillNoSpRaw);
     ClearTramp(g_origSkillSpZeroRaw);
+    ClearTramp(g_origSkillAvailCntRaw);
+    ClearTramp(g_origSkillIsUsedUpRaw);
     ClearTramp(g_origSkillReduceSpRaw);
     ClearTramp(g_origSkillIsAutoRaw);
     ClearTramp(g_origCharWithdrawableRaw);
     ClearTramp(g_origCharManualWithdrawRaw);
+    ClearTramp(g_origTrapWithdrawableRaw);
     ClearTramp(g_origLimitConsumeRaw);
+    ClearTramp(g_origCounterMaxCntRaw);
     ClearTramp(g_origEntApplyModRaw);
     ClearTramp(g_origEntIsHealFreeRaw);
     ClearTramp(g_origEntCanRecoverHpRaw);
     ClearTramp(g_origTsIgnoreRangeRaw);
     ClearTramp(g_origTsIgnoreLayerRaw);
     ClearTramp(g_origTsIgnoreCamoRaw);
+    ClearTramp(g_origAdvSelTargetMotionRaw);
+    ClearTramp(g_origAdvSelMaxTargetRaw);
+    ClearTramp(g_origLimitMaxNumRaw);
     ClearTramp(g_origFogMarkNotInViewRaw);
 
     ak::dps_meter::Shutdown();
@@ -1398,6 +1803,44 @@ void ResetLocalDefaults()
     g_state.vision              = true;
     SyncFastFromStateLocked();
     Log("[battle_trainer] toggles reset to server defaults");
+}
+
+bool TriggerKillAllEnemies()
+{
+    bool inBattle = (g_battleCtrl.load(std::memory_order_relaxed) != nullptr);
+    if (inBattle)
+    {
+        g_pendingKillAll.store(true, std::memory_order_release);
+        Log("[battle_trainer] local trigger 'kill_all_enemies' queued for next battle tick");
+        std::lock_guard<std::mutex> lk(g_mu);
+        g_state.last_error.clear();
+        RecordCommandLocked("local", "kill_all_enemies", (int64_t)GetTickCount64(), true);
+        return true;
+    }
+    Log("[battle_trainer] local 'kill_all_enemies' ignored (not currently in battle)");
+    std::lock_guard<std::mutex> lk(g_mu);
+    g_state.last_error = "当前不在战斗中 (kill_all_enemies)";
+    RecordCommandLocked("local", "kill_all_enemies", (int64_t)GetTickCount64(), false);
+    return false;
+}
+
+bool TriggerWinBattle()
+{
+    bool inBattle = (g_battleCtrl.load(std::memory_order_relaxed) != nullptr);
+    if (inBattle)
+    {
+        g_pendingWinBattle.store(true, std::memory_order_release);
+        Log("[battle_trainer] local trigger 'win_battle' queued for next battle tick");
+        std::lock_guard<std::mutex> lk(g_mu);
+        g_state.last_error.clear();
+        RecordCommandLocked("local", "win_battle", (int64_t)GetTickCount64(), true);
+        return true;
+    }
+    Log("[battle_trainer] local 'win_battle' ignored (not currently in battle)");
+    std::lock_guard<std::mutex> lk(g_mu);
+    g_state.last_error = "当前不在战斗中 (win_battle)";
+    RecordCommandLocked("local", "win_battle", (int64_t)GetTickCount64(), false);
+    return false;
 }
 
 ak::json::Value ToAdminJsonValue()

@@ -15,7 +15,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define AK_ABI_VERSION 2
+#define AK_ABI_VERSION 3
 
 #ifdef __cplusplus
 extern "C" {
@@ -42,6 +42,8 @@ typedef struct AkConfig {
     int32_t toggle_key;               // Default: 0x2D (VK_INSERT)
     int32_t redirect_asset;           // Default: 0 (1 = also redirect static asset/media CDN URLs)
     char    net_bypass_hosts[512];    // Comma-separated extra hosts or .suffixes to bypass
+    int32_t enable_admin_sync;        // Default: 1 (0 = disable :8444 polling & admin_client)
+    int32_t standalone_mode;          // Default: 0 (1 = official-server client-only mode: forces net_redirect=0, admin_sync=0)
 } AkConfig;
 
 typedef void* (*AkImGuiAllocFn)(size_t sz, void* user_data);

@@ -196,15 +196,18 @@ void DrawStatusTab()
 
     ImGui::Separator();
     ImGui::Text("配置文件        : %s", g_iniPathA[0] ? g_iniPathA : "(默认配置，未找到 ak_native.ini)");
+    if (g_cfg.standalone_mode != 0)
+        ImGui::TextColored(ImVec4(0.45f, 0.85f, 0.55f, 1.0f),
+                           "运行模式        : 独立/官服模式 (无私服/无 :8444)");
     ImGui::Text("  server_url           = %s", g_cfg.server_url);
     ImGui::Text("  admin_url            = %s", g_cfg.admin_url);
     ImGui::Text("  custom_illust_dir    = %s", g_cfg.custom_illust_dir);
     ImGui::Text("  mod_dll_path         = %s", g_cfg.mod_dll_path);
     ImGui::Text("  base_dir             = %s", g_cfg.base_dir);
-    ImGui::Text("  switches             = imgui:%d net:%d illust:%d trainer:%d delay:%dms",
-                g_cfg.enable_imgui, g_cfg.enable_net_redirect,
-                g_cfg.enable_illust_fallback, g_cfg.enable_battle_trainer,
-                g_cfg.native_delay_ms);
+    ImGui::Text("  switches             = imgui:%d standalone:%d admin_sync:%d net:%d illust:%d trainer:%d delay:%dms",
+                g_cfg.enable_imgui, g_cfg.standalone_mode, g_cfg.enable_admin_sync,
+                g_cfg.enable_net_redirect, g_cfg.enable_illust_fallback,
+                g_cfg.enable_battle_trainer, g_cfg.native_delay_ms);
 }
 
 void BootPanelDraw()
@@ -342,9 +345,11 @@ DWORD WINAPI BootWorkerThread(LPVOID)
 
     LogRaw("=== ak_bootstrap.dll started (ABI v%d, pid=%lu) ===",
            AK_ABI_VERSION, (unsigned long)GetCurrentProcessId());
-    LogRaw("[boot] config=%s base_dir=%s server=%s admin=%s imgui=%d",
+    LogRaw("[boot] config=%s base_dir=%s server=%s admin=%s imgui=%d standalone=%d admin_sync=%d net=%d trainer=%d",
            hasIni ? g_iniPathA : "(defaults)", g_cfg.base_dir,
-           g_cfg.server_url, g_cfg.admin_url, g_cfg.enable_imgui);
+           g_cfg.server_url, g_cfg.admin_url, g_cfg.enable_imgui,
+           g_cfg.standalone_mode, g_cfg.enable_admin_sync,
+           g_cfg.enable_net_redirect, g_cfg.enable_battle_trainer);
 
     // 1. Register exit guard handler BEFORE installing DX11 overlay
     ExitGuard_SetHandler(&BootExitCleanup);

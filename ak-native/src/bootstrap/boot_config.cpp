@@ -155,9 +155,18 @@ bool ParseIniFile(const wchar_t *iniPath, AkConfig *cfg)
             cfg->redirect_asset = ParseBool(v, cfg->redirect_asset);
         else if (_stricmp(k, "net_bypass_hosts") == 0)
             CopyStr(cfg->net_bypass_hosts, sizeof(cfg->net_bypass_hosts), v);
+        else if (_stricmp(k, "enable_admin_sync") == 0)
+            cfg->enable_admin_sync = ParseBool(v, cfg->enable_admin_sync);
+        else if (_stricmp(k, "standalone_mode") == 0)
+            cfg->standalone_mode = ParseBool(v, cfg->standalone_mode);
     }
 
     fclose(f);
+    if (cfg->standalone_mode != 0)
+    {
+        cfg->enable_net_redirect = 0;
+        cfg->enable_admin_sync = 0;
+    }
     return true;
 }
 
@@ -180,6 +189,8 @@ void BootConfigInitDefaults(AkConfig *cfg)
     cfg->toggle_key = VK_INSERT;
     cfg->redirect_asset = 0;
     cfg->net_bypass_hosts[0] = 0;
+    cfg->enable_admin_sync = 1;
+    cfg->standalone_mode = 0;
 }
 
 bool BootConfigLoad(HMODULE selfMod, AkConfig *cfg, char *loadedPathUtf8, int loadedPathCap)

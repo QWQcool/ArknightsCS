@@ -197,7 +197,7 @@ ArknightsCS/
 - **`ak_bootstrap.dll` + `ak_mod.dll`**：由系统加载器随 `hgdownloadsdk.dll` 导入表启动（零手动映射限制、零外部 MinGW/GCC 动态运行库依赖），通过 Shadow Copy 副本加载支持游戏内 **`Ctrl+Shift+R` 秒级热重载 `ak_mod.dll`**。
 - **游戏内 6 页中文 ImGui 菜单（`Insert` 开关）**：总览与联动（含全关卡三星、无限货币、多存档槽位切换与干员魔改徽标）/ 肉鸽构筑（含隐藏结局一键锁定）/ 藏品与套装（含自定义藏品预设）/ 特殊干员 & SL / 立绘替换 / 内置 IL2CPP 工具箱——全部通过后台非阻塞 WinHTTP 线程直连 `:8444`，绝不卡顿渲染线程。
 - **原生立绘兜底与本地 PNG 替换**：当“暴躁铁皮”（`char_618_acrbot`）等特殊干员在客户端 AB 清单中缺失立绘时，自动回退至 **阿米娅**（`char_002_amiya` 精一/精二）防止换装页 `NullReferenceException` 卡死，并支持在 [assets/custom_illusts/](assets/custom_illusts/) 放入 `<illustId>.png` 或 `<charId>.png` 运行时替换贴图（内置 `1024×1024` 透明底 `_placeholder.png`，默认映射给 `illust_char_618_acrbot_2`）。
-- **Wave 2 纯原生网络重定向（去 Frida，`AK_ABI_VERSION=2`）**：`ak_bootstrap.dll` 内置 `Qt5Network.dll` + `libcurl.dll` 早期 inline detour，`ak_mod.dll` 内置 `UnityWebRequest.InternalSetUrl` 与证书校验旁路钩子；支持 `redirect_asset=0` 自动放行静态资源 CDN、`net_bypass_hosts` 自定义直连域名与 ACE/遥测域名默认豁免，使用 `-Mode Native` 时自动启用 `enable_net_redirect=1` 脱离 Frida。
+- **Wave 2 纯原生网络重定向（去 Frida，`AK_ABI_VERSION=3`）**：`ak_bootstrap.dll` 内置 `Qt5Network.dll` + `libcurl.dll` 早期 inline detour，`ak_mod.dll` 内置 `UnityWebRequest.InternalSetUrl` 与证书校验旁路钩子；支持 `redirect_asset=0` 自动放行静态资源 CDN、`net_bypass_hosts` 自定义直连域名与 ACE/遥测域名默认豁免，使用 `-Mode Native` 时自动启用 `enable_net_redirect=1` 脱离 Frida；使用 **`-Mode Standalone`**（或 `.\scripts\start-pc.ps1 -Standalone`）可在**官服/B服独立模式**下关闭网络重定向与 `:8444` 轮询，仅保留离线战斗修改器、立绘替换与 IL2CPP 工具箱。
 - **M4 局内 IL2CPP 战斗训练器 & Studio S1/S3/S5 原生热注入**：与 `:8444` `TrainerState` 及游戏内 ImGui 面板双向联动，通过纯反射 IL2CPP detour 提供零费用/无限部署/全地形部署/零再部署冷却/无限技力与弹药/无敌/秒杀/伤害倍率/倍速/全图射程/对空/全图视野/自动开技能及 `kill_all_enemies`、`win_battle` 即时指令；支持从 `/api/admin/mods/active` 实时拉取并在 `OnUnitBorn` 注入干员倍率面板、从 `/api/admin/studio/runtime` 异步热替换肉鸽事件/选项文案（`story_injector`）与自定义干员名、从 `/api/admin/studio/levels/runtime` 热注入自制关卡至官方真引擎 `LevelUtils::LoadLevel`（`level_injector`），并提供可拖拽 **`F6` 实时 DPS / 治疗 / 承伤浮窗**与战后异步上报战报至 `:8444/api/admin/reports`；内置战斗结束生命周期清理与局内快捷热键（**`F6`** DPS 浮窗 / **`F7`** 总开关 / **`F8`** 倍速轮换 / **`F9`** 清场秒杀 / **`F10`** 直接胜利）。
 - **ACE / DX11 安全降级开关**：若本机环境不希望使用游戏内 DX11 覆盖层，可在游戏目录 `ak_native.ini` 中将 `enable_imgui=0`（或安装时传 `-DisableImgui`），即可完全跳过 DX11 Hook，继续通过浏览器 `http://127.0.0.1:8444` 使用全部肉鸽构筑/SL/特殊干员功能。
 
@@ -269,7 +269,7 @@ ak-server\.venv\Scripts\python.exe scripts\verify-client-symbols.py
 # 仅增量重编 ak_mod.dll（配合游戏内 Ctrl+Shift+R 热重载）
 .\scripts\build-native.ps1 -Target Mod
 
-# 运行全量自动化验收（加 -NativeSmoke 附加无头 ABI v2 WinHTTP + 热重载冒烟测试）
+# 运行全量自动化验收（加 -NativeSmoke 附加无头 ABI v3 WinHTTP + 热重载冒烟测试）
 .\scripts\test-all.ps1 -NativeSmoke
 
 # 查看/切换局域网联机配置（供 MuMu 12 / 安卓设备连接）

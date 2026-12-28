@@ -91,6 +91,8 @@ bool         HasUserHooks();
 TrainerState GetState();
 void         UpdateControls(const TrainerState &desired);
 void         ResetLocalDefaults();
+bool         TriggerKillAllEnemies();
+bool         TriggerWinBattle();
 
 // JSON serialization matching /api/admin/trainer/state verbatim
 ak::json::Value ToAdminJsonValue();

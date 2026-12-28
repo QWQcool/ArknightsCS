@@ -12,10 +12,17 @@ custom_illust_dir = assets/custom_illusts
 # Hot-reloadable feature DLL path (press Ctrl+Shift+R or click Reload in UI)
 mod_dll_path = ak_mod.dll
 
+# Set standalone_mode = 1 for official/Bilibili client-only mode
+# (forces enable_net_redirect = 0 and enable_admin_sync = 0).
+standalone_mode = 0
+enable_admin_sync = 1
+
 # Set enable_imgui = 0 to run completely headless (skips DX11 Present hook)
 # while still loading ak_mod.dll for Web-GM (:8444) sync and native hooks.
 enable_imgui = 1
 enable_net_redirect = 1
+redirect_asset = 0
+net_bypass_hosts =
 enable_illust_fallback = 1
 enable_battle_trainer = 1
 

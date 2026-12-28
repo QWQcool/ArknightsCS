@@ -1,13 +1,14 @@
 ﻿[CmdletBinding()]
 param(
     [string]$ExePath = "",
-    [ValidateSet("Both", "Frida", "Native")]
+    [ValidateSet("Both", "Frida", "Native", "Standalone")]
     [string]$Mode = "Both",
     [string]$HostAddr = "",
     [int]$Port = 0,
     [int]$AdminPort = 0,
     [switch]$NoAdmin,
     [switch]$DisableImgui,
+    [switch]$NoBattleTrainer,
     [switch]$Reload,
     [switch]$NoProxy,
     [switch]$DumpJson,
@@ -43,8 +44,9 @@ $PcConstPy = Join-Path $ClientDir "src\launcher\openbachelorc\pc_const.py"
 $NativeBootDll = Join-Path $NativeBuildDir "ak_bootstrap.dll"
 $NativeModDll = Join-Path $NativeBuildDir "ak_mod.dll"
 
+$IsStandalone = ($Mode -eq "Standalone")
 $NeedFrida = ($Mode -eq "Both" -or $Mode -eq "Frida")
-$NeedNative = ($Mode -eq "Both" -or $Mode -eq "Native")
+$NeedNative = ($Mode -eq "Both" -or $Mode -eq "Native" -or $IsStandalone)
 
 function Get-PowerShellExe {
     $pwshCmd = Get-Command pwsh -ErrorAction SilentlyContinue
@@ -495,6 +497,7 @@ function Invoke-SetupPcWithOptionalElevation([string]$TargetExe, [string]$GameDi
             "-AdminUrl", "`"$AdminUrl`""
         )
         if ($DisableImgui) { $elevArgs += "-DisableImgui" }
+        if ($NoBattleTrainer) { $elevArgs += "-NoBattleTrainer" }
         if ($SyncIniOnly) { $elevArgs += "-SyncIniOnly" }
         $elevProc = Start-Process -FilePath $currentPsExe -Verb RunAs -Wait -PassThru -ArgumentList $elevArgs
         if ($elevProc.ExitCode -ne 0) {
@@ -508,6 +511,7 @@ function Invoke-SetupPcWithOptionalElevation([string]$TargetExe, [string]$GameDi
             AdminUrl = $AdminUrl
         }
         if ($DisableImgui) { $setupPcArgs.DisableImgui = $true }
+        if ($NoBattleTrainer) { $setupPcArgs.NoBattleTrainer = $true }
         if ($SyncIniOnly) { $setupPcArgs.SyncIniOnly = $true }
         & $SetupPcScript @setupPcArgs
         if ($LASTEXITCODE -ne 0) {
@@ -569,7 +573,7 @@ if (-not $hasServerPy -or -not $hasClientPy) {
 
 # Step 2: Check gamedata & ak-native binaries
 if (-not $SkipSetupCheck) {
-    if (Test-Path -LiteralPath $SyncGamedataScript -PathType Leaf) {
+    if ((-not $IsStandalone) -and (Test-Path -LiteralPath $SyncGamedataScript -PathType Leaf)) {
         $gdOut = & $ServerPy $SyncGamedataScript --check 2>&1
         $gdRc = $LASTEXITCODE
         if ($gdRc -ne 0) {
@@ -586,6 +590,8 @@ if (-not $SkipSetupCheck) {
         } else {
             Write-Host "[OK] 游戏数据表: ak-server/res/excel/ 就绪" -ForegroundColor Green
         }
+    } elseif ($IsStandalone) {
+        Write-Host "[SKIP] Standalone 官服独立模式无需本地游戏数据表" -ForegroundColor DarkGray
     }
 
     if ($NeedNative) {
@@ -610,29 +616,36 @@ if (-not $SkipSetupCheck) {
 }
 
 # Step 3: Resolve game & admin ports BEFORE patching/elevation
-$endpoint = Resolve-ServerEndpoint
-$ResolvedHost = $endpoint.Host
-$ConnectHost = if ($ResolvedHost -in @("0.0.0.0", "::", "*")) { "127.0.0.1" } else { $ResolvedHost }
-$ConfiguredPort = $endpoint.Port
-$ConfiguredAdminPort = $endpoint.AdminPort
-$ResolvedAdminHost = $endpoint.AdminHost
-$ExplicitPort = ($Port -gt 0)
-$ExplicitAdminPort = ($AdminPort -gt 0)
-
-if ((-not $NoAdmin) -and $ExplicitPort -and $ExplicitAdminPort -and ($Port -eq $AdminPort)) {
-    throw "显式指定的游戏端口 ($Port) 与管理端口 ($AdminPort) 不能相同。"
-}
-
-$target = Resolve-ActiveServerTarget -TargetHost $ConnectHost -ConfiguredPort $ConfiguredPort -ExplicitPort $ExplicitPort
-$ActivePort = [int]$target.Port
-
+$ConnectHost = "127.0.0.1"
+$ResolvedHost = "127.0.0.1"
+$ResolvedAdminHost = "127.0.0.1"
+$ActivePort = 8443
+$ActiveAdminPort = 8444
+$target = @{ State = "STANDALONE"; Port = 0; ConflictPort = 0; ConflictOwner = "" }
 $adminTarget = $null
-$ActiveAdminPort = $ConfiguredAdminPort
-if (-not $NoAdmin) {
-    $adminTarget = Resolve-ActiveAdminTarget -ConfiguredAdminPort $ConfiguredAdminPort -ExplicitAdminPort $ExplicitAdminPort -AvoidPort $ActivePort
-    $ActiveAdminPort = [int]$adminTarget.Port
-    if ($ActiveAdminPort -eq $ActivePort) {
-        $adminTarget = @{ State = "CONFLICT"; Port = $ActiveAdminPort; ConflictPort = $ActiveAdminPort; ConflictOwner = "与游戏端口 $ActivePort 重叠" }
+if (-not $IsStandalone) {
+    $endpoint = Resolve-ServerEndpoint
+    $ResolvedHost = $endpoint.Host
+    $ConnectHost = if ($ResolvedHost -in @("0.0.0.0", "::", "*")) { "127.0.0.1" } else { $ResolvedHost }
+    $ConfiguredPort = $endpoint.Port
+    $ConfiguredAdminPort = $endpoint.AdminPort
+    $ResolvedAdminHost = $endpoint.AdminHost
+    $ExplicitPort = ($Port -gt 0)
+    $ExplicitAdminPort = ($AdminPort -gt 0)
+
+    if ((-not $NoAdmin) -and $ExplicitPort -and $ExplicitAdminPort -and ($Port -eq $AdminPort)) {
+        throw "显式指定的游戏端口 ($Port) 与管理端口 ($AdminPort) 不能相同。"
+    }
+
+    $target = Resolve-ActiveServerTarget -TargetHost $ConnectHost -ConfiguredPort $ConfiguredPort -ExplicitPort $ExplicitPort
+    $ActivePort = [int]$target.Port
+
+    if (-not $NoAdmin) {
+        $adminTarget = Resolve-ActiveAdminTarget -ConfiguredAdminPort $ConfiguredAdminPort -ExplicitAdminPort $ExplicitAdminPort -AvoidPort $ActivePort
+        $ActiveAdminPort = [int]$adminTarget.Port
+        if ($ActiveAdminPort -eq $ActivePort) {
+            $adminTarget = @{ State = "CONFLICT"; Port = $ActiveAdminPort; ConflictPort = $ActiveAdminPort; ConflictOwner = "与游戏端口 $ActivePort 重叠" }
+        }
     }
 }
 $TargetGameUrl = "http://${ConnectHost}:${ActivePort}"
@@ -648,6 +661,7 @@ if ($null -eq $exeInfo) {
     Write-Host "==> 未能自动定位 Arknights.exe，将弹出窗口选择路径并安装补丁..." -ForegroundColor Yellow
     $setupPcArgs = @{ Mode = $Mode; ServerUrl = $TargetGameUrl; AdminUrl = $TargetAdminUrl }
     if ($DisableImgui) { $setupPcArgs.DisableImgui = $true }
+    if ($NoBattleTrainer) { $setupPcArgs.NoBattleTrainer = $true }
     & $SetupPcScript @setupPcArgs
     if ($LASTEXITCODE -ne 0) {
         throw "setup-pc.ps1 执行失败 (exit=$LASTEXITCODE)"
@@ -734,8 +748,20 @@ function Test-PcPatchStatus {
         } else {
             $iniRaw = Get-Content -LiteralPath $GameIniPath -Raw -Encoding UTF8 -ErrorAction SilentlyContinue
             $expectedNetRedirect = if ($Mode -eq "Native") { "1" } else { "0" }
+            $expectedStandalone = if ($IsStandalone) { "1" } else { "0" }
+            $expectedAdminSync = if ($IsStandalone) { "0" } else { "1" }
+            $expectedTrainer = if ($NoBattleTrainer) { "0" } else { "1" }
             if ($iniRaw -notmatch "(?m)^enable_net_redirect=$expectedNetRedirect\s*$") {
                 $issues += "ak_native.ini 的 enable_net_redirect 与 Mode=$Mode 不一致（期望 $expectedNetRedirect）"
+            }
+            if ($iniRaw -notmatch "(?m)^standalone_mode=$expectedStandalone\s*$") {
+                $issues += "ak_native.ini 的 standalone_mode 与 Mode=$Mode 不一致（期望 $expectedStandalone）"
+            }
+            if ($iniRaw -notmatch "(?m)^enable_admin_sync=$expectedAdminSync\s*$") {
+                $issues += "ak_native.ini 的 enable_admin_sync 与 Mode=$Mode 不一致（期望 $expectedAdminSync）"
+            }
+            if ($NoBattleTrainer -and ($iniRaw -notmatch "(?m)^enable_battle_trainer=$expectedTrainer\s*$")) {
+                $issues += "ak_native.ini 的 enable_battle_trainer 与 -NoBattleTrainer 不一致（期望 $expectedTrainer）"
             }
             if ($DisableImgui -and ($iniRaw -match '(?m)^enable_imgui=1\s*$')) {
                 $issues += "ak_native.ini 当前 enable_imgui=1（与 -DisableImgui 不一致）"
@@ -806,28 +832,32 @@ if ($patchStatus.Complete) {
 $gameProc = Get-Process -Name "Arknights" -ErrorAction SilentlyContinue
 
 if ($CheckOnly) {
-    if ($target.State -eq "REUSE") {
-        Write-Host "[OK] 游戏服务端 (http://${ConnectHost}:${ActivePort}): RUNNING" -ForegroundColor Green
-    } elseif ($target.State -eq "FALLBACK_START") {
-        Write-Host "[WARN] 默认游戏端口 ${ConnectHost}:$($target.ConflictPort) 已被 $($target.ConflictOwner) 占用" -ForegroundColor Yellow
-        Write-Host "[OK] 启动时将自动切换至空闲游戏端口: http://${ConnectHost}:${ActivePort}" -ForegroundColor Green
-    } elseif ($target.State -eq "START") {
-        Write-Host "[INFO] 游戏服务端 (http://${ConnectHost}:${ActivePort}): STOPPED" -ForegroundColor DarkGray
+    if ($IsStandalone) {
+        Write-Host "[INFO] 运行模式: Standalone 官服独立模式（不连接本地 :8443/:8444）" -ForegroundColor Cyan
     } else {
-        Write-Host "[ERROR] 游戏端口 ${ConnectHost}:${ActivePort} 已被 $($target.ConflictOwner) 占用" -ForegroundColor Red
-    }
+        if ($target.State -eq "REUSE") {
+            Write-Host "[OK] 游戏服务端 (http://${ConnectHost}:${ActivePort}): RUNNING" -ForegroundColor Green
+        } elseif ($target.State -eq "FALLBACK_START") {
+            Write-Host "[WARN] 默认游戏端口 ${ConnectHost}:$($target.ConflictPort) 已被 $($target.ConflictOwner) 占用" -ForegroundColor Yellow
+            Write-Host "[OK] 启动时将自动切换至空闲游戏端口: http://${ConnectHost}:${ActivePort}" -ForegroundColor Green
+        } elseif ($target.State -eq "START") {
+            Write-Host "[INFO] 游戏服务端 (http://${ConnectHost}:${ActivePort}): STOPPED" -ForegroundColor DarkGray
+        } else {
+            Write-Host "[ERROR] 游戏端口 ${ConnectHost}:${ActivePort} 已被 $($target.ConflictOwner) 占用" -ForegroundColor Red
+        }
 
-    if ($NoAdmin) {
-        Write-Host "[INFO] 隔离 Web GM / Admin: DISABLED (-NoAdmin)" -ForegroundColor DarkGray
-    } elseif ($adminTarget.State -eq "REUSE") {
-        Write-Host "[OK] 隔离 Web GM / Admin (http://127.0.0.1:${ActiveAdminPort}): RUNNING" -ForegroundColor Green
-    } elseif ($adminTarget.State -eq "FALLBACK_START") {
-        Write-Host "[WARN] 默认管理端口 127.0.0.1:$($adminTarget.ConflictPort) 已被 $($adminTarget.ConflictOwner) 占用" -ForegroundColor Yellow
-        Write-Host "[OK] 启动时将自动切换至空闲管理端口: http://127.0.0.1:${ActiveAdminPort}" -ForegroundColor Green
-    } elseif ($adminTarget.State -eq "START") {
-        Write-Host "[INFO] 隔离 Web GM / Admin (http://127.0.0.1:${ActiveAdminPort}): STOPPED" -ForegroundColor DarkGray
-    } else {
-        Write-Host "[ERROR] 管理端口 127.0.0.1:${ActiveAdminPort} 已被 $($adminTarget.ConflictOwner) 占用" -ForegroundColor Red
+        if ($NoAdmin) {
+            Write-Host "[INFO] 隔离 Web GM / Admin: DISABLED (-NoAdmin)" -ForegroundColor DarkGray
+        } elseif ($adminTarget.State -eq "REUSE") {
+            Write-Host "[OK] 隔离 Web GM / Admin (http://127.0.0.1:${ActiveAdminPort}): RUNNING" -ForegroundColor Green
+        } elseif ($adminTarget.State -eq "FALLBACK_START") {
+            Write-Host "[WARN] 默认管理端口 127.0.0.1:$($adminTarget.ConflictPort) 已被 $($adminTarget.ConflictOwner) 占用" -ForegroundColor Yellow
+            Write-Host "[OK] 启动时将自动切换至空闲管理端口: http://127.0.0.1:${ActiveAdminPort}" -ForegroundColor Green
+        } elseif ($adminTarget.State -eq "START") {
+            Write-Host "[INFO] 隔离 Web GM / Admin (http://127.0.0.1:${ActiveAdminPort}): STOPPED" -ForegroundColor DarkGray
+        } else {
+            Write-Host "[ERROR] 管理端口 127.0.0.1:${ActiveAdminPort} 已被 $($adminTarget.ConflictOwner) 占用" -ForegroundColor Red
+        }
     }
 
     if ($gameProc) {
@@ -837,7 +867,8 @@ if ($CheckOnly) {
         Write-Host "[INFO] Arknights.exe 状态: STOPPED" -ForegroundColor DarkGray
     }
 
-    if ((-not $patchStatus.Complete) -or $target.State -eq "CONFLICT" -or ((-not $NoAdmin) -and $adminTarget.State -eq "CONFLICT")) {
+    $hasPortConflict = (-not $IsStandalone) -and ($target.State -eq "CONFLICT" -or ((-not $NoAdmin) -and $adminTarget.State -eq "CONFLICT"))
+    if ((-not $patchStatus.Complete) -or $hasPortConflict) {
         exit 1
     }
     exit 0
@@ -846,102 +877,106 @@ if ($CheckOnly) {
 $spawnedServer = $null
 $spawnedAdmin = $null
 try {
-    if ($target.State -eq "CONFLICT") {
-        throw "游戏端口 ${ConnectHost}:${ActivePort} 已被 $($target.ConflictOwner) 占用，请关闭该程序或指定其他空闲端口。"
-    }
-    if ((-not $NoAdmin) -and $adminTarget.State -eq "CONFLICT") {
-        throw "管理端口 127.0.0.1:${ActiveAdminPort} 已被 $($adminTarget.ConflictOwner) 占用，请关闭该程序或传 -AdminPort / -NoAdmin。"
-    }
+    if (-not $IsStandalone) {
+        if ($target.State -eq "CONFLICT") {
+            throw "游戏端口 ${ConnectHost}:${ActivePort} 已被 $($target.ConflictOwner) 占用，请关闭该程序或指定其他空闲端口。"
+        }
+        if ((-not $NoAdmin) -and $adminTarget.State -eq "CONFLICT") {
+            throw "管理端口 127.0.0.1:${ActiveAdminPort} 已被 $($adminTarget.ConflictOwner) 占用，请关闭该程序或传 -AdminPort / -NoAdmin。"
+        }
 
-    $needStartServer = ($target.State -ne "REUSE")
-    if (-not $needStartServer) {
-        Write-Host "[OK] 复用已运行的 ak-server 游戏服: http://${ConnectHost}:${ActivePort}" -ForegroundColor Green
-        if (-not $NoAdmin) {
-            if ($adminTarget.State -eq "REUSE") {
-                Write-Host "[OK] 复用已运行的隔离 Web GM: http://127.0.0.1:${ActiveAdminPort}" -ForegroundColor Green
-            } else {
-                if ($adminTarget.State -eq "FALLBACK_START") {
-                    Write-Host "[WARN] 默认管理端口 127.0.0.1:$($adminTarget.ConflictPort) 已被 $($adminTarget.ConflictOwner) 占用，自动切换至 127.0.0.1:${ActiveAdminPort}" -ForegroundColor Yellow
+        $needStartServer = ($target.State -ne "REUSE")
+        if (-not $needStartServer) {
+            Write-Host "[OK] 复用已运行的 ak-server 游戏服: http://${ConnectHost}:${ActivePort}" -ForegroundColor Green
+            if (-not $NoAdmin) {
+                if ($adminTarget.State -eq "REUSE") {
+                    Write-Host "[OK] 复用已运行的隔离 Web GM: http://127.0.0.1:${ActiveAdminPort}" -ForegroundColor Green
+                } else {
+                    if ($adminTarget.State -eq "FALLBACK_START") {
+                        Write-Host "[WARN] 默认管理端口 127.0.0.1:$($adminTarget.ConflictPort) 已被 $($adminTarget.ConflictOwner) 占用，自动切换至 127.0.0.1:${ActiveAdminPort}" -ForegroundColor Yellow
+                    }
+                    $adminProcArgs = @("-m", "uvicorn", "openbachelors.admin_app:app", "--host", $ResolvedAdminHost, "--port", "$ActiveAdminPort")
+                    if ($Reload) { $adminProcArgs += "--reload" }
+                    Write-Host "==> 游戏服已运行但 Web GM 未就绪，正在启动隔离 Web GM (${ResolvedAdminHost}:${ActiveAdminPort})..." -ForegroundColor Cyan
+                    $spawnedAdmin = Start-Process -FilePath $ServerPy -ArgumentList $adminProcArgs -WorkingDirectory $ServerDir -PassThru
+                    $adminWait = (Get-Date).AddSeconds(15)
+                    $adminOk = $false
+                    while ((Get-Date) -lt $adminWait) {
+                        if ($spawnedAdmin.HasExited) {
+                            throw "隔离 Web GM 进程提前退出 (exit=$($spawnedAdmin.ExitCode))。"
+                        }
+                        if (Test-AdminReady -TargetPort $ActiveAdminPort) { $adminOk = $true; break }
+                        Start-Sleep -Milliseconds 200
+                    }
+                    if ($adminOk) {
+                        Write-Host "[OK] 隔离 Web GM 控制台已就绪: http://127.0.0.1:${ActiveAdminPort}" -ForegroundColor Green
+                    } else {
+                        throw "等待隔离 Web GM 就绪超时 (15s): http://127.0.0.1:${ActiveAdminPort}/api/admin/status"
+                    }
                 }
-                $adminProcArgs = @("-m", "uvicorn", "openbachelors.admin_app:app", "--host", $ResolvedAdminHost, "--port", "$ActiveAdminPort")
-                if ($Reload) { $adminProcArgs += "--reload" }
-                Write-Host "==> 游戏服已运行但 Web GM 未就绪，正在启动隔离 Web GM (${ResolvedAdminHost}:${ActiveAdminPort})..." -ForegroundColor Cyan
-                $spawnedAdmin = Start-Process -FilePath $ServerPy -ArgumentList $adminProcArgs -WorkingDirectory $ServerDir -PassThru
-                $adminWait = (Get-Date).AddSeconds(15)
+            }
+        } else {
+            if ($target.State -eq "FALLBACK_START") {
+                Write-Host "[WARN] 默认游戏端口 ${ConnectHost}:$($target.ConflictPort) 已被 $($target.ConflictOwner) 占用，自动切换至 ${ConnectHost}:${ActivePort}" -ForegroundColor Yellow
+            }
+            if ((-not $NoAdmin) -and $adminTarget.State -eq "FALLBACK_START") {
+                Write-Host "[WARN] 默认管理端口 127.0.0.1:$($adminTarget.ConflictPort) 已被 $($adminTarget.ConflictOwner) 占用，自动切换至 127.0.0.1:${ActiveAdminPort}" -ForegroundColor Yellow
+            }
+
+            $psExe = Get-PowerShellExe
+            $serverArgs = @(
+                "-NoProfile",
+                "-ExecutionPolicy", "Bypass",
+                "-File", "`"$StartServerScript`"",
+                "-HostAddr", $ResolvedHost,
+                "-Port", "$ActivePort",
+                "-AdminHost", $ResolvedAdminHost,
+                "-AdminPort", "$ActiveAdminPort"
+            )
+            if ($Reload) { $serverArgs += "-Reload" }
+            if ($NoAdmin -or ($adminTarget.State -eq "REUSE")) { $serverArgs += "-NoAdmin" }
+
+            $gmLabel = if (-not $NoAdmin) { "Web GM: http://127.0.0.1:${ActiveAdminPort}" } else { "Web GM: disabled" }
+            Write-Host "==> 正在新窗口启动 ak-server (游戏: http://${ConnectHost}:${ActivePort} | $gmLabel)..." -ForegroundColor Cyan
+            $spawnedServer = Start-Process -FilePath $psExe -ArgumentList $serverArgs -WorkingDirectory $Root -PassThru
+
+            $ready = $false
+            $deadline = (Get-Date).AddSeconds(30)
+            while ((Get-Date) -lt $deadline) {
+                if ($spawnedServer.HasExited) {
+                    throw "本地服务端窗口已提前退出 (exit=$($spawnedServer.ExitCode))。"
+                }
+                if (Test-ServerReady -TargetHost $ConnectHost -TargetPort $ActivePort) {
+                    $ready = $true
+                    break
+                }
+                Start-Sleep -Milliseconds 300
+            }
+            if (-not $ready) {
+                throw "等待本地服务端就绪超时 (30s): http://${ConnectHost}:${ActivePort}/openapi.json"
+            }
+            Write-Host "[OK] 游戏服务端已就绪: http://${ConnectHost}:${ActivePort} (Swagger: /docs)" -ForegroundColor Green
+            if (-not $NoAdmin) {
+                $adminWait = (Get-Date).AddSeconds(10)
                 $adminOk = $false
                 while ((Get-Date) -lt $adminWait) {
-                    if ($spawnedAdmin.HasExited) {
-                        throw "隔离 Web GM 进程提前退出 (exit=$($spawnedAdmin.ExitCode))。"
-                    }
                     if (Test-AdminReady -TargetPort $ActiveAdminPort) { $adminOk = $true; break }
                     Start-Sleep -Milliseconds 200
                 }
                 if ($adminOk) {
                     Write-Host "[OK] 隔离 Web GM 控制台已就绪: http://127.0.0.1:${ActiveAdminPort}" -ForegroundColor Green
                 } else {
-                    throw "等待隔离 Web GM 就绪超时 (15s): http://127.0.0.1:${ActiveAdminPort}/api/admin/status"
+                    Write-Host "[INFO] 隔离 Web GM 地址: http://127.0.0.1:${ActiveAdminPort} (初始化中)" -ForegroundColor DarkYellow
                 }
             }
         }
+
+        # Sync ak_native.ini if ports fell back or changed (fails fast if write fails)
+        if ($NeedNative) {
+            Sync-NativeIniEndpoints -IniPath $GameIniPath -GameUrl $TargetGameUrl -AdminUrl $TargetAdminUrl -TargetExe $DetectedExe -GameDirPath $GameDir
+        }
     } else {
-        if ($target.State -eq "FALLBACK_START") {
-            Write-Host "[WARN] 默认游戏端口 ${ConnectHost}:$($target.ConflictPort) 已被 $($target.ConflictOwner) 占用，自动切换至 ${ConnectHost}:${ActivePort}" -ForegroundColor Yellow
-        }
-        if ((-not $NoAdmin) -and $adminTarget.State -eq "FALLBACK_START") {
-            Write-Host "[WARN] 默认管理端口 127.0.0.1:$($adminTarget.ConflictPort) 已被 $($adminTarget.ConflictOwner) 占用，自动切换至 127.0.0.1:${ActiveAdminPort}" -ForegroundColor Yellow
-        }
-
-        $psExe = Get-PowerShellExe
-        $serverArgs = @(
-            "-NoProfile",
-            "-ExecutionPolicy", "Bypass",
-            "-File", "`"$StartServerScript`"",
-            "-HostAddr", $ResolvedHost,
-            "-Port", "$ActivePort",
-            "-AdminHost", $ResolvedAdminHost,
-            "-AdminPort", "$ActiveAdminPort"
-        )
-        if ($Reload) { $serverArgs += "-Reload" }
-        if ($NoAdmin -or ($adminTarget.State -eq "REUSE")) { $serverArgs += "-NoAdmin" }
-
-        $gmLabel = if (-not $NoAdmin) { "Web GM: http://127.0.0.1:${ActiveAdminPort}" } else { "Web GM: disabled" }
-        Write-Host "==> 正在新窗口启动 ak-server (游戏: http://${ConnectHost}:${ActivePort} | $gmLabel)..." -ForegroundColor Cyan
-        $spawnedServer = Start-Process -FilePath $psExe -ArgumentList $serverArgs -WorkingDirectory $Root -PassThru
-
-        $ready = $false
-        $deadline = (Get-Date).AddSeconds(30)
-        while ((Get-Date) -lt $deadline) {
-            if ($spawnedServer.HasExited) {
-                throw "本地服务端窗口已提前退出 (exit=$($spawnedServer.ExitCode))。"
-            }
-            if (Test-ServerReady -TargetHost $ConnectHost -TargetPort $ActivePort) {
-                $ready = $true
-                break
-            }
-            Start-Sleep -Milliseconds 300
-        }
-        if (-not $ready) {
-            throw "等待本地服务端就绪超时 (30s): http://${ConnectHost}:${ActivePort}/openapi.json"
-        }
-        Write-Host "[OK] 游戏服务端已就绪: http://${ConnectHost}:${ActivePort} (Swagger: /docs)" -ForegroundColor Green
-        if (-not $NoAdmin) {
-            $adminWait = (Get-Date).AddSeconds(10)
-            $adminOk = $false
-            while ((Get-Date) -lt $adminWait) {
-                if (Test-AdminReady -TargetPort $ActiveAdminPort) { $adminOk = $true; break }
-                Start-Sleep -Milliseconds 200
-            }
-            if ($adminOk) {
-                Write-Host "[OK] 隔离 Web GM 控制台已就绪: http://127.0.0.1:${ActiveAdminPort}" -ForegroundColor Green
-            } else {
-                Write-Host "[INFO] 隔离 Web GM 地址: http://127.0.0.1:${ActiveAdminPort} (初始化中)" -ForegroundColor DarkYellow
-            }
-        }
-    }
-
-    # Sync ak_native.ini if ports fell back or changed (fails fast if write fails)
-    if ($NeedNative) {
-        Sync-NativeIniEndpoints -IniPath $GameIniPath -GameUrl $TargetGameUrl -AdminUrl $TargetAdminUrl -TargetExe $DetectedExe -GameDirPath $GameDir
+        Write-Host "[SKIP] Standalone 官服独立模式: 跳过启动本地 :8443 游戏服与 :8444 Web GM" -ForegroundColor Cyan
     }
 
     # Step 6: Check running Arknights.exe & launch client
@@ -959,9 +994,15 @@ try {
     }
 
     if (-not $NeedFrida) {
-        Write-Host "==> 正在以纯原生模式直接启动 Arknights.exe (Mode=Native)..." -ForegroundColor Cyan
-        $launched = Start-Process -FilePath $DetectedExe -WorkingDirectory $GameDir -PassThru
-        Write-Host "==> 游戏已启动 (PID $($launched.Id))；按 Insert 打开游戏内中文 GM，Ctrl+Shift+R 热重载 ak_mod.dll。" -ForegroundColor Green
+        if ($IsStandalone) {
+            Write-Host "==> 正在以官服独立模式启动 Arknights.exe (Mode=Standalone, 无私服重定向)..." -ForegroundColor Cyan
+            $launched = Start-Process -FilePath $DetectedExe -WorkingDirectory $GameDir -PassThru
+            Write-Host "==> 游戏已启动 (PID $($launched.Id))；直连官服/B服，按 Insert 打开离线战斗修改器/立绘替换/IL2CPP 工具箱，Ctrl+Shift+R 热重载 ak_mod.dll。" -ForegroundColor Green
+        } else {
+            Write-Host "==> 正在以纯原生模式直接启动 Arknights.exe (Mode=Native)..." -ForegroundColor Cyan
+            $launched = Start-Process -FilePath $DetectedExe -WorkingDirectory $GameDir -PassThru
+            Write-Host "==> 游戏已启动 (PID $($launched.Id))；按 Insert 打开游戏内中文 GM，Ctrl+Shift+R 热重载 ak_mod.dll。" -ForegroundColor Green
+        }
         $launched.WaitForExit()
     } else {
         $clientParams = @{

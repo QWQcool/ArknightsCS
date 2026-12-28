@@ -1,8 +1,9 @@
 param(
     [string]$ExePath = "",
-    [ValidateSet("Both", "Frida", "Native")]
+    [ValidateSet("Both", "Frida", "Native", "Standalone")]
     [string]$Mode = "Both",
     [switch]$DisableImgui,
+    [switch]$NoBattleTrainer,
     [string]$ServerUrl = "http://127.0.0.1:8443",
     [string]$AdminUrl = "http://127.0.0.1:8444",
     [switch]$SyncIniOnly
@@ -11,9 +12,10 @@ param(
 # Patches the Windows PC Arknights client (Official or Bilibili) by modifying
 # hgdownloadsdk.dll's PE import table from a preserved hgdownloadsdk.dll.bak backup.
 # Modes:
-#   Both   (default): imports florida-17.9.1.dll (proxy) + ak_bootstrap.dll (native ImGui GM + illust fallback + IL2CPP toolbox)
-#   Frida           : imports florida-17.9.1.dll only
-#   Native          : imports ak_bootstrap.dll only (zero Frida)
+#   Both       (default): imports florida-17.9.1.dll (proxy) + ak_bootstrap.dll (native ImGui GM + illust fallback + IL2CPP toolbox)
+#   Frida               : imports florida-17.9.1.dll only
+#   Native              : imports ak_bootstrap.dll only (zero Frida, private server)
+#   Standalone          : imports ak_bootstrap.dll only (official/Bilibili server, no net redirect / no :8444 sync)
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
 $ServerPy = Join-Path $Root "ak-server\.venv\Scripts\python.exe"
@@ -26,7 +28,7 @@ if (-not (Test-Path $ServerPy)) {
 }
 
 $NeedFrida = ($Mode -eq "Both" -or $Mode -eq "Frida")
-$NeedNative = ($Mode -eq "Both" -or $Mode -eq "Native")
+$NeedNative = ($Mode -eq "Both" -or $Mode -eq "Native" -or $Mode -eq "Standalone")
 
 function Test-ValidPe64Dll([string]$FilePath) {
     if (-not (Test-Path -LiteralPath $FilePath -PathType Leaf)) {
@@ -131,6 +133,7 @@ if ((-not (Test-Path -LiteralPath $BakDll -PathType Leaf)) -and (-not (Test-Vali
 Write-Host "==> Patching Windows PC client (Mode=$Mode): $ResolvedExe" -ForegroundColor Cyan
 
 $EnableImguiInt = if ($DisableImgui) { 0 } else { 1 }
+$DisableBattleTrainerInt = if ($NoBattleTrainer) { 1 } else { 0 }
 $PatchScript = @'
 import hashlib
 import json
@@ -149,6 +152,7 @@ root = Path(sys.argv[3])
 enable_imgui = int(sys.argv[4])
 server_url = sys.argv[5] if len(sys.argv) > 5 and sys.argv[5] else "http://127.0.0.1:8443"
 admin_url = sys.argv[6] if len(sys.argv) > 6 and sys.argv[6] else "http://127.0.0.1:8444"
+disable_battle_trainer = int(sys.argv[7]) if len(sys.argv) > 7 else 0
 
 game_dir = ak_exe.parent
 victim = game_dir / "hgdownloadsdk.dll"
@@ -299,7 +303,7 @@ if manifest_path.is_file():
         pass
 
 need_frida = mode in ("Both", "Frida")
-need_native = mode in ("Both", "Native")
+need_native = mode in ("Both", "Native", "Standalone")
 
 installed_files: list[dict[str, str]] = []
 
@@ -331,17 +335,22 @@ if need_native:
     atomic_copy(boot_src, boot_dst)
     imp = pe.add_import("ak_bootstrap.dll")
     imp.add_entry("_ak_bootstrap_init")
+    standalone_mode = 1 if mode == "Standalone" else 0
+    enable_admin_sync = 0 if mode == "Standalone" else 1
     enable_net_redirect = 1 if mode == "Native" else 0
+    enable_battle_trainer = 0 if disable_battle_trainer else 1
     ini_text = (
         "[native]\n"
         f"server_url={server_url}\n"
         f"admin_url={admin_url}\n"
+        f"standalone_mode={standalone_mode}\n"
+        f"enable_admin_sync={enable_admin_sync}\n"
         f"enable_imgui={enable_imgui}\n"
         f"enable_net_redirect={enable_net_redirect}\n"
         "redirect_asset=0\n"
         "net_bypass_hosts=\n"
         "enable_illust_fallback=1\n"
-        "enable_battle_trainer=1\n"
+        f"enable_battle_trainer={enable_battle_trainer}\n"
         f"mod_dll_path={mod_src.resolve()}\n"
         f"custom_illust_dir={illust_dir.resolve()}\n"
         "native_delay_ms=1500\n"
@@ -416,5 +425,5 @@ if need_native:
     print(f"[OK] Wrote {ini_dst} (server={server_url}, admin={admin_url}, enable_imgui={enable_imgui})")
 '@
 
-$PatchScript | & $ServerPy - $ResolvedExe $Mode $Root $EnableImguiInt $ServerUrl $AdminUrl
+$PatchScript | & $ServerPy - $ResolvedExe $Mode $Root $EnableImguiInt $ServerUrl $AdminUrl $DisableBattleTrainerInt
 if ($LASTEXITCODE -ne 0) { throw "setup-pc patch failed" }
