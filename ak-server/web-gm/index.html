@@ -43,6 +43,8 @@
       <button class="tab" data-tab="snapshots">肉鸽 SL 快照</button>
       <button class="tab" data-tab="special-ops">特殊干员（Touch/铁皮等）</button>
       <button class="tab" data-tab="trainer">局内战斗修改器 &amp; 存档</button>
+      <button class="tab" data-tab="gacha-sandbox">抽卡 &amp; 生息演算</button>
+      <button class="tab" data-tab="slots-illusts">存档槽位 &amp; 立绘工坊</button>
     </nav>
 
     <main class="content">
@@ -84,6 +86,8 @@
               <button class="btn btn-ghost" id="qa-quick-sl">立即保存手动 SL 快照</button>
               <button class="btn btn-ghost" id="qa-king-hp1">国王套就绪（1血 + 30护盾）</button>
               <button class="btn btn-ghost" id="qa-free-shop">当前商店 0 锭白嫖刷新</button>
+              <button class="btn btn-emerald" id="qa-unlock-stages">全关卡三星解锁</button>
+              <button class="btn btn-amber" id="qa-max-currencies">无限抽卡/养成货币</button>
             </div>
             <div class="note-box">
               提示：所有肉鸽与干员修改会立即写入当前玩家存档的 <code>pending_delta</code>，客户端下次请求或重新同步时即刻生效。
@@ -120,10 +124,16 @@
               <div class="field-row-2">
                 <div class="field-row">
                   <label for="cfg-crisis-season">危机合约赛季 (crisis_v2_season)</label>
+                  <select id="cfg-crisis-season-select" class="input input-sm mono season-select">
+                    <option value="">(选择赛季...)</option>
+                  </select>
                   <input type="text" id="cfg-crisis-season" class="input mono" placeholder="crisis_v2_season_5_1" />
                 </div>
                 <div class="field-row">
                   <label for="cfg-tower-season">保全派驻赛季 (tower_season)</label>
+                  <select id="cfg-tower-season-select" class="input input-sm mono season-select">
+                    <option value="">(留空自动最新)</option>
+                  </select>
                   <input type="text" id="cfg-tower-season" class="input mono" placeholder="留空自动最新" />
                 </div>
               </div>
@@ -299,6 +309,25 @@
             </div>
           </div>
         </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div class="inline-group">
+              <h2>隐藏结局一键就绪</h2>
+              <span class="tag tag-amber mono" id="rlv2-endings-theme">--</span>
+            </div>
+            <div class="inline-group">
+              <label class="inline-check-single">
+                <input type="checkbox" id="ending-grant-triggers" checked />
+                <span>同时注入对应结局前置藏品</span>
+              </label>
+              <button class="btn btn-ghost btn-sm" id="btn-refresh-endings">刷新结局</button>
+            </div>
+          </div>
+          <div class="ending-grid" id="rlv2-endings-grid">
+            <div class="empty-cell">等待加载当前主题结局列表...</div>
+          </div>
+        </div>
       </section>
 
       <!-- TAB 3: Relics & Presets -->
@@ -319,6 +348,21 @@
             </div>
           </div>
           <div class="preset-grid" id="preset-grid"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h2>我的自定义藏品套装预设</h2>
+            <span class="tag tag-emerald mono" id="custom-presets-cnt">0 套</span>
+          </div>
+          <div class="custom-preset-bar">
+            <input type="text" id="custom-preset-name" class="input" placeholder="输入预设名称（如：国王攻速流）" />
+            <input type="text" id="custom-preset-desc" class="input" placeholder="备注说明（可选）" />
+            <button class="btn btn-emerald" id="btn-save-custom-preset">将当前已持有藏品存为自定义预设</button>
+          </div>
+          <div class="preset-grid" id="custom-preset-grid">
+            <div class="empty-cell">暂无自定义藏品预设</div>
+          </div>
         </div>
 
         <div class="grid-2-wide">
@@ -486,6 +530,305 @@
               </select>
               <button class="btn btn-ghost btn-sm" id="btn-refresh-backups">刷新备份</button>
               <button class="btn btn-rose btn-sm" id="btn-restore-backup">回滚所选备份</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 7: Gacha Simulator & Sandbox V2/V3 -->
+      <section class="tab-panel" id="tab-gacha-sandbox">
+        <div class="card">
+          <div class="card-header">
+            <div class="inline-group">
+              <h2>全卡池抽卡模拟器</h2>
+              <span class="tag tag-amber mono" id="gacha-selected-pool-tag">未选卡池</span>
+            </div>
+            <div class="inline-group">
+              <button class="btn btn-rose btn-sm" id="btn-gacha-reset-pity">重置保底水位</button>
+            </div>
+          </div>
+
+          <div class="gacha-stats">
+            <div class="stat-pill">
+              <span class="stat-label">当前 6★ 水位</span>
+              <span class="stat-val mono accent-gold" id="gacha-stat-pity6">0</span>
+            </div>
+            <div class="stat-pill">
+              <span class="stat-label">累计抽数</span>
+              <span class="stat-val mono" id="gacha-stat-total">0</span>
+            </div>
+            <div class="stat-pill">
+              <span class="stat-label">6★ 出货</span>
+              <span class="stat-val mono accent-gold" id="gacha-stat-6star">0</span>
+            </div>
+            <div class="stat-pill">
+              <span class="stat-label">5★ 出货</span>
+              <span class="stat-val mono accent-amber" id="gacha-stat-5star">0</span>
+            </div>
+          </div>
+
+          <div class="search-bar">
+            <input type="text" id="gacha-search-input" class="input" placeholder="搜索卡池名称 / ID / UP 干员..." />
+            <select id="gacha-rule-select" class="input input-sm">
+              <option value="">全部规则</option>
+              <option value="NORMAL">NORMAL 常驻/标准</option>
+              <option value="LIMITED">LIMITED 限定</option>
+              <option value="SINGLE">SINGLE 单UP</option>
+              <option value="DOUBLE">DOUBLE 双UP</option>
+              <option value="CLASSIC">CLASSIC 中坚</option>
+              <option value="LINKAGE">LINKAGE 联动</option>
+              <option value="ATTAIN">ATTAIN 定向/特选</option>
+              <option value="NEWBEE">NEWBEE 新手</option>
+            </select>
+            <button class="btn btn-cyan" id="btn-gacha-search">搜索</button>
+          </div>
+
+          <div class="grid-2-wide">
+            <div>
+              <div class="muted small-meta" style="margin-top:0;margin-bottom:8px;">
+                卡池列表 <span class="mono" id="gacha-pool-total">(0)</span> — 点击选中要模拟的卡池
+              </div>
+              <div class="catalog-list gacha-pool-list" id="gacha-pool-list">
+                <div class="empty-cell">等待加载卡池...</div>
+              </div>
+            </div>
+
+            <div class="sub-panel">
+              <div class="form-stack">
+                <div class="field-row">
+                  <label for="gacha-custom-up6">自定义 6★ UP (逗号分隔 charId，可选)</label>
+                  <input type="text" id="gacha-custom-up6" class="input mono" placeholder="如：char_1035_wisdel,char_4087_ines" />
+                </div>
+                <div class="field-row">
+                  <label for="gacha-custom-up5">自定义 5★ UP (逗号分隔 charId，可选)</label>
+                  <input type="text" id="gacha-custom-up5" class="input mono" placeholder="如：char_1011_lava2" />
+                </div>
+                <label class="inline-check-single">
+                  <input type="checkbox" id="gacha-apply-to-box" checked />
+                  <span>出货写入干员仓库 (apply_to_box)</span>
+                </label>
+                <div class="card-actions" style="margin-top:4px;">
+                  <button class="btn btn-cyan" id="btn-gacha-pull-1">单抽 (x1)</button>
+                  <button class="btn btn-amber" id="btn-gacha-pull-10">十连 (x10)</button>
+                </div>
+                <div class="note-box" id="gacha-pool-detail" style="margin-top:4px;">
+                  请先从左侧列表点击选择一个卡池。
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div style="margin-top:16px;">
+            <div class="muted small-meta" style="margin-bottom:8px;">抽卡结果</div>
+            <div class="gacha-grid" id="gacha-results-grid">
+              <div class="empty-cell" style="grid-column:1 / -1;">尚未进行抽卡</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div class="inline-group">
+              <h2>生息演算 GM &amp; SL (SANDBOX_V2 / V3)</h2>
+              <span class="tag mono" id="sandbox-status-tag">--</span>
+            </div>
+            <button class="btn btn-ghost btn-sm" id="btn-sandbox-refresh">刷新状态</button>
+          </div>
+
+          <div class="sandbox-kpi-grid">
+            <div class="stat-pill">
+              <span class="stat-label">天数 / 上限</span>
+              <span class="stat-val mono" id="sb-day">0 / 0</span>
+            </div>
+            <div class="stat-pill">
+              <span class="stat-label">行动点 (AP)</span>
+              <span class="stat-val mono accent-cyan" id="sb-ap">0 / 0</span>
+            </div>
+            <div class="stat-pill">
+              <span class="stat-label">基地等级</span>
+              <span class="stat-val mono accent-amber" id="sb-baselv">0</span>
+            </div>
+            <div class="stat-pill">
+              <span class="stat-label">探索模式</span>
+              <span class="stat-val mono" id="sb-mode">--</span>
+            </div>
+            <div class="stat-pill">
+              <span class="stat-label">材料 / 建材 / BOSS</span>
+              <span class="stat-val mono" id="sb-counts">0 / 0 / 0</span>
+            </div>
+          </div>
+          <div class="mono muted small-meta" id="sb-v3-summary" style="margin-bottom:14px;">V3 摘要: --</div>
+
+          <div class="grid-2">
+            <div class="sub-panel">
+              <h3 class="sub-title">演算数值与区域控制</h3>
+              <div class="prop-grid">
+                <div class="field-row">
+                  <label for="sb-in-day">当前天数 (day)</label>
+                  <input type="number" id="sb-in-day" class="input mono" min="1" />
+                </div>
+                <div class="field-row">
+                  <label for="sb-in-ap">当前行动点 (ap)</label>
+                  <input type="number" id="sb-in-ap" class="input mono" min="0" />
+                </div>
+                <div class="field-row">
+                  <label for="sb-in-max-ap">行动点上限 (max_ap)</label>
+                  <input type="number" id="sb-in-max-ap" class="input mono" min="1" />
+                </div>
+                <div class="field-row">
+                  <label for="sb-in-base-lv">基地等级 (base_lv)</label>
+                  <input type="number" id="sb-in-base-lv" class="input mono" min="1" />
+                </div>
+                <div class="field-row">
+                  <label for="sb-in-explore-mode">探索模式 (explore_mode)</label>
+                  <input type="text" id="sb-in-explore-mode" class="input mono" placeholder="如：NONE / NORMAL / EASY" />
+                </div>
+              </div>
+              <div class="card-actions">
+                <button class="btn btn-cyan" id="btn-sandbox-mutate">应用生息演算修改</button>
+                <button class="btn btn-amber" id="btn-sandbox-max-all">全材料&amp;建材 9999 + 解锁全部区域</button>
+              </div>
+            </div>
+
+            <div class="sub-panel">
+              <h3 class="sub-title">独立生息演算 SL 快照</h3>
+              <div class="search-bar">
+                <input type="text" id="sb-snap-name" class="input" placeholder="输入演算快照名称（如：突袭前 / 扩建完成）..." />
+                <button class="btn btn-cyan" id="btn-sb-create-snap">保存快照</button>
+              </div>
+              <div class="snap-list sb-snap-list" id="sb-snap-list">
+                <div class="empty-cell">暂无生息演算快照</div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 8: Save Slots & Custom Illust Studio -->
+      <section class="tab-panel" id="tab-slots-illusts">
+        <div class="card">
+          <div class="card-header">
+            <div class="inline-group">
+              <h2>多存档槽位切换</h2>
+              <span class="tag mono" id="slots-cnt-tag">0 个槽位</span>
+            </div>
+            <button class="btn btn-ghost btn-sm" id="btn-slots-refresh">刷新槽位</button>
+          </div>
+          <div class="field-row-2">
+            <div class="field-row">
+              <label for="slot-name-input">槽位名称</label>
+              <input type="text" id="slot-name-input" class="input" placeholder="例如：主力满练备份 / 肉鸽开荒档" />
+            </div>
+            <div class="field-row">
+              <label for="slot-note-input">备注说明（可选）</label>
+              <input type="text" id="slot-note-input" class="input" placeholder="记录干员进度、藏品流派或版本备注" />
+            </div>
+          </div>
+          <div class="card-actions" style="margin-bottom:14px;">
+            <button class="btn btn-cyan" id="btn-slot-save">保存当前存档为槽位</button>
+            <button class="btn btn-amber" id="btn-slot-preset-allmax">生成全图鉴满练档 (all_max)</button>
+            <button class="btn btn-emerald" id="btn-slot-preset-starter">生成肉鸽开荒档 (starter_rlv2)</button>
+          </div>
+          <div class="snap-list" id="slots-list">
+            <div class="empty-cell">暂无存档槽位</div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div class="inline-group">
+              <h2>可视化自定义立绘工坊</h2>
+              <span class="tag tag-amber mono" id="illust-count-tag">0 张</span>
+            </div>
+            <button class="btn btn-ghost btn-sm" id="btn-illust-refresh">刷新立绘库</button>
+          </div>
+
+          <div class="grid-2" style="margin-bottom:14px;">
+            <label class="switch-row">
+              <div>
+                <div class="switch-title">启用自定义立绘 (enabled)</div>
+                <div class="switch-desc">启用本地立绘替换与回退规则</div>
+              </div>
+              <input type="checkbox" id="illust-enabled" class="toggle-input" />
+            </label>
+            <label class="switch-row">
+              <div>
+                <div class="switch-title">缺失立绘使用占位图 (missing_use_placeholder_png)</div>
+                <div class="switch-desc">未找到立绘时自动回退到 _placeholder.png</div>
+              </div>
+              <input type="checkbox" id="illust-placeholder" class="toggle-input" />
+            </label>
+          </div>
+
+          <div class="grid-2" style="margin-bottom:16px;">
+            <div class="sub-panel">
+              <h3 class="sub-title">上传自定义 PNG 立绘</h3>
+              <div class="field-row">
+                <label for="illust-filename-input">目标文件名 (.png)</label>
+                <input type="text" id="illust-filename-input" class="input mono" placeholder="如：touch_e2.png" />
+              </div>
+              <div class="card-actions">
+                <label class="btn btn-ghost btn-sm file-btn">
+                  选择本地 PNG 文件
+                  <input type="file" id="illust-file-input" accept=".png,image/png" hidden />
+                </label>
+                <button class="btn btn-cyan btn-sm" id="btn-illust-upload">上传 PNG</button>
+              </div>
+              <div class="illust-preview-box hidden" id="illust-preview-wrap">
+                <img id="illust-preview-img" alt="本地 PNG 预览" />
+                <div class="muted mono small-meta" id="illust-preview-meta"></div>
+              </div>
+            </div>
+
+            <div class="sub-panel">
+              <h3 class="sub-title">绑定立绘覆盖规则 (Override)</h3>
+              <div class="form-stack">
+                <div class="field-row">
+                  <label for="illust-target-select">推荐目标 (suggested_targets)</label>
+                  <select id="illust-target-select" class="input mono">
+                    <option value="">(选择推荐目标...)</option>
+                  </select>
+                </div>
+                <div class="field-row">
+                  <label for="illust-target-custom">或手动输入 target_id（优先于下拉）</label>
+                  <input type="text" id="illust-target-custom" class="input mono" placeholder="例如：char_508_aguard_2" />
+                </div>
+                <div class="field-row">
+                  <label for="illust-file-select">绑定 PNG 文件</label>
+                  <select id="illust-file-select" class="input mono">
+                    <option value="">(选择 PNG 文件...)</option>
+                  </select>
+                </div>
+                <div class="card-actions" style="margin-top:2px;">
+                  <button class="btn btn-amber" id="btn-illust-bind">绑定并热重载</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div style="margin-bottom:16px;">
+            <h3 class="sub-title">已生效覆盖绑定 (overrides)</h3>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>目标 ID</th>
+                    <th>绑定 PNG</th>
+                    <th>预览</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody id="illust-overrides-tbody">
+                  <tr><td colspan="4" class="empty-cell">暂无覆盖绑定规则</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div>
+            <h3 class="sub-title">PNG 图库</h3>
+            <div class="illust-gallery" id="illust-gallery-grid">
+              <div class="empty-cell" style="grid-column:1 / -1;">暂无自定义立绘文件</div>
             </div>
           </div>
         </div>

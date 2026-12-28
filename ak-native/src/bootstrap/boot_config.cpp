@@ -151,6 +151,10 @@ bool ParseIniFile(const wchar_t *iniPath, AkConfig *cfg)
         }
         else if (_stricmp(k, "toggle_key") == 0)
             cfg->toggle_key = ParseToggleKey(v, cfg->toggle_key);
+        else if (_stricmp(k, "redirect_asset") == 0)
+            cfg->redirect_asset = ParseBool(v, cfg->redirect_asset);
+        else if (_stricmp(k, "net_bypass_hosts") == 0)
+            CopyStr(cfg->net_bypass_hosts, sizeof(cfg->net_bypass_hosts), v);
     }
 
     fclose(f);
@@ -174,6 +178,8 @@ void BootConfigInitDefaults(AkConfig *cfg)
     cfg->enable_battle_trainer = 1;
     cfg->native_delay_ms = 1500;
     cfg->toggle_key = VK_INSERT;
+    cfg->redirect_asset = 0;
+    cfg->net_bypass_hosts[0] = 0;
 }
 
 bool BootConfigLoad(HMODULE selfMod, AkConfig *cfg, char *loadedPathUtf8, int loadedPathCap)

@@ -325,12 +325,17 @@ void DrawOverviewTab()
     bool netEn = netSt.enabled;
     if (ImGui::Checkbox("Wave 2 原生网络重定向 (去 Frida)", &netEn))
         ak::net_redirect::SetEnabled(netEn);
+    ImGui::SameLine(0, 16);
+    bool redirAsset = netSt.redirect_asset;
+    if (ImGui::Checkbox("重定向资源 CDN (redirect_asset)", &redirAsset))
+        ak::net_redirect::SetRedirectAsset(redirAsset);
     ImGui::SameLine(0, 12);
     ImGui::TextColored(netSt.hooks_installed ? ui::kOk : ui::kDim,
-                       "状态: %s (%d hooks, 重定向 %llu 次)",
+                       "状态: %s (%d hooks, 重定向 %llu 次, 绕过 %llu 次)",
                        netSt.hooks_installed ? "Active" : "未激活",
                        netSt.hook_count,
-                       (unsigned long long)netSt.redirected_count);
+                       (unsigned long long)netSt.redirected_count,
+                       (unsigned long long)netSt.bypassed_count);
     if (!netSt.last_rewritten_url.empty())
         ImGui::TextDisabled("最近重定向: %s", netSt.last_rewritten_url.c_str());
 }
@@ -1243,6 +1248,18 @@ void DrawTrainerSyncSubTab()
 
     if (localChanged)
         ak::battle_trainer::UpdateControls(st);
+
+    ImGui::Separator();
+    bool enableHotkeys = st.enable_hotkeys;
+    if (ImGui::Checkbox("局内快捷热键 (F7 开关 / F8 倍速 / F9 清场 / F10 胜利)", &enableHotkeys))
+    {
+        st.enable_hotkeys = enableHotkeys;
+        ak::battle_trainer::UpdateControls(st);
+    }
+    ImGui::SameLine(0, 12);
+    ImGui::TextColored(st.enabled ? ui::kOk : ui::kWarn,
+                       "[%s | %.2fx]", st.enabled ? "已启用" : "已暂停", st.speed_mult);
+    ImGui::TextDisabled("  F7 开关修改器 | F8 倍速循环 (1x->2x->4x->1x) | F9 秒杀全敌 | F10 直接胜利 (仅战斗中且 ImGui 未捕获键盘时生效)");
 
     if (!st.recent_commands.empty())
     {

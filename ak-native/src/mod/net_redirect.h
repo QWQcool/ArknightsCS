@@ -14,9 +14,11 @@ namespace ak::net_redirect {
 struct Status {
     bool        enabled = false;
     bool        hooks_installed = false;
+    bool        redirect_asset = false;
     int         hook_count = 0;
     std::string server_url;
     uint64_t    redirected_count = 0;
+    uint64_t    bypassed_count = 0;
     std::string last_original_url;
     std::string last_rewritten_url;
     std::string last_error;
@@ -25,6 +27,7 @@ struct Status {
 bool   Init(const AkConfig *cfg);
 void   Shutdown();
 void   SetEnabled(bool enabled);
+void   SetRedirectAsset(bool enabled);
 void   SetServerUrl(const std::string &url);
 Status GetStatus();
 

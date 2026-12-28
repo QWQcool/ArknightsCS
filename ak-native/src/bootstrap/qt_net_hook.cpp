@@ -25,7 +25,10 @@ volatile LONG   g_curlFound = 0;
 volatile LONG   g_curlHooksInstalled = 0;
 volatile LONG   g_hookCount = 0;
 volatile LONG64 g_redirectCount = 0;
+volatile LONG64 g_bypassedCount = 0;
+volatile LONG   g_redirectAsset = 0;
 char            g_targetServer[256] = { 0 };
+char            g_bypassHosts[512] = { 0 };
 char            g_note[256] = "Wave 2 idle";
 bool            g_qtTried = false;
 bool            g_curlTried = false;
@@ -35,6 +38,76 @@ bool EndsWithIgnoreCase(const char *s, size_t len, const char *suffix)
     size_t slen = strlen(suffix);
     if (len < slen) return false;
     return _strnicmp(s + (len - slen), suffix, slen) == 0;
+}
+
+bool ContainsIgnoreCase(const char *hay, size_t hayLen, const char *needle)
+{
+    size_t nlen = strlen(needle);
+    if (nlen == 0 || hayLen < nlen) return false;
+    for (size_t i = 0; i + nlen <= hayLen; ++i)
+    {
+        if (_strnicmp(hay + i, needle, nlen) == 0)
+            return true;
+    }
+    return false;
+}
+
+bool IsHostInCustomBypass(const char *host, size_t hostLen)
+{
+    const char *p = g_bypassHosts;
+    while (*p)
+    {
+        while (*p == ' ' || *p == '\t' || *p == ',') ++p;
+        if (!*p) break;
+        const char *start = p;
+        while (*p && *p != ',') ++p;
+        const char *end = p;
+        while (end > start && (end[-1] == ' ' || end[-1] == '\t')) --end;
+        size_t tokLen = (size_t)(end - start);
+        if (tokLen == 0) continue;
+        if (start[0] == '.')
+        {
+            if (hostLen >= tokLen && _strnicmp(host + (hostLen - tokLen), start, tokLen) == 0)
+                return true;
+        }
+        else
+        {
+            if (hostLen == tokLen && _strnicmp(host, start, tokLen) == 0)
+                return true;
+        }
+    }
+    return false;
+}
+
+bool IsStaticAssetBypass(const char *host, size_t hostLen, const char *pathStart)
+{
+    if (InterlockedCompareExchange(&g_redirectAsset, 0, 0) != 0)
+        return false;
+
+    bool isAssetHost =
+        strcmp(host, "ak.hycdn.cn") == 0 ||
+        EndsWithIgnoreCase(host, hostLen, ".hycdn.cn") ||
+        strcmp(host, "ak-fs.hypergryph.com") == 0 ||
+        EndsWithIgnoreCase(host, hostLen, ".hdslb.com");
+    if (!isAssetHost || !pathStart || !pathStart[0])
+        return false;
+
+    const char *pathEnd = pathStart;
+    while (*pathEnd && *pathEnd != '?' && *pathEnd != '#')
+        ++pathEnd;
+    size_t pathLen = (size_t)(pathEnd - pathStart);
+    if (ContainsIgnoreCase(pathStart, pathLen, "/assetbundle/"))
+        return true;
+
+    static const char *const kExts[] = {
+        ".ab", ".dat", ".zip", ".mp4", ".usm", ".wem", ".pck", ".png", ".jpg"
+    };
+    for (size_t i = 0; i < sizeof(kExts) / sizeof(kExts[0]); ++i)
+    {
+        if (EndsWithIgnoreCase(pathStart, pathLen, kExts[i]))
+            return true;
+    }
+    return false;
 }
 
 bool RewriteUrl(const char *url, char *out, size_t outCap)
@@ -75,16 +148,27 @@ bool RewriteUrl(const char *url, char *out, size_t outCap)
         host[i] = (char)tolower((unsigned char)hostStart[i]);
     host[hostLen] = 0;
 
-    // Never redirect loopback traffic or AntiCheatExpert endpoints
+    // Never redirect loopback traffic
     if (strcmp(host, "127.0.0.1") == 0 ||
         strcmp(host, "localhost") == 0 ||
         strcmp(host, "::1") == 0 ||
         strcmp(host, "[::1]") == 0 ||
-        strcmp(host, "0.0.0.0") == 0 ||
-        strcmp(host, "anticheatexpert.com") == 0 ||
-        EndsWithIgnoreCase(host, hostLen, ".anticheatexpert.com") ||
-        EndsWithIgnoreCase(host, hostLen, ".ace.qq.com"))
+        strcmp(host, "0.0.0.0") == 0)
     {
+        return false;
+    }
+
+    // Bypass AntiCheatExpert, crash/telemetry, custom bypass hosts, and static asset CDNs
+    if (strcmp(host, "anticheatexpert.com") == 0 ||
+        EndsWithIgnoreCase(host, hostLen, ".anticheatexpert.com") ||
+        EndsWithIgnoreCase(host, hostLen, ".ace.qq.com") ||
+        ContainsIgnoreCase(host, hostLen, "crashsight") ||
+        strcmp(host, "bugly.qq.com") == 0 ||
+        EndsWithIgnoreCase(host, hostLen, ".bugly.qq.com") ||
+        IsHostInCustomBypass(host, hostLen) ||
+        IsStaticAssetBypass(host, hostLen, pathStart))
+    {
+        InterlockedIncrement64(&g_bypassedCount);
         return false;
     }
 
@@ -106,9 +190,10 @@ void UpdateNote()
     int qtOk = (int)InterlockedCompareExchange(&g_qtHooksInstalled, 0, 0);
     int curlOk = (int)InterlockedCompareExchange(&g_curlHooksInstalled, 0, 0);
     long long hits = (long long)InterlockedCompareExchange64(&g_redirectCount, 0, 0);
+    long long bypassed = (long long)InterlockedCompareExchange64(&g_bypassedCount, 0, 0);
     _snprintf_s(g_note, sizeof(g_note), _TRUNCATE,
-                "hooks=%d (qt5=%s, libcurl=%s) redirected=%lld",
-                totalHooks, qtOk ? "active" : "wait", curlOk ? "active" : "wait", hits);
+                "hooks=%d (qt5=%s, libcurl=%s) redirected=%lld bypassed=%lld",
+                totalHooks, qtOk ? "active" : "wait", curlOk ? "active" : "wait", hits, bypassed);
 }
 
 // ============================================================================
@@ -430,6 +515,10 @@ bool AkQtNetHook_Install(const AkConfig *cfg)
     g_targetServer[sizeof(g_targetServer) - 1] = 0;
     size_t n = strlen(g_targetServer);
     while (n > 0 && g_targetServer[n - 1] == '/') g_targetServer[--n] = 0;
+
+    strncpy(g_bypassHosts, cfg->net_bypass_hosts, sizeof(g_bypassHosts) - 1);
+    g_bypassHosts[sizeof(g_bypassHosts) - 1] = 0;
+    InterlockedExchange(&g_redirectAsset, cfg->redirect_asset ? 1 : 0);
 
     InterlockedExchange(&g_enabled, 1);
     TryAttachQt5();

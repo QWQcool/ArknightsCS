@@ -19,7 +19,9 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 import uvicorn
 
+from .admin.gameplay_router import router as gameplay_router
 from .admin.router import router as admin_router
+from .admin.workshop_router import router as workshop_router
 from .const.filepath import CONFIG_JSON
 from .util.const_json_loader import const_json_loader
 from .util.db_manager import IS_DB_READY, clear_db_pool, get_db_conn_or_pool
@@ -57,6 +59,8 @@ app.add_middleware(
 )
 
 app.include_router(admin_router)
+app.include_router(gameplay_router)
+app.include_router(workshop_router)
 
 
 def _serve_web_gm_file(filename: str, media_type: str | None = None) -> FileResponse:

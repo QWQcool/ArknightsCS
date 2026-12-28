@@ -111,6 +111,8 @@ if need_native:
         "admin_url=http://127.0.0.1:8444\n"
         f"enable_imgui={enable_imgui}\n"
         f"enable_net_redirect={enable_net_redirect}\n"
+        "redirect_asset=0\n"
+        "net_bypass_hosts=\n"
         "enable_illust_fallback=1\n"
         "enable_battle_trainer=1\n"
         f"mod_dll_path={mod_src.resolve()}\n"

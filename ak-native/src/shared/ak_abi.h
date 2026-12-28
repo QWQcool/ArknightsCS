@@ -15,7 +15,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define AK_ABI_VERSION 1
+#define AK_ABI_VERSION 2
 
 #ifdef __cplusplus
 extern "C" {
@@ -40,6 +40,8 @@ typedef struct AkConfig {
     int32_t enable_battle_trainer;    // Default: 1
     int32_t native_delay_ms;          // Default: 1500
     int32_t toggle_key;               // Default: 0x2D (VK_INSERT)
+    int32_t redirect_asset;           // Default: 0 (1 = also redirect static asset/media CDN URLs)
+    char    net_bypass_hosts[512];    // Comma-separated extra hosts or .suffixes to bypass
 } AkConfig;
 
 typedef void* (*AkImGuiAllocFn)(size_t sz, void* user_data);

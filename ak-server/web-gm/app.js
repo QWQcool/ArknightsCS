@@ -9,6 +9,13 @@
     trainer: null,
     specialOps: null,
     relicTheme: "rogue_5",
+    endingsTheme: "",
+    seasons: null,
+    gachaPools: [],
+    selectedPoolId: "",
+    illustDataBase64: "",
+    illustFiles: [],
+    slots: [],
   };
 
   const TRAINER_TOGGLES = [
@@ -114,6 +121,15 @@
         } else if (target === "trainer") {
           loadTrainer();
           loadImportBackups();
+        } else if (target === "rlv2-build") {
+          loadRlv2Endings();
+        } else if (target === "gacha-sandbox") {
+          loadGachaPools();
+          loadSandboxState();
+          loadSandboxSnapshots();
+        } else if (target === "slots-illusts") {
+          loadSlots();
+          loadIllustsState();
         }
       });
     });
@@ -146,7 +162,93 @@
     $("cfg-faketime").value = cfg.faketime != null ? cfg.faketime : -1;
     $("cfg-crisis-season").value = cfg.crisis_v2_season || "";
     $("cfg-tower-season").value = cfg.tower_season || "";
+    syncSeasonDropdowns();
     updateAutoSlBadge(Boolean(cfg.auto_sl));
+  }
+
+  function normalizeSeasonItems(raw) {
+    if (!Array.isArray(raw)) return [];
+    return raw
+      .map((it) => {
+        if (typeof it === "string") return { id: it, label: it };
+        if (it && typeof it === "object") {
+          const id = it.id || it.season_id || it.value || "";
+          const name = it.name || it.label || it.title || "";
+          return { id, label: name && name !== id ? `${name} (${id})` : id };
+        }
+        return null;
+      })
+      .filter((x) => x && x.id);
+  }
+
+  function syncSeasonDropdowns() {
+    const crisisSel = $("cfg-crisis-season-select");
+    const towerSel = $("cfg-tower-season-select");
+    const crisisVal = $("cfg-crisis-season").value.trim();
+    const towerVal = $("cfg-tower-season").value.trim();
+    if (crisisSel) {
+      crisisSel.value = [...crisisSel.options].some((o) => o.value === crisisVal) ? crisisVal : "";
+    }
+    if (towerSel) {
+      towerSel.value = [...towerSel.options].some((o) => o.value === towerVal) ? towerVal : "";
+    }
+  }
+
+  async function loadSeasons() {
+    try {
+      const data = await api("/api/admin/seasons");
+      state.seasons = data;
+      const crisisList = normalizeSeasonItems(data.crisis_v2_seasons || data.crisis_v2 || data.crisis || []);
+      const towerList = normalizeSeasonItems(data.tower_seasons || data.tower || []);
+
+      const crisisSel = $("cfg-crisis-season-select");
+      const towerSel = $("cfg-tower-season-select");
+      if (crisisSel) {
+        crisisSel.innerHTML =
+          '<option value="">(选择赛季...)</option>' +
+          crisisList.map((s) => `<option value="${esc(s.id)}">${esc(s.label)}</option>`).join("");
+      }
+      if (towerSel) {
+        towerSel.innerHTML =
+          '<option value="">(留空自动最新)</option>' +
+          towerList.map((s) => `<option value="${esc(s.id)}">${esc(s.label)}</option>`).join("");
+      }
+      syncSeasonDropdowns();
+    } catch (e) {
+      // Non-fatal if seasons list endpoint is unavailable during partial rollout
+    }
+  }
+
+  async function quickUnlockStages() {
+    try {
+      const res = await api("/api/admin/player/unlock-stages", {
+        method: "POST",
+        body: { player_id: state.playerId, prefix: "" },
+      });
+      const cnt = res.unlocked_count ?? res.count ?? res.stages_unlocked ?? "";
+      toast(cnt !== "" ? `已全关卡三星解锁（共 ${cnt} 关）` : "已执行全关卡三星解锁", "ok");
+    } catch (e) {
+      toast(`解锁关卡失败: ${e.message}`, "err");
+    }
+  }
+
+  async function quickMaxCurrencies() {
+    try {
+      await api("/api/admin/player/currencies", {
+        method: "POST",
+        body: {
+          player_id: state.playerId,
+          diamond_shard: 999999,
+          gacha_ticket: 999,
+          ten_gacha_ticket: 99,
+          android_diamond: 9999,
+          gold: 99999999,
+        },
+      });
+      toast("已发放无限抽卡与养成货币", "ok");
+    } catch (e) {
+      toast(`发放货币失败: ${e.message}`, "err");
+    }
   }
 
   function updateAutoSlBadge(enabled) {
@@ -166,6 +268,7 @@
       };
       const res = await api("/api/admin/config", { method: "POST", body: payload });
       updateAutoSlBadge(Boolean(res.config.auto_sl));
+      syncSeasonDropdowns();
       toast("全局配置已保存并热重载", "ok");
     } catch (e) {
       toast(`保存配置失败: ${e.message}`, "err");
@@ -230,6 +333,13 @@
 
     renderSquadTable(r.troop_chars || []);
     renderOwnedRelics(r.relics || []);
+    const activeTheme = (r && r.theme) || state.relicTheme || "rogue_5";
+    if (activeTheme !== state.endingsTheme) {
+      const buildPanel = $("tab-rlv2-build");
+      if (buildPanel && buildPanel.classList.contains("active")) {
+        loadRlv2Endings(activeTheme);
+      }
+    }
   }
 
   function renderSquadTable(chars) {
@@ -368,6 +478,73 @@
     }
   }
 
+  async function loadRlv2Endings(themeOverride) {
+    const theme = themeOverride || (state.rlv2 && state.rlv2.theme) || state.relicTheme || "rogue_5";
+    const badge = $("rlv2-endings-theme");
+    const grid = $("rlv2-endings-grid");
+    if (!grid) return;
+    if (badge) badge.textContent = theme;
+    try {
+      const data = await api(`/api/admin/rlv2/endings${qp({ theme })}`);
+      state.endingsTheme = theme;
+      const endings = data.endings || data.items || [];
+      if (!endings.length) {
+        grid.innerHTML = '<div class="empty-cell">当前主题暂无可锁定的隐藏结局</div>';
+        return;
+      }
+      grid.innerHTML = endings
+        .map((ed) => {
+          const eid = ed.ending_id || ed.id || "";
+          const triggers = ed.trigger_relics || ed.relic_ids || ed.relics || [];
+          const triggerChips = triggers
+            .map((t) => {
+              const label = typeof t === "string" ? t : (t.name || t.id || "");
+              return `<span class="chip">${esc(label)}</span>`;
+            })
+            .join("");
+          return `
+          <div class="ending-card">
+            <div>
+              <div class="item-title">
+                <h3>${esc(ed.name || eid)}</h3>
+                <span class="tag mono">${esc(eid)}</span>
+              </div>
+              <p class="preset-desc">${esc(ed.desc || ed.usage || "")}</p>
+              ${triggerChips ? `<div class="chip-list">${triggerChips}</div>` : ""}
+            </div>
+            <button class="btn btn-amber btn-sm" data-lock-ending="${esc(eid)}">锁定此结局</button>
+          </div>`;
+        })
+        .join("");
+
+      grid.querySelectorAll("[data-lock-ending]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          try {
+            const grantTriggers = Boolean($("ending-grant-triggers") && $("ending-grant-triggers").checked);
+            const res = await api("/api/admin/rlv2/ending", {
+              method: "POST",
+              body: {
+                player_id: state.playerId,
+                ending_id: btn.dataset.lockEnding,
+                grant_trigger_relics: grantTriggers,
+              },
+            });
+            if (res.state) {
+              renderRlv2State(res.state);
+            } else {
+              await loadRlv2State();
+            }
+            toast(`已锁定结局: ${btn.dataset.lockEnding}`, "ok");
+          } catch (e) {
+            toast(`锁定结局失败: ${e.message}`, "err");
+          }
+        });
+      });
+    } catch (e) {
+      grid.innerHTML = `<div class="empty-cell">加载结局失败: ${esc(e.message)}</div>`;
+    }
+  }
+
   // -------------------------------------------------------------------------
   // Relics, Presets & Catalog
   // -------------------------------------------------------------------------
@@ -408,6 +585,120 @@
       });
     } catch (e) {
       toast(`加载套装失败: ${e.message}`, "err");
+    }
+    loadCustomPresets();
+  }
+
+  async function loadCustomPresets() {
+    const theme = $("relic-theme-select").value;
+    const grid = $("custom-preset-grid");
+    const cnt = $("custom-presets-cnt");
+    if (!grid) return;
+    try {
+      const data = await api(`/api/admin/rlv2/custom-presets${qp({ theme })}`);
+      const presets = data.presets || data.items || [];
+      if (cnt) cnt.textContent = `${presets.length} 套`;
+      if (!presets.length) {
+        grid.innerHTML = '<div class="empty-cell">当前主题暂无自定义藏品预设</div>';
+        return;
+      }
+      grid.innerHTML = presets
+        .map((p) => {
+          const pid = p.id || p.preset_id || "";
+          const rids = p.relic_ids || [];
+          const chips = (p.relics || rids)
+            .slice(0, 12)
+            .map((r) => `<span class="chip">${esc(typeof r === "string" ? r : (r.name || r.id))}</span>`)
+            .join("");
+          return `
+          <div class="preset-card">
+            <div>
+              <div class="item-title">
+                <h3>${esc(p.name || pid)}</h3>
+                <span class="tag">${esc(p.theme || theme)}</span>
+              </div>
+              <p class="preset-desc">${esc(p.desc || `${rids.length} 件藏品`)}</p>
+              <div class="chip-list">${chips}</div>
+            </div>
+            <div class="inline-group">
+              <button class="btn btn-cyan btn-sm" data-apply-custom-preset="${esc(pid)}">应用</button>
+              <button class="btn btn-rose btn-sm" data-del-custom-preset="${esc(pid)}">删除</button>
+            </div>
+          </div>`;
+        })
+        .join("");
+
+      grid.querySelectorAll("[data-apply-custom-preset]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          try {
+            const res = await api(
+              `/api/admin/rlv2/custom-presets/${encodeURIComponent(btn.dataset.applyCustomPreset)}/apply`,
+              { method: "POST", body: { player_id: state.playerId } }
+            );
+            if (res.state) {
+              renderRlv2State(res.state);
+            } else {
+              await loadRlv2State();
+            }
+            const addedLen = Array.isArray(res.added) ? res.added.length : null;
+            toast(addedLen !== null ? `已应用自定义预设，新增 ${addedLen} 件藏品` : "已应用自定义预设", "ok");
+          } catch (e) {
+            toast(`应用预设失败: ${e.message}`, "err");
+          }
+        });
+      });
+
+      grid.querySelectorAll("[data-del-custom-preset]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          try {
+            await api(
+              `/api/admin/rlv2/custom-presets/${encodeURIComponent(btn.dataset.delCustomPreset)}`,
+              { method: "DELETE" }
+            );
+            toast("自定义预设已删除", "ok");
+            loadCustomPresets();
+          } catch (e) {
+            toast(`删除预设失败: ${e.message}`, "err");
+          }
+        });
+      });
+    } catch (e) {
+      grid.innerHTML = `<div class="empty-cell">加载自定义预设失败: ${esc(e.message)}</div>`;
+    }
+  }
+
+  async function saveCurrentAsCustomPreset() {
+    const name = $("custom-preset-name").value.trim();
+    const desc = $("custom-preset-desc").value.trim();
+    const theme = $("relic-theme-select").value;
+    if (!name) {
+      toast("请输入自定义预设名称", "err");
+      return;
+    }
+    const owned = (state.rlv2 && state.rlv2.relics) || [];
+    const seen = new Set();
+    const relicIds = [];
+    owned.forEach((r) => {
+      if (r && r.id && !seen.has(r.id)) {
+        seen.add(r.id);
+        relicIds.push(r.id);
+      }
+    });
+    if (!relicIds.length) {
+      toast("当前对局尚未持有任何藏品", "err");
+      return;
+    }
+    try {
+      await api("/api/admin/rlv2/custom-presets", {
+        method: "POST",
+        body: { name, theme, relic_ids: relicIds, desc },
+      });
+      $("custom-preset-name").value = "";
+      $("custom-preset-desc").value = "";
+      toast(`已保存自定义预设 "${name}"（${relicIds.length} 件）`, "ok");
+      loadCustomPresets();
+    } catch (e) {
+      toast(`保存预设失败: ${e.message}`, "err");
     }
   }
 
@@ -925,12 +1216,605 @@
   }
 
   // -------------------------------------------------------------------------
+  // Gacha Simulator & Sandbox V2 / V3
+  // -------------------------------------------------------------------------
+  function parseIdList(raw) {
+    return String(raw || "")
+      .split(/[,，\s]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+
+  function normalizeStars(item) {
+    if (typeof item.stars === "number" && item.stars >= 1) return item.stars;
+    const r = item.rarity;
+    if (typeof r === "string") {
+      const m = r.match(/TIER_(\d)/i);
+      if (m) return parseInt(m[1], 10);
+      const n = parseInt(r, 10);
+      if (!Number.isNaN(n)) return n <= 2 ? n + 1 : n;
+    }
+    if (typeof r === "number") {
+      return r <= 2 ? r + 1 : r;
+    }
+    return 3;
+  }
+
+  function renderGachaStats(stats) {
+    if (!stats) return;
+    $("gacha-stat-pity6").textContent = stats.pity_6 ?? 0;
+    $("gacha-stat-total").textContent = stats.total_pulls ?? 0;
+    $("gacha-stat-6star").textContent = stats.six_star_count ?? 0;
+    $("gacha-stat-5star").textContent = stats.five_star_count ?? 0;
+  }
+
+  function selectGachaPool(poolId) {
+    state.selectedPoolId = poolId;
+    const pool = state.gachaPools.find((p) => (p.pool_id || p.id) === poolId);
+    $("gacha-selected-pool-tag").textContent = pool ? (pool.name || poolId) : (poolId || "未选卡池");
+    const detail = $("gacha-pool-detail");
+    if (pool) {
+      const rule = pool.rule_type || pool.ruleType || "--";
+      const up6 = (pool.up_6 || pool.up6 || []).join(", ");
+      const up5 = (pool.up_5 || pool.up5 || []).join(", ");
+      detail.innerHTML =
+        `<div><b>已选卡池:</b> ${esc(pool.name || poolId)} <code class="mono">${esc(poolId)}</code> · <span class="tag">${esc(rule)}</span></div>` +
+        (up6 ? `<div class="small-meta">6★ UP: <span class="mono accent-gold">${esc(up6)}</span></div>` : "") +
+        (up5 ? `<div class="small-meta">5★ UP: <span class="mono accent-amber">${esc(up5)}</span></div>` : "");
+    } else {
+      detail.textContent = "请先从左侧列表点击选择一个卡池。";
+    }
+    document.querySelectorAll("#gacha-pool-list .pool-row").forEach((el) => {
+      el.classList.toggle("selected", el.dataset.poolId === poolId);
+    });
+  }
+
+  async function loadGachaPools() {
+    const q = $("gacha-search-input") ? $("gacha-search-input").value.trim() : "";
+    const ruleType = $("gacha-rule-select") ? $("gacha-rule-select").value : "";
+    const list = $("gacha-pool-list");
+    if (!list) return;
+    try {
+      const data = await api(`/api/admin/gacha/pools${qp({ q, rule_type: ruleType, limit: 80 })}`);
+      const pools = data.pools || data.items || [];
+      state.gachaPools = pools;
+      const total = data.total ?? pools.length;
+      $("gacha-pool-total").textContent = `(${total} / 显示 ${pools.length})`;
+      if (data.stats) renderGachaStats(data.stats);
+
+      if (!pools.length) {
+        list.innerHTML = '<div class="empty-cell">未找到匹配的卡池</div>';
+        return;
+      }
+
+      list.innerHTML = pools
+        .map((p) => {
+          const pid = p.pool_id || p.id || "";
+          const rule = p.rule_type || p.ruleType || "";
+          const upPreview = [].concat(p.up_6 || p.up6 || []).slice(0, 3).join(", ");
+          const selected = pid === state.selectedPoolId ? "selected" : "";
+          return `
+          <div class="item-row pool-row ${selected}" data-pool-id="${esc(pid)}">
+            <div class="item-row-main">
+              <div class="item-title">
+                <span>${esc(p.name || pid)}</span>
+                ${rule ? `<span class="tag">${esc(rule)}</span>` : ""}
+              </div>
+              <div class="item-sub mono">${esc(pid)}${upPreview ? ` · UP: ${esc(upPreview)}` : ""}</div>
+            </div>
+          </div>`;
+        })
+        .join("");
+
+      list.querySelectorAll(".pool-row").forEach((row) => {
+        row.addEventListener("click", () => selectGachaPool(row.dataset.poolId));
+      });
+
+      if (!state.selectedPoolId && pools.length) {
+        selectGachaPool(pools[0].pool_id || pools[0].id || "");
+      } else if (state.selectedPoolId) {
+        selectGachaPool(state.selectedPoolId);
+      }
+    } catch (e) {
+      list.innerHTML = `<div class="empty-cell">加载卡池失败: ${esc(e.message)}</div>`;
+    }
+  }
+
+  async function doGachaPull(count) {
+    if (!state.selectedPoolId) {
+      toast("请先选择一个卡池", "err");
+      return;
+    }
+    try {
+      const payload = {
+        player_id: state.playerId,
+        pool_id: state.selectedPoolId,
+        count,
+        custom_up_6: parseIdList($("gacha-custom-up6").value),
+        custom_up_5: parseIdList($("gacha-custom-up5").value),
+        apply_to_box: $("gacha-apply-to-box").checked,
+      };
+      const res = await api("/api/admin/gacha/pull", { method: "POST", body: payload });
+      if (res.stats) renderGachaStats(res.stats);
+      const results = res.results || res.pulls || [];
+      const grid = $("gacha-results-grid");
+      if (!results.length) {
+        grid.innerHTML = '<div class="empty-cell" style="grid-column:1 / -1;">无抽卡结果返回</div>';
+        return;
+      }
+      grid.innerHTML = results
+        .map((r) => {
+          const stars = Math.max(3, Math.min(6, normalizeStars(r)));
+          const isUp = Boolean(r.is_up || r.up);
+          const isNew = Boolean(r.is_new || r.new);
+          const cid = r.char_id || r.charId || r.id || "";
+          const name = r.name || cid;
+          const prof = r.profession_cn || r.profession || "";
+          return `
+          <div class="gacha-card rarity-${stars}">
+            <div class="gacha-badges">
+              ${isUp ? '<span class="badge-up">UP</span>' : ""}
+              ${isNew ? '<span class="badge-new">NEW</span>' : ""}
+            </div>
+            <div class="op-stars">${"★".repeat(stars)}</div>
+            <div class="gacha-name">${esc(name)}</div>
+            <div class="item-sub mono">${esc(cid)}${prof ? ` · ${esc(prof)}` : ""}</div>
+          </div>`;
+        })
+        .join("");
+
+      const sixCnt = results.filter((r) => normalizeStars(r) >= 6).length;
+      toast(`完成 ${count} 抽${sixCnt ? ` — 恭喜获得 ${sixCnt} 名 6★！` : ""}`, "ok");
+    } catch (e) {
+      toast(`抽卡失败: ${e.message}`, "err");
+    }
+  }
+
+  async function resetGachaPity() {
+    try {
+      const res = await api("/api/admin/gacha/reset-pity", {
+        method: "POST",
+        body: { player_id: state.playerId },
+      });
+      if (res.stats) {
+        renderGachaStats(res.stats);
+      } else {
+        $("gacha-stat-pity6").textContent = "0";
+      }
+      toast("已重置保底水位", "ok");
+    } catch (e) {
+      toast(`重置保底失败: ${e.message}`, "err");
+    }
+  }
+
+  function renderSandboxState(sb) {
+    if (!sb) return;
+    const active = sb.active !== false;
+    $("sandbox-status-tag").textContent = active ? (sb.version || sb.mode || "ACTIVE") : "INACTIVE";
+    $("sandbox-status-tag").className = active ? "tag tag-emerald mono" : "tag mono";
+    $("sb-day").textContent = `${sb.day ?? 0} / ${sb.maxDay ?? sb.max_day ?? 0}`;
+    $("sb-ap").textContent = `${sb.ap ?? 0} / ${sb.maxAp ?? sb.max_ap ?? 0}`;
+    $("sb-baselv").textContent = sb.baseLv ?? sb.base_lv ?? 0;
+    $("sb-mode").textContent = sb.exploreMode ?? sb.explore_mode ?? "--";
+    $("sb-counts").textContent = `${sb.material_count ?? 0} / ${sb.craft_count ?? 0} / ${sb.boss_kill_count ?? 0}`;
+
+    const v3 = sb.v3_summary ?? sb.v3 ?? null;
+    $("sb-v3-summary").textContent = v3
+      ? `V3 摘要: ${typeof v3 === "string" ? v3 : JSON.stringify(v3)}`
+      : "V3 摘要: --";
+
+    if (sb.day != null) $("sb-in-day").value = sb.day;
+    if (sb.ap != null) $("sb-in-ap").value = sb.ap;
+    if (sb.maxAp != null || sb.max_ap != null) $("sb-in-max-ap").value = sb.maxAp ?? sb.max_ap;
+    if (sb.baseLv != null || sb.base_lv != null) $("sb-in-base-lv").value = sb.baseLv ?? sb.base_lv;
+    if (sb.exploreMode != null || sb.explore_mode != null) $("sb-in-explore-mode").value = sb.exploreMode ?? sb.explore_mode;
+  }
+
+  async function loadSandboxState() {
+    try {
+      const data = await api(`/api/admin/sandbox/state${qp({ player_id: state.playerId })}`);
+      renderSandboxState(data);
+    } catch (e) {
+      $("sandbox-status-tag").textContent = "ERR";
+      $("sb-v3-summary").textContent = `加载生息演算失败: ${e.message}`;
+    }
+  }
+
+  async function mutateSandbox(overrideBody) {
+    try {
+      let body = overrideBody;
+      if (!body) {
+        body = { player_id: state.playerId };
+        const intFields = [
+          ["day", "sb-in-day"],
+          ["ap", "sb-in-ap"],
+          ["max_ap", "sb-in-max-ap"],
+          ["base_lv", "sb-in-base-lv"],
+        ];
+        intFields.forEach(([k, id]) => {
+          const v = $(id).value.trim();
+          if (v !== "") {
+            const n = parseInt(v, 10);
+            if (!Number.isNaN(n)) body[k] = n;
+          }
+        });
+        const modeVal = $("sb-in-explore-mode").value.trim();
+        if (modeVal !== "") body.explore_mode = modeVal;
+      } else {
+        body = { ...body, player_id: state.playerId };
+      }
+      const res = await api("/api/admin/sandbox/mutate", { method: "POST", body });
+      renderSandboxState(res.state || res);
+      toast("生息演算状态已更新", "ok");
+    } catch (e) {
+      toast(`修改生息演算失败: ${e.message}`, "err");
+    }
+  }
+
+  async function loadSandboxSnapshots() {
+    const list = $("sb-snap-list");
+    if (!list) return;
+    try {
+      const data = await api(`/api/admin/sandbox/snapshots${qp({ player_id: state.playerId })}`);
+      const snaps = data.snapshots || [];
+      if (!snaps.length) {
+        list.innerHTML = '<div class="empty-cell">暂无生息演算快照</div>';
+        return;
+      }
+      list.innerHTML = snaps
+        .map((s) => {
+          const sid = s.id || s.snap_id || "";
+          return `
+          <div class="snap-card">
+            <div>
+              <div class="item-title">
+                <strong>${esc(s.name || sid)}</strong>
+                ${s.day != null ? `<span class="tag mono">Day ${s.day}</span>` : ""}
+              </div>
+              <div class="snap-meta mono">
+                ${s.ap != null ? `<span>AP ${s.ap}</span>` : ""}
+                ${s.base_lv != null || s.baseLv != null ? `<span>基地 Lv.${s.base_lv ?? s.baseLv}</span>` : ""}
+                <span>${fmtTime(s.created_at)}</span>
+              </div>
+            </div>
+            <div class="inline-group">
+              <button class="btn btn-cyan btn-sm" data-sb-restore="${esc(sid)}">恢复</button>
+              <button class="btn btn-rose btn-sm" data-sb-delete="${esc(sid)}">删除</button>
+            </div>
+          </div>`;
+        })
+        .join("");
+
+      list.querySelectorAll("[data-sb-restore]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          try {
+            const res = await api(
+              `/api/admin/sandbox/snapshots/${encodeURIComponent(btn.dataset.sbRestore)}/restore`,
+              { method: "POST", body: { player_id: state.playerId } }
+            );
+            renderSandboxState(res.state || res);
+            toast("已恢复生息演算快照", "ok");
+          } catch (e) {
+            toast(`恢复快照失败: ${e.message}`, "err");
+          }
+        });
+      });
+
+      list.querySelectorAll("[data-sb-delete]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          try {
+            await api(
+              `/api/admin/sandbox/snapshots/${encodeURIComponent(btn.dataset.sbDelete)}${qp({ player_id: state.playerId })}`,
+              { method: "DELETE" }
+            );
+            toast("已删除生息演算快照", "ok");
+            loadSandboxSnapshots();
+          } catch (e) {
+            toast(`删除快照失败: ${e.message}`, "err");
+          }
+        });
+      });
+    } catch (e) {
+      list.innerHTML = `<div class="empty-cell">加载快照失败: ${esc(e.message)}</div>`;
+    }
+  }
+
+  async function createSandboxSnapshot() {
+    try {
+      const name = $("sb-snap-name").value.trim();
+      await api("/api/admin/sandbox/snapshots", {
+        method: "POST",
+        body: { player_id: state.playerId, name },
+      });
+      $("sb-snap-name").value = "";
+      toast("已保存生息演算快照", "ok");
+      loadSandboxSnapshots();
+    } catch (e) {
+      toast(`保存快照失败: ${e.message}`, "err");
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Save Slots & Custom Illust Studio
+  // -------------------------------------------------------------------------
+  async function loadSlots() {
+    const list = $("slots-list");
+    const cnt = $("slots-cnt-tag");
+    if (!list) return;
+    try {
+      const data = await api(`/api/admin/slots${qp({ player_id: state.playerId })}`);
+      const slots = data.slots || [];
+      state.slots = slots;
+      if (cnt) cnt.textContent = `${slots.length} 个槽位`;
+      if (!slots.length) {
+        list.innerHTML = '<div class="empty-cell">暂无存档槽位，可保存当前存档或点击上方生成预设档</div>';
+        return;
+      }
+      list.innerHTML = slots
+        .map((s) => {
+          const sid = s.slot_id || s.id || "";
+          return `
+          <div class="snap-card ${s.active ? "" : "auto"}">
+            <div>
+              <div class="item-title">
+                <strong>${esc(s.name || sid)}</strong>
+                ${s.preset ? `<span class="tag tag-amber">${esc(s.preset)}</span>` : ""}
+                ${s.active ? '<span class="tag tag-emerald">ACTIVE</span>' : ""}
+                <span class="muted mono" style="font-size:11px">${esc(sid)}</span>
+              </div>
+              <div class="snap-meta">
+                ${s.note ? `<span>${esc(s.note)}</span>` : ""}
+                ${s.char_count != null ? `<span class="mono">干员 ${s.char_count}</span>` : ""}
+                <span class="mono">${fmtTime(s.created_at)}</span>
+              </div>
+            </div>
+            <div class="inline-group">
+              <button class="btn btn-cyan btn-sm" data-slot-activate="${esc(sid)}">激活切换 (自动先备份)</button>
+              <button class="btn btn-rose btn-sm" data-slot-delete="${esc(sid)}">删除</button>
+            </div>
+          </div>`;
+        })
+        .join("");
+
+      list.querySelectorAll("[data-slot-activate]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          try {
+            await api(
+              `/api/admin/slots/${encodeURIComponent(btn.dataset.slotActivate)}/activate`,
+              { method: "POST", body: { player_id: state.playerId, create_backup: true } }
+            );
+            toast("已切换存档槽位（原存档已自动备份）", "ok");
+            await refreshAll();
+            await loadSlots();
+          } catch (e) {
+            toast(`切换槽位失败: ${e.message}`, "err");
+          }
+        });
+      });
+
+      list.querySelectorAll("[data-slot-delete]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          try {
+            await api(
+              `/api/admin/slots/${encodeURIComponent(btn.dataset.slotDelete)}${qp({ player_id: state.playerId })}`,
+              { method: "DELETE" }
+            );
+            toast("槽位已删除", "ok");
+            loadSlots();
+          } catch (e) {
+            toast(`删除槽位失败: ${e.message}`, "err");
+          }
+        });
+      });
+    } catch (e) {
+      list.innerHTML = `<div class="empty-cell">加载存档槽位失败: ${esc(e.message)}</div>`;
+    }
+  }
+
+  async function saveSlot() {
+    const name = $("slot-name-input").value.trim();
+    const note = $("slot-note-input").value.trim();
+    try {
+      await api("/api/admin/slots", {
+        method: "POST",
+        body: { player_id: state.playerId, name: name || "未命名槽位", note },
+      });
+      $("slot-name-input").value = "";
+      $("slot-note-input").value = "";
+      toast("当前存档已保存为槽位", "ok");
+      loadSlots();
+    } catch (e) {
+      toast(`保存槽位失败: ${e.message}`, "err");
+    }
+  }
+
+  async function createPresetSlot(preset) {
+    try {
+      await api("/api/admin/slots/preset", {
+        method: "POST",
+        body: { player_id: state.playerId, preset },
+      });
+      toast(`已生成预设存档槽位: ${preset}`, "ok");
+      loadSlots();
+    } catch (e) {
+      toast(`生成预设槽位失败: ${e.message}`, "err");
+    }
+  }
+
+  function fmtBytes(bytes) {
+    if (!bytes && bytes !== 0) return "--";
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  }
+
+  async function loadIllustsState() {
+    const gallery = $("illust-gallery-grid");
+    if (!gallery) return;
+    try {
+      const data = await api("/api/admin/illusts/state");
+      const cfg = data.config || data;
+      $("illust-enabled").checked = Boolean(cfg.enabled);
+      $("illust-placeholder").checked = Boolean(cfg.missing_use_placeholder_png);
+
+      const files = data.files || data.images || [];
+      state.illustFiles = files;
+      $("illust-count-tag").textContent = `${files.length} 张`;
+
+      const fileSel = $("illust-file-select");
+      const prevFileVal = fileSel.value;
+      fileSel.innerHTML =
+        '<option value="">(选择 PNG 文件...)</option>' +
+        files
+          .map((f) => {
+            const fn = typeof f === "string" ? f : (f.filename || f.name || "");
+            return `<option value="${esc(fn)}">${esc(fn)}</option>`;
+          })
+          .join("");
+      if (prevFileVal && [...fileSel.options].some((o) => o.value === prevFileVal)) {
+        fileSel.value = prevFileVal;
+      }
+
+      const targets = data.suggested_targets || [];
+      const targetSel = $("illust-target-select");
+      const prevTargetVal = targetSel.value;
+      targetSel.innerHTML =
+        '<option value="">(选择推荐目标...)</option>' +
+        targets
+          .map((t) => {
+            if (typeof t === "string") return `<option value="${esc(t)}">${esc(t)}</option>`;
+            const tid = t.target_id || t.id || "";
+            const label = t.label || t.name ? `${t.label || t.name} (${tid})` : tid;
+            return `<option value="${esc(tid)}">${esc(label)}</option>`;
+          })
+          .join("");
+      if (prevTargetVal && [...targetSel.options].some((o) => o.value === prevTargetVal)) {
+        targetSel.value = prevTargetVal;
+      }
+
+      const overrides = data.overrides || cfg.overrides || {};
+      const oEntries = Array.isArray(overrides)
+        ? overrides.map((o) => [o.target_id || o.id, o.filename || o.file])
+        : Object.entries(overrides);
+      const oBody = $("illust-overrides-tbody");
+      if (!oEntries.length) {
+        oBody.innerHTML = '<tr><td colspan="4" class="empty-cell">暂无覆盖绑定规则</td></tr>';
+      } else {
+        oBody.innerHTML = oEntries
+          .map(
+            ([tid, fn]) => `
+          <tr>
+            <td class="mono">${esc(tid)}</td>
+            <td class="mono">${esc(fn)}</td>
+            <td><img class="illust-mini-thumb" src="/api/admin/illusts/file/${encodeURIComponent(fn)}" alt="${esc(fn)}" loading="lazy" /></td>
+            <td><button class="btn btn-rose btn-sm" data-unbind-target="${esc(tid)}">解绑</button></td>
+          </tr>`
+          )
+          .join("");
+
+        oBody.querySelectorAll("[data-unbind-target]").forEach((btn) => {
+          btn.addEventListener("click", async () => {
+            try {
+              await api("/api/admin/illusts/config", {
+                method: "POST",
+                body: { remove_override: btn.dataset.unbindTarget, trigger_reload: true },
+              });
+              toast(`已解绑 ${btn.dataset.unbindTarget}`, "ok");
+              loadIllustsState();
+            } catch (e) {
+              toast(`解绑失败: ${e.message}`, "err");
+            }
+          });
+        });
+      }
+
+      if (!files.length) {
+        gallery.innerHTML = '<div class="empty-cell" style="grid-column:1 / -1;">暂无自定义 PNG 文件</div>';
+        return;
+      }
+      gallery.innerHTML = files
+        .map((f) => {
+          const fn = typeof f === "string" ? f : (f.filename || f.name || "");
+          const isProtected = fn === "_placeholder.png" || Boolean(f.protected);
+          const dims = f.width && f.height ? `${f.width}×${f.height}` : "--";
+          const sz = fmtBytes(f.size ?? f.size_bytes);
+          return `
+          <div class="illust-card">
+            <img class="illust-thumb" src="/api/admin/illusts/file/${encodeURIComponent(fn)}" alt="${esc(fn)}" loading="lazy" />
+            <div class="item-title">
+              <span class="mono" style="font-size:12px;word-break:break-all;">${esc(fn)}</span>
+              ${isProtected ? '<span class="tag tag-amber">受保护</span>' : ""}
+            </div>
+            <div class="item-sub mono">${esc(dims)} · ${esc(sz)}</div>
+            <button class="btn btn-rose btn-sm" data-del-illust="${esc(fn)}" ${isProtected ? "disabled" : ""}>删除</button>
+          </div>`;
+        })
+        .join("");
+
+      gallery.querySelectorAll("[data-del-illust]").forEach((btn) => {
+        if (btn.disabled) return;
+        btn.addEventListener("click", async () => {
+          try {
+            await api(`/api/admin/illusts/file/${encodeURIComponent(btn.dataset.delIllust)}`, {
+              method: "DELETE",
+            });
+            toast(`已删除 ${btn.dataset.delIllust}`, "ok");
+            loadIllustsState();
+          } catch (e) {
+            toast(`删除立绘失败: ${e.message}`, "err");
+          }
+        });
+      });
+    } catch (e) {
+      gallery.innerHTML = `<div class="empty-cell" style="grid-column:1 / -1;">加载立绘工坊失败: ${esc(e.message)}</div>`;
+    }
+  }
+
+  async function updateIllustConfig(patch, msg) {
+    try {
+      await api("/api/admin/illusts/config", {
+        method: "POST",
+        body: { ...patch, trigger_reload: true },
+      });
+      if (msg) toast(msg, "ok");
+      loadIllustsState();
+    } catch (e) {
+      toast(`更新立绘配置失败: ${e.message}`, "err");
+    }
+  }
+
+  async function uploadIllustPng() {
+    const filename = $("illust-filename-input").value.trim();
+    if (!filename) {
+      toast("请填写目标文件名（例如 touch_e2.png）", "err");
+      return;
+    }
+    if (!state.illustDataBase64) {
+      toast("请先选择本地 PNG 文件", "err");
+      return;
+    }
+    try {
+      await api("/api/admin/illusts/upload", {
+        method: "POST",
+        body: { filename, data_base64: state.illustDataBase64 },
+      });
+      state.illustDataBase64 = "";
+      $("illust-preview-wrap").classList.add("hidden");
+      $("illust-filename-input").value = "";
+      toast(`已上传 ${filename}`, "ok");
+      loadIllustsState();
+    } catch (e) {
+      toast(`上传失败: ${e.message}`, "err");
+    }
+  }
+
+  // -------------------------------------------------------------------------
   // Event Binding & Bootstrap
   // -------------------------------------------------------------------------
   async function refreshAll() {
     try {
       await loadStatus();
-      await Promise.all([loadRlv2State(), loadTrainer()]);
+      await Promise.all([loadRlv2State(), loadTrainer(), loadSeasons()]);
     } catch (e) {
       toast(`刷新失败: ${e.message}`, "err");
     }
@@ -941,6 +1825,13 @@
       state.playerId = e.target.value;
       await loadRlv2State();
       loadSnapshots();
+      if ($("tab-gacha-sandbox").classList.contains("active")) {
+        loadSandboxState();
+        loadSandboxSnapshots();
+      }
+      if ($("tab-slots-illusts").classList.contains("active")) {
+        loadSlots();
+      }
       toast(`已切换至存档玩家: ${state.playerId}`, "ok");
     });
 
@@ -949,6 +1840,14 @@
     });
 
     $("btn-save-config").addEventListener("click", saveConfig);
+    $("cfg-crisis-season-select").addEventListener("change", (e) => {
+      if (e.target.value) $("cfg-crisis-season").value = e.target.value;
+    });
+    $("cfg-tower-season-select").addEventListener("change", (e) => {
+      $("cfg-tower-season").value = e.target.value;
+    });
+    $("cfg-crisis-season").addEventListener("input", syncSeasonDropdowns);
+    $("cfg-tower-season").addEventListener("input", syncSeasonDropdowns);
 
     // Quick actions
     $("qa-rich").addEventListener("click", () => applyProperties({ gold: 999, hope: 99 }));
@@ -957,6 +1856,8 @@
     $("qa-quick-sl").addEventListener("click", () => createSnapshot("快捷手动 SL"));
     $("qa-king-hp1").addEventListener("click", () => applyProperties({ hp_current: 1, shield: 30 }));
     $("qa-free-shop").addEventListener("click", freeShopRefresh);
+    $("qa-unlock-stages").addEventListener("click", quickUnlockStages);
+    $("qa-max-currencies").addEventListener("click", quickMaxCurrencies);
 
     // Rlv2 Builder
     $("btn-apply-props").addEventListener("click", () => applyProperties());
@@ -967,8 +1868,10 @@
     $("btn-squad-max-all").addEventListener("click", maxAllSquad);
     $("btn-grant-ticket").addEventListener("click", grantTickets);
     $("btn-shop-refresh").addEventListener("click", freeShopRefresh);
+    $("btn-refresh-endings").addEventListener("click", () => loadRlv2Endings());
 
     // Relics & Catalog
+    $("btn-save-custom-preset").addEventListener("click", saveCurrentAsCustomPreset);
     $("relic-theme-select").addEventListener("change", () => {
       state.relicTheme = $("relic-theme-select").value;
       loadPresets();
@@ -1056,6 +1959,83 @@
       };
       reader.readAsText(file, "utf-8");
       e.target.value = "";
+    });
+
+    // Gacha Simulator & Sandbox
+    $("btn-gacha-search").addEventListener("click", loadGachaPools);
+    $("gacha-rule-select").addEventListener("change", loadGachaPools);
+    $("gacha-search-input").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") loadGachaPools();
+    });
+    $("btn-gacha-pull-1").addEventListener("click", () => doGachaPull(1));
+    $("btn-gacha-pull-10").addEventListener("click", () => doGachaPull(10));
+    $("btn-gacha-reset-pity").addEventListener("click", resetGachaPity);
+
+    $("btn-sandbox-refresh").addEventListener("click", () => {
+      loadSandboxState();
+      loadSandboxSnapshots();
+    });
+    $("btn-sandbox-mutate").addEventListener("click", () => mutateSandbox());
+    $("btn-sandbox-max-all").addEventListener("click", () =>
+      mutateSandbox({ max_materials: true, max_crafts: true, unlock_zones: true })
+    );
+    $("btn-sb-create-snap").addEventListener("click", createSandboxSnapshot);
+
+    // Save Slots & Illust Studio
+    $("btn-slots-refresh").addEventListener("click", loadSlots);
+    $("btn-slot-save").addEventListener("click", saveSlot);
+    $("btn-slot-preset-allmax").addEventListener("click", () => createPresetSlot("all_max"));
+    $("btn-slot-preset-starter").addEventListener("click", () => createPresetSlot("starter_rlv2"));
+
+    $("btn-illust-refresh").addEventListener("click", loadIllustsState);
+    $("illust-enabled").addEventListener("change", (e) =>
+      updateIllustConfig(
+        {
+          enabled: e.target.checked,
+          missing_use_placeholder_png: $("illust-placeholder").checked,
+        },
+        "已更新立绘开关并热重载"
+      )
+    );
+    $("illust-placeholder").addEventListener("change", (e) =>
+      updateIllustConfig(
+        {
+          enabled: $("illust-enabled").checked,
+          missing_use_placeholder_png: e.target.checked,
+        },
+        "已更新占位图策略并热重载"
+      )
+    );
+    $("illust-file-input").addEventListener("change", (e) => {
+      const file = e.target.files && e.target.files[0];
+      if (!file) return;
+      if (!$("illust-filename-input").value.trim()) {
+        $("illust-filename-input").value = file.name.endsWith(".png") ? file.name : `${file.name}.png`;
+      }
+      const reader = new FileReader();
+      reader.onload = () => {
+        const dataUrl = String(reader.result || "");
+        const commaIdx = dataUrl.indexOf(",");
+        state.illustDataBase64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : dataUrl;
+        $("illust-preview-img").src = dataUrl;
+        $("illust-preview-meta").textContent = `${file.name} · ${fmtBytes(file.size)}`;
+        $("illust-preview-wrap").classList.remove("hidden");
+      };
+      reader.readAsDataURL(file);
+      e.target.value = "";
+    });
+    $("btn-illust-upload").addEventListener("click", uploadIllustPng);
+    $("btn-illust-bind").addEventListener("click", () => {
+      const targetId = $("illust-target-custom").value.trim() || $("illust-target-select").value.trim();
+      const filename = $("illust-file-select").value.trim();
+      if (!targetId || !filename) {
+        toast("请选择目标 ID 和要绑定的 PNG 文件", "err");
+        return;
+      }
+      updateIllustConfig(
+        { set_override: { target_id: targetId, filename } },
+        `已绑定 ${targetId} -> ${filename} 并热重载`
+      );
     });
   }
 

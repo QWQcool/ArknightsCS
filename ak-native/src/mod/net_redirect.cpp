@@ -18,9 +18,116 @@ namespace ak::net_redirect {
 
 namespace {
 
-std::mutex        g_mu;
-Status            g_status;
-std::atomic<bool> g_enabledFast{false};
+std::mutex               g_mu;
+Status                   g_status;
+std::vector<std::string> g_bypassRules;
+std::atomic<bool>        g_enabledFast{false};
+
+std::string ToLowerAscii(const std::string &s)
+{
+    std::string out = s;
+    std::transform(out.begin(), out.end(), out.begin(),
+                   [](unsigned char c) { return (char)std::tolower(c); });
+    return out;
+}
+
+bool ContainsIgnoreCase(const std::string &hay, const char *needle)
+{
+    size_t nlen = strlen(needle);
+    if (nlen == 0 || hay.size() < nlen) return false;
+    for (size_t i = 0; i + nlen <= hay.size(); ++i)
+    {
+        bool match = true;
+        for (size_t j = 0; j < nlen; ++j)
+        {
+            if (std::tolower((unsigned char)hay[i + j]) != std::tolower((unsigned char)needle[j]))
+            {
+                match = false;
+                break;
+            }
+        }
+        if (match) return true;
+    }
+    return false;
+}
+
+bool EndsWithIgnoreCase(const std::string &s, const char *suffix)
+{
+    size_t slen = strlen(suffix);
+    if (s.size() < slen) return false;
+    size_t off = s.size() - slen;
+    for (size_t i = 0; i < slen; ++i)
+    {
+        if (std::tolower((unsigned char)s[off + i]) != std::tolower((unsigned char)suffix[i]))
+            return false;
+    }
+    return true;
+}
+
+void ParseBypassRulesLocked(const char *csv)
+{
+    g_bypassRules.clear();
+    if (!csv || !csv[0]) return;
+    std::string raw(csv);
+    size_t start = 0;
+    while (start <= raw.size())
+    {
+        size_t comma = raw.find(',', start);
+        if (comma == std::string::npos) comma = raw.size();
+        size_t a = start, b = comma;
+        while (a < b && (raw[a] == ' ' || raw[a] == '\t' || raw[a] == '\r' || raw[a] == '\n')) ++a;
+        while (b > a && (raw[b - 1] == ' ' || raw[b - 1] == '\t' || raw[b - 1] == '\r' || raw[b - 1] == '\n')) --b;
+        if (b > a)
+            g_bypassRules.push_back(ToLowerAscii(raw.substr(a, b - a)));
+        if (comma == raw.size()) break;
+        start = comma + 1;
+    }
+}
+
+bool MatchesCustomBypassLocked(const std::string &host)
+{
+    for (const auto &rule : g_bypassRules)
+    {
+        if (rule.empty()) continue;
+        if (rule[0] == '.')
+        {
+            if (host.size() >= rule.size() &&
+                host.compare(host.size() - rule.size(), rule.size(), rule) == 0)
+                return true;
+        }
+        else if (host == rule)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool IsStaticAssetBypass(const std::string &host, const std::string &suffix)
+{
+    bool isAssetHost =
+        host == "ak.hycdn.cn" ||
+        EndsWithIgnoreCase(host, ".hycdn.cn") ||
+        host == "ak-fs.hypergryph.com" ||
+        EndsWithIgnoreCase(host, ".hdslb.com");
+    if (!isAssetHost || suffix.empty())
+        return false;
+
+    size_t cut = suffix.find_first_of("?#");
+    std::string path = (cut == std::string::npos) ? suffix : suffix.substr(0, cut);
+    if (ContainsIgnoreCase(path, "/assetbundle/"))
+        return true;
+
+    static const char *const kExts[] = {
+        ".ab", ".dat", ".zip", ".mp4", ".usm", ".wem", ".pck", ".png", ".jpg"
+    };
+    for (const char *ext : kExts)
+    {
+        if (EndsWithIgnoreCase(path, ext))
+            return true;
+    }
+    return false;
+}
 
 bool StartsWithIgnoreCase(const std::string &s, const char *prefix)
 {
@@ -244,9 +351,11 @@ bool Init(const AkConfig *cfg)
         std::lock_guard<std::mutex> lk(g_mu);
         g_status = Status{};
         g_status.enabled = (cfg && cfg->enable_net_redirect != 0);
+        g_status.redirect_asset = (cfg && cfg->redirect_asset != 0);
         g_status.server_url = (cfg && cfg->server_url[0]) ? cfg->server_url : "http://127.0.0.1:8443";
         while (!g_status.server_url.empty() && g_status.server_url.back() == '/')
             g_status.server_url.pop_back();
+        ParseBypassRulesLocked(cfg ? cfg->net_bypass_hosts : nullptr);
         g_enabledFast.store(g_status.enabled, std::memory_order_relaxed);
     }
 
@@ -459,6 +568,13 @@ void SetEnabled(bool enabled)
     Log("[net_redirect] enabled=%d", enabled ? 1 : 0);
 }
 
+void SetRedirectAsset(bool enabled)
+{
+    std::lock_guard<std::mutex> lk(g_mu);
+    g_status.redirect_asset = enabled;
+    Log("[net_redirect] redirect_asset=%d", enabled ? 1 : 0);
+}
+
 void SetServerUrl(const std::string &url)
 {
     std::lock_guard<std::mutex> lk(g_mu);
@@ -484,13 +600,24 @@ bool RewriteUrlIfMatched(const std::string &url, std::string &outUrl)
     if (!ExtractHttpHostAndSuffix(url, host, suffix))
         return false;
 
-    // Never redirect loopback traffic or AntiCheatExpert endpoints
+    // Never redirect loopback traffic
     if (host == "127.0.0.1" || host == "localhost" || host == "::1" ||
-        host == "[::1]" || host == "0.0.0.0" ||
-        host == "anticheatexpert.com" ||
-        EndsWith(host, ".anticheatexpert.com") ||
-        EndsWith(host, ".ace.qq.com"))
+        host == "[::1]" || host == "0.0.0.0")
     {
+        return false;
+    }
+
+    // Bypass AntiCheatExpert, crash/telemetry, custom bypass hosts, and static asset CDNs
+    if (host == "anticheatexpert.com" ||
+        EndsWith(host, ".anticheatexpert.com") ||
+        EndsWith(host, ".ace.qq.com") ||
+        ContainsIgnoreCase(host, "crashsight") ||
+        host == "bugly.qq.com" ||
+        EndsWith(host, ".bugly.qq.com") ||
+        MatchesCustomBypassLocked(host) ||
+        (!g_status.redirect_asset && IsStaticAssetBypass(host, suffix)))
+    {
+        ++g_status.bypassed_count;
         return false;
     }
 

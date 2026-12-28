@@ -56,6 +56,7 @@ struct TrainerState {
 
     // ---- Local runtime status ----
     bool        enabled           = true;
+    bool        enable_hotkeys    = true;
     bool        synced            = false;
     bool        il2cpp_ready      = false;
     bool        hooks_installed   = false;

@@ -1,0 +1,1003 @@
+#!/usr/bin/env python3
+"""Offline Arknights PC client symbol sentinel (Direction D-1).
+
+Verifies native PE exports (Qt5Core.dll, Qt5Network.dll, libcurl.dll),
+reports hgdownloadsdk.dll patch/backup status, and parses IL2CPP
+global-metadata.dat (v24-v31, including Arknights v2.8.01 extended 92-byte
+v29 TypeDefinitions) purely in Python to check every class, nested type,
+method, and parameterCount used by:
+  - qt_net_hook.cpp (Qt5/libcurl)
+  - net_redirect.cpp
+  - illust_fallback.cpp
+  - battle_trainer.cpp
+
+Run with: ak-server\\.venv\\Scripts\\python.exe scripts\\verify-client-symbols.py
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import struct
+import sys
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any, Optional
+
+try:
+    import lief  # type: ignore[import-untyped]
+except ImportError as exc:  # pragma: no cover - runtime guard
+    lief = None  # type: ignore[assignment]
+    _LIEF_IMPORT_ERROR = exc
+else:
+    _LIEF_IMPORT_ERROR = None
+
+METADATA_SANITY = 0xFAB11BAF
+MIN_SUPPORTED_VERSION = 24
+MAX_SUPPORTED_VERSION = 31
+
+# ---------------------------------------------------------------------------
+# Expected native PE exports (from ak-native/src/bootstrap/qt_net_hook.cpp)
+# ---------------------------------------------------------------------------
+NATIVE_EXPORTS: list[dict[str, Any]] = [
+    {
+        "dll": "Qt5Core.dll",
+        "symbol": "?toString@QUrl@@QEBA?AVQString@@V?$QUrlTwoFlags@W4UrlFormattingOption@QUrl@@W4ComponentFormattingOption@2@@@@Z",
+        "label": "QUrl::toString",
+        "required": True,
+    },
+    {
+        "dll": "Qt5Core.dll",
+        "symbol": "?toUtf8@QString@@QEGBA?AVQByteArray@@XZ",
+        "fallbacks": ["?toUtf8@QString@@QEBA?AVQByteArray@@XZ"],
+        "label": "QString::toUtf8",
+        "required": True,
+    },
+    {
+        "dll": "Qt5Core.dll",
+        "symbol": "?constData@QByteArray@@QEBAPEBDXZ",
+        "label": "QByteArray::constData",
+        "required": True,
+    },
+    {
+        "dll": "Qt5Core.dll",
+        "symbol": "?fromUtf8@QString@@SA?AV1@PEBDH@Z",
+        "label": "QString::fromUtf8",
+        "required": True,
+    },
+    {
+        "dll": "Qt5Core.dll",
+        "symbol": "??0QUrl@@QEAA@AEBVQString@@W4ParsingMode@0@@Z",
+        "label": "QUrl::QUrl(QString, ParsingMode)",
+        "required": True,
+    },
+    {
+        "dll": "Qt5Core.dll",
+        "symbol": "??1QUrl@@QEAA@XZ",
+        "label": "QUrl::~QUrl",
+        "required": True,
+    },
+    {
+        "dll": "Qt5Core.dll",
+        "symbol": "??1QString@@QEAA@XZ",
+        "label": "QString::~QString",
+        "required": True,
+    },
+    {
+        "dll": "Qt5Core.dll",
+        "symbol": "??1QByteArray@@QEAA@XZ",
+        "label": "QByteArray::~QByteArray",
+        "required": True,
+    },
+    {
+        "dll": "Qt5Network.dll",
+        "symbol": "??0QNetworkRequest@@QEAA@AEBV0@@Z",
+        "label": "QNetworkRequest::QNetworkRequest(copy)",
+        "required": True,
+    },
+    {
+        "dll": "Qt5Network.dll",
+        "symbol": "??1QNetworkRequest@@QEAA@XZ",
+        "label": "QNetworkRequest::~QNetworkRequest",
+        "required": True,
+    },
+    {
+        "dll": "Qt5Network.dll",
+        "symbol": "?url@QNetworkRequest@@QEBA?AVQUrl@@XZ",
+        "label": "QNetworkRequest::url",
+        "required": True,
+    },
+    {
+        "dll": "Qt5Network.dll",
+        "symbol": "?setUrl@QNetworkRequest@@QEAAXAEBVQUrl@@@Z",
+        "label": "QNetworkRequest::setUrl",
+        "required": True,
+    },
+    {
+        "dll": "Qt5Network.dll",
+        "symbol": "?createRequest@QNetworkAccessManager@@MEAAPEAVQNetworkReply@@W4Operation@1@AEBVQNetworkRequest@@PEAVQIODevice@@@Z",
+        "label": "QNetworkAccessManager::createRequest",
+        "required": True,
+    },
+    {
+        "dll": "Qt5Network.dll",
+        "symbol": "?setPeerVerifyMode@QSslConfiguration@@QEAAXW4PeerVerifyMode@QSslSocket@@@Z",
+        "label": "QSslConfiguration::setPeerVerifyMode",
+        "required": True,
+    },
+    {
+        "dll": "libcurl.dll",
+        "symbol": "curl_easy_setopt",
+        "label": "curl_easy_setopt",
+        "required": True,
+    },
+]
+
+# ---------------------------------------------------------------------------
+# Expected IL2CPP targets extracted from ak-native/src/mod/*.cpp
+#   class_name uses '+' for nested types (e.g. Deck+Card)
+#   method=None checks class presence only
+#   argc=None accepts any parameter count
+# ---------------------------------------------------------------------------
+IL2CPP_SPECS: dict[str, list[dict[str, Any]]] = {
+    "net_redirect": [
+        {
+            "class": "UnityEngine.Networking.UnityWebRequest",
+            "method": "InternalSetUrl",
+            "argc": 1,
+            "fallbacks": [("UnityEngine.Networking.UnityWebRequest", "set_url", 1)],
+            "role": "hook",
+            "required": True,
+        },
+        {
+            "class": "UnityEngine.Networking.UnityWebRequest",
+            "method": "Get",
+            "argc": 1,
+            "role": "hook",
+            "required": True,
+        },
+        {
+            "class": "UnityEngine.Networking.UnityWebRequest",
+            "method": ".ctor",
+            "argc": 2,
+            "role": "hook",
+            "required": True,
+        },
+        {
+            "class": "Torappu.Network.Certificate.CertificateHandlerFactory+BouncyCastleCertVerifyer",
+            "method": "IsValid",
+            "argc": 2,
+            "role": "hook",
+            "required": True,
+        },
+        {
+            "class": "Torappu.Network.Certificate.TorappuInlandCertValidator",
+            "method": "CheckIfCertValid",
+            "argc": 1,
+            "role": "hook",
+            "required": True,
+        },
+        {
+            "class": "Torappu.Network.Certificate.CertificateHandlerFactory",
+            "method": "CheckDomainProtected",
+            "argc": 1,
+            "role": "hook",
+            "required": True,
+        },
+        {
+            "class": "Torappu.CryptUtils",
+            "method": "VerifySignMD5RSA",
+            "argc": 3,
+            "role": "hook",
+            "required": True,
+        },
+        {
+            "class": "System.Security.Cryptography.RSACryptoServiceProvider",
+            "method": "VerifyHash",
+            "argc": 3,
+            "role": "hook",
+            "required": True,
+        },
+    ],
+    "illust_fallback": [
+        {
+            "class": "Torappu.Resource.AB.ABResourceManager",
+            "method": "Load",
+            "argc": 1,
+            "role": "hook",
+            "required": True,
+        },
+        {
+            "class": "Torappu.Resource.AB.ABResourceManager",
+            "method": "CheckExists",
+            "argc": 1,
+            "role": "helper",
+            "required": True,
+        },
+        {
+            "class": "Torappu.UI.UICharacterIllustLoader",
+            "method": "ControllerOnlyLoadChrIllust",
+            "argc": 2,
+            "role": "hook",
+            "required": True,
+        },
+        {
+            "class": "Torappu.CharUISkinStruct",
+            "method": None,
+            "argc": None,
+            "role": "class",
+            "required": True,
+        },
+        {
+            "class": "System.Byte",
+            "method": None,
+            "argc": None,
+            "role": "class",
+            "required": True,
+        },
+        {
+            "class": "UnityEngine.Texture2D",
+            "method": ".ctor",
+            "argc": 2,
+            "role": "helper",
+            "required": True,
+        },
+        {
+            "class": "UnityEngine.Texture2D",
+            "method": "get_width",
+            "argc": 0,
+            "role": "helper",
+            "required": True,
+        },
+        {
+            "class": "UnityEngine.Texture2D",
+            "method": "get_height",
+            "argc": 0,
+            "role": "helper",
+            "required": True,
+        },
+        {
+            "class": "UnityEngine.ImageConversion",
+            "method": "LoadImage",
+            "argc": 3,
+            "role": "helper",
+            "required": True,
+        },
+        {
+            "class": "UnityEngine.Sprite",
+            "method": "Create",
+            "argc": 4,
+            "fallbacks": [("UnityEngine.Sprite", "CreateSprite_Injected", 8)],
+            "role": "helper",
+            "required": True,
+        },
+        {
+            "class": "UnityEngine.Sprite",
+            "method": "CreateSprite_Injected",
+            "argc": 8,
+            "role": "helper_fallback",
+            "required": False,
+        },
+        {
+            "class": "UnityEngine.UI.Image",
+            "method": "set_sprite",
+            "argc": 1,
+            "role": "helper",
+            "required": True,
+        },
+        {
+            "class": "UnityEngine.UI.Image",
+            "method": "set_material",
+            "argc": 1,
+            "role": "helper",
+            "required": False,
+        },
+        {
+            "class": "UnityEngine.UI.Image",
+            "method": "set_preserveAspect",
+            "argc": 1,
+            "role": "helper",
+            "required": False,
+        },
+    ],
+    "battle_trainer": [
+        # Reflection helper classes & methods
+        {"class": "Torappu.FP", "method": "FromFloat", "argc": 1, "role": "helper", "required": True},
+        {"class": "Torappu.Battle.BattleController", "method": "get_unitManager", "argc": 0, "role": "helper", "required": True},
+        {"class": "Torappu.Battle.BattleController", "method": "get_isPaused", "argc": 0, "role": "helper", "required": True},
+        {"class": "Torappu.Battle.BattleController", "method": "get_isFinished", "argc": 0, "role": "helper", "required": True},
+        {"class": "Torappu.Battle.BattleController", "method": "MarkAlwaysWinWhenFinish", "argc": 1, "role": "helper", "required": True},
+        {"class": "Torappu.Battle.BattleController", "method": "FinishGame", "argc": 3, "role": "helper", "required": True},
+        {"class": "Torappu.Battle.BattleController", "method": "set_timeScale", "argc": 1, "role": "helper+hook", "required": True},
+        {"class": "Torappu.Battle.UnitManager", "method": "get_enemies", "argc": 0, "role": "helper", "required": True},
+        {"class": "Torappu.Battle.UnitManager", "method": "get_characters", "argc": 0, "role": "helper", "required": True},
+        {"class": "Torappu.Battle.Entity", "method": "get_isAlive", "argc": 0, "role": "helper", "required": True},
+        {"class": "Torappu.Battle.Entity", "method": "SetHpDirectly", "argc": 1, "role": "helper", "required": True},
+        {"class": "Torappu.Battle.Entity", "method": "FinishMe", "argc": 1, "role": "helper", "required": True},
+        {"class": "Torappu.Battle.Character", "method": "get_skill", "argc": 0, "role": "helper", "required": True},
+        {"class": "Torappu.Battle.Character", "method": "get_isInSkillState", "argc": 0, "role": "helper", "required": True},
+        {"class": "Torappu.Battle.Character", "method": "TriggerAutoSkill", "argc": 0, "role": "helper", "required": True},
+        {"class": "Torappu.Battle.BasicSkill", "method": "get_spEnough", "argc": 0, "role": "helper+hook", "required": True},
+        {"class": "Torappu.Battle.Modifier", "method": "get_isDamage", "argc": 0, "role": "helper", "required": True},
+        {"class": "Torappu.Battle.Modifier", "method": "get_isElementDamage", "argc": 0, "role": "helper", "required": True},
+        {"class": "Torappu.Battle.Modifier", "method": "get_value", "argc": 0, "role": "helper", "required": True},
+        {"class": "Torappu.Battle.Modifier", "method": "set_value", "argc": 1, "role": "helper", "required": True},
+        {"class": "Torappu.Battle.TargetSelector", "method": "get_owner", "argc": 0, "role": "helper", "required": True},
+        # Hooked methods
+        {"class": "Torappu.Battle.BattleController", "method": "FixedUpdate", "argc": 0, "role": "hook", "required": True},
+        {"class": "Torappu.Battle.BattleController", "method": "_DoFinishGame", "argc": 2, "role": "hook", "required": True},
+        {"class": "Torappu.Battle.BattleController", "method": "GetRemainingAvailableCharacterCnt", "argc": 1, "role": "hook", "required": True},
+        {"class": "Torappu.Battle.BattleController", "method": "get_disableDragCard", "argc": 0, "role": "hook", "required": True},
+        {"class": "Torappu.Battle.BattleController", "method": "get_disableDragCardForced", "argc": 0, "role": "hook", "required": True},
+        {"class": "Torappu.Battle.BattleCostManager", "method": "IsCostEnough", "argc": 2, "role": "hook", "required": True},
+        {"class": "Torappu.Battle.Deck+Card", "method": "get_cost", "argc": 0, "role": "hook", "required": True},
+        {"class": "Torappu.Battle.Deck+Card", "method": "get_dontOccupyDeployCnt", "argc": 0, "role": "hook", "required": True},
+        {"class": "Torappu.Battle.Deck+Card", "method": "get_dontOccupyMaxDeployCnt", "argc": 0, "role": "hook", "required": True},
+        {"class": "Torappu.Battle.Deck+Card", "method": "get_respawnRemainingTime", "argc": 0, "role": "hook", "required": True},
+        {"class": "Torappu.Battle.Deck+Card", "method": "get_respawnValid", "argc": 0, "role": "hook", "required": True},
+        {"class": "Torappu.Battle.Deck+Card", "method": "get_isAvailable", "argc": 0, "role": "hook", "required": True},
+        {"class": "Torappu.Battle.Deck+Card", "method": "get_isMaxDeployed", "argc": 0, "role": "hook", "required": True},
+        {"class": "Torappu.Battle.Deck+TokenCard", "method": "get_isMaxDeployed", "argc": 0, "role": "hook", "required": True},
+        {"class": "Torappu.Battle.Deck+TokenCard", "method": "get_maxDeployCnt", "argc": 0, "role": "hook", "required": True},
+        {"class": "Torappu.Battle.Deck+TokenCard", "method": "get_maxDeckStackCnt", "argc": 0, "role": "hook", "required": True},
+        {"class": "Torappu.Battle.Tile", "method": "CheckBuildable", "argc": 2, "role": "hook", "required": True},
+        {"class": "Torappu.Battle.Tile", "method": "CheckExtraBuildable", "argc": 1, "role": "hook", "required": True},
+        {"class": "Torappu.Battle.BasicSkill", "method": "get_canCastWithNoSp", "argc": 0, "role": "hook", "required": True},
+        {"class": "Torappu.Battle.BasicSkill", "method": "get_spCostZero", "argc": 0, "role": "hook", "required": True},
+        {"class": "Torappu.Battle.BasicSkill", "method": "ReduceSp", "argc": 1, "role": "hook", "required": True},
+        {"class": "Torappu.Battle.BasicSkill", "method": "IsAutoSkillTriggerable", "argc": 1, "role": "hook", "required": True},
+        {"class": "Torappu.Battle.Character", "method": "get_withdrawable", "argc": 0, "role": "hook", "required": True},
+        {"class": "Torappu.Battle.Character", "method": "get_manuallyWithdrawable", "argc": 0, "role": "hook", "required": True},
+        {"class": "Torappu.Battle.CastSkillWithLimitTimes", "method": "ConsumeEventCount", "argc": 2, "role": "hook", "required": True},
+        {"class": "Torappu.Battle.Entity", "method": "ApplyModifier", "argc": 2, "role": "hook", "required": True},
+        {"class": "Torappu.Battle.Entity", "method": "get_isHealFree", "argc": 0, "role": "hook", "required": True},
+        {"class": "Torappu.Battle.Entity", "method": "get_canRecoverHp", "argc": 0, "role": "hook", "required": True},
+        {"class": "Torappu.Battle.TargetSelector", "method": "get_ignoreHitRange", "argc": 0, "role": "hook", "required": True},
+        {"class": "Torappu.Battle.TargetSelector", "method": "get_ignoreMapLayer", "argc": 0, "role": "hook", "required": True},
+        {"class": "Torappu.Battle.TargetSelector", "method": "get_forceIgnoreCamouflage", "argc": 0, "role": "hook", "required": True},
+        {"class": "Torappu.Battle.ViewRangeFogManager", "method": "MarkNotInView", "argc": 1, "role": "hook", "required": True},
+    ],
+}
+
+
+@dataclass
+class CheckResult:
+    group: str
+    target: str
+    role: str
+    required: bool
+    ok: bool
+    detail: str = ""
+
+
+@dataclass
+class TypeDef:
+    index: int
+    name: str
+    namespace: str
+    byval_type_index: int
+    declaring_type_index: int
+    parent_index: int
+    method_start: int
+    method_count: int
+    nested_types_start: int
+    nested_type_count: int
+
+    @property
+    def full_name(self) -> str:
+        return f"{self.namespace}.{self.name}" if self.namespace else self.name
+
+
+@dataclass
+class MethodDef:
+    name: str
+    declaring_type: int
+    parameter_count: int
+    token: int
+
+
+@dataclass
+class Il2CppMetadata:
+    version: int
+    string_offset: int
+    string_size: int
+    methods_offset: int
+    methods_size: int
+    nested_types_offset: int
+    nested_types_size: int
+    type_defs_offset: int
+    type_defs_size: int
+    method_stride: int
+    typedef_layout: str
+    typedef_stride: int
+    data: bytes = field(repr=False)
+    type_defs: list[TypeDef] = field(default_factory=list, repr=False)
+    by_full_name: dict[str, list[int]] = field(default_factory=dict, repr=False)
+    byval_to_td: dict[int, int] = field(default_factory=dict, repr=False)
+    declaring_children: dict[int, list[int]] = field(default_factory=dict, repr=False)
+
+    def read_cstr(self, index: int) -> str:
+        if index < 0 or index >= self.string_size:
+            return ""
+        start = self.string_offset + index
+        end = self.data.find(b"\x00", start, self.string_offset + self.string_size)
+        if end == -1:
+            end = self.string_offset + self.string_size
+        return self.data[start:end].decode("utf-8", errors="replace")
+
+    def get_nested_indices(self, td_idx: int) -> list[int]:
+        td = self.type_defs[td_idx]
+        seen: set[int] = set()
+        result: list[int] = []
+        if (
+            self.nested_types_size >= 4
+            and td.nested_types_start >= 0
+            and td.nested_type_count > 0
+        ):
+            base = self.nested_types_offset + td.nested_types_start * 4
+            end = base + td.nested_type_count * 4
+            if end <= self.nested_types_offset + self.nested_types_size:
+                for nt_idx in struct.unpack_from(f"<{td.nested_type_count}i", self.data, base):
+                    if 0 <= nt_idx < len(self.type_defs) and nt_idx not in seen:
+                        seen.add(nt_idx)
+                        result.append(nt_idx)
+        # Fallback: scan declaringTypeIndex -> byvalTypeIndex mapping
+        for child_idx in self.declaring_children.get(td.byval_type_index, ()):
+            if child_idx not in seen:
+                seen.add(child_idx)
+                result.append(child_idx)
+        return result
+
+    def find_type(self, spec: str) -> Optional[int]:
+        parts = spec.split("+")
+        candidates = self.by_full_name.get(parts[0], [])
+        for root_idx in candidates:
+            cur: Optional[int] = root_idx
+            for sub in parts[1:]:
+                next_idx = None
+                for nt_idx in self.get_nested_indices(cur):
+                    if self.type_defs[nt_idx].name == sub:
+                        next_idx = nt_idx
+                        break
+                if next_idx is None:
+                    cur = None
+                    break
+                cur = next_idx
+            if cur is not None:
+                return cur
+        return None
+
+    def get_methods(self, td_idx: int) -> list[MethodDef]:
+        td = self.type_defs[td_idx]
+        if td.method_start < 0 or td.method_count <= 0:
+            return []
+        out: list[MethodDef] = []
+        limit = self.methods_offset + self.methods_size
+        for j in range(td.method_count):
+            off = self.methods_offset + (td.method_start + j) * self.method_stride
+            if off + self.method_stride > limit:
+                break
+            if self.method_stride == 32:
+                m_ni, m_dt, _rt, _ps, _gc, m_tok, _fl, _ifl, _slot, m_pc = struct.unpack_from(
+                    "<IiiiiIHHHH", self.data, off
+                )
+            elif self.method_stride == 36:
+                m_ni, m_dt, _rt, _ps, _gc, _ca, m_tok, _fl, _ifl, _slot, m_pc = struct.unpack_from(
+                    "<IiiiiiIHHHH", self.data, off
+                )
+            else:
+                m_ni, m_dt = struct.unpack_from("<Ii", self.data, off)
+                m_tok = struct.unpack_from("<I", self.data, off + self.method_stride - 12)[0]
+                m_pc = struct.unpack_from("<H", self.data, off + self.method_stride - 2)[0]
+            out.append(MethodDef(self.read_cstr(m_ni), m_dt, m_pc, m_tok))
+        return out
+
+    def find_method(
+        self, class_spec: str, method_name: Optional[str], argc: Optional[int]
+    ) -> tuple[bool, Optional[str], str]:
+        td_idx = self.find_type(class_spec)
+        if td_idx is None:
+            return False, None, "class not found"
+        if method_name is None:
+            return True, self.type_defs[td_idx].full_name, f"class td[{td_idx}]"
+
+        visited: set[int] = set()
+        cur: Optional[int] = td_idx
+        same_name_arities: list[int] = []
+        while cur is not None and cur not in visited:
+            visited.add(cur)
+            td = self.type_defs[cur]
+            methods = self.get_methods(cur)
+            matched = [m for m in methods if m.name == method_name and (argc is None or m.parameter_count == argc)]
+            if matched:
+                if cur == td_idx:
+                    detail = f"td[{td_idx}] {len(matched)} match(es)"
+                    return True, td.full_name, detail
+                return True, td.full_name, f"inherited from {td.full_name} (td[{cur}])"
+            for m in methods:
+                if m.name == method_name:
+                    same_name_arities.append(m.parameter_count)
+            cur = self.byval_to_td.get(td.parent_index)
+
+        if same_name_arities:
+            return False, self.type_defs[td_idx].full_name, f"arity mismatch (found {sorted(set(same_name_arities))})"
+        return False, self.type_defs[td_idx].full_name, "method not found"
+
+
+def _score_typedef_layout(
+    data: bytes,
+    string_offset: int,
+    string_size: int,
+    methods_count: int,
+    type_defs_offset: int,
+    type_defs_size: int,
+    layout_name: str,
+    stride: int,
+) -> int:
+    if type_defs_size == 0 or type_defs_size % stride != 0:
+        return -1
+    count = type_defs_size // stride
+    sample = min(count, 16)
+    score = 0
+    for i in range(sample):
+        off = type_defs_offset + i * stride
+        ni, nsi = struct.unpack_from("<II", data, off)
+        if ni >= string_size or nsi >= string_size:
+            return -1
+        # First byte of name should be printable ASCII or empty (for namespace)
+        b0 = data[string_offset + ni]
+        if b0 != 0 and not (32 <= b0 <= 126):
+            return -1
+        if layout_name == "std_88":
+            u = struct.unpack_from("<16i", data, off)
+            h = struct.unpack_from("<8H", data, off + 64)
+            m_start, m_cnt = u[9], h[0]
+        elif layout_name == "ext_92":
+            u = struct.unpack_from("<16i", data, off)
+            h = struct.unpack_from("<8H", data, off + 68)
+            m_start, m_cnt = u[9], h[0]
+        elif layout_name == "v24_92":
+            u = struct.unpack_from("<17i", data, off)
+            h = struct.unpack_from("<8H", data, off + 68)
+            m_start, m_cnt = u[10], h[0]
+        else:
+            return -1
+        if m_cnt > 0:
+            if 0 <= m_start and m_start + m_cnt <= methods_count:
+                score += 2
+            else:
+                return -1
+        elif m_start == -1 or m_start == 0:
+            score += 1
+        # Validate declaring/parent sentinel or non-negative
+        if u[2] >= 0:
+            score += 1
+    return score
+
+
+def _detect_method_stride(version: int, methods_size: int) -> int:
+    candidates = [32, 36, 52, 56] if version <= 26 else [32, 36]
+    for stride in candidates:
+        if methods_size % stride == 0:
+            return stride
+    raise ValueError(f"Unsupported IL2CPP v{version} methodsSize={methods_size} (no known stride matches)")
+
+
+def _detect_typedef_layout(
+    data: bytes,
+    version: int,
+    string_offset: int,
+    string_size: int,
+    methods_count: int,
+    type_defs_offset: int,
+    type_defs_size: int,
+) -> tuple[str, int]:
+    if version <= 26:
+        candidates = [("v24_92", 92), ("std_88", 88), ("ext_92", 92)]
+    else:
+        candidates = [("std_88", 88), ("ext_92", 92)]
+
+    best_score = -1
+    best: Optional[tuple[str, int]] = None
+    for name, stride in candidates:
+        score = _score_typedef_layout(
+            data, string_offset, string_size, methods_count, type_defs_offset, type_defs_size, name, stride
+        )
+        if score > best_score:
+            best_score = score
+            best = (name, stride)
+    if best is None:
+        raise ValueError(
+            f"Unsupported IL2CPP v{version} typeDefinitionsSize={type_defs_size} "
+            f"(no matching TypeDefinition layout)"
+        )
+    return best
+
+
+def parse_il2cpp_metadata(data: bytes) -> Il2CppMetadata:
+    """Parse IL2CPP global-metadata.dat (v24-v31) using stdlib struct."""
+    if len(data) < 42 * 4:
+        raise ValueError(f"global-metadata.dat too small ({len(data)} bytes)")
+
+    header = struct.unpack_from("<42I", data, 0)
+    sanity, version = header[0], header[1]
+    if sanity != METADATA_SANITY:
+        raise ValueError(f"Invalid metadata sanity: 0x{sanity:08X} (expected 0x{METADATA_SANITY:08X})")
+    if not (MIN_SUPPORTED_VERSION <= version <= MAX_SUPPORTED_VERSION):
+        raise ValueError(f"Unsupported IL2CPP metadata version: {version} (supported {MIN_SUPPORTED_VERSION}-{MAX_SUPPORTED_VERSION})")
+
+    string_offset, string_size = header[6], header[7]
+    methods_offset, methods_size = header[12], header[13]
+    nested_offset, nested_size = header[32], header[33]
+    typedef_offset, typedef_size = header[40], header[41]
+
+    for label, off, sz in (
+        ("string", string_offset, string_size),
+        ("methods", methods_offset, methods_size),
+        ("nestedTypes", nested_offset, nested_size),
+        ("typeDefinitions", typedef_offset, typedef_size),
+    ):
+        if off + sz > len(data):
+            raise ValueError(f"Section '{label}' out of bounds: {off}+{sz} > {len(data)}")
+
+    method_stride = _detect_method_stride(version, methods_size)
+    methods_count = methods_size // method_stride
+    typedef_layout, typedef_stride = _detect_typedef_layout(
+        data, version, string_offset, string_size, methods_count, typedef_offset, typedef_size
+    )
+
+    meta = Il2CppMetadata(
+        version=version,
+        string_offset=string_offset,
+        string_size=string_size,
+        methods_offset=methods_offset,
+        methods_size=methods_size,
+        nested_types_offset=nested_offset,
+        nested_types_size=nested_size,
+        type_defs_offset=typedef_offset,
+        type_defs_size=typedef_size,
+        method_stride=method_stride,
+        typedef_layout=typedef_layout,
+        typedef_stride=typedef_stride,
+        data=data,
+    )
+
+    td_count = typedef_size // typedef_stride
+    for i in range(td_count):
+        off = typedef_offset + i * typedef_stride
+        if typedef_layout == "std_88":
+            u = struct.unpack_from("<16i", data, off)
+            h = struct.unpack_from("<8H", data, off + 64)
+            td = TypeDef(
+                index=i,
+                name=meta.read_cstr(u[0]),
+                namespace=meta.read_cstr(u[1]),
+                byval_type_index=u[2],
+                declaring_type_index=u[3],
+                parent_index=u[4],
+                method_start=u[9],
+                method_count=h[0],
+                nested_types_start=u[12],
+                nested_type_count=h[4],
+            )
+        elif typedef_layout == "ext_92":
+            # Verified on Arknights PC v2.8.01 (Unity IL2CPP v29 + 4-byte field at offset 64)
+            u = struct.unpack_from("<16i", data, off)
+            h = struct.unpack_from("<8H", data, off + 68)
+            td = TypeDef(
+                index=i,
+                name=meta.read_cstr(u[0]),
+                namespace=meta.read_cstr(u[1]),
+                byval_type_index=u[2],
+                declaring_type_index=u[3],
+                parent_index=u[4],
+                method_start=u[9],
+                method_count=h[0],
+                nested_types_start=u[12],
+                nested_type_count=h[4],
+            )
+        elif typedef_layout == "v24_92":
+            u = struct.unpack_from("<17i", data, off)
+            h = struct.unpack_from("<8H", data, off + 68)
+            td = TypeDef(
+                index=i,
+                name=meta.read_cstr(u[0]),
+                namespace=meta.read_cstr(u[1]),
+                byval_type_index=u[2],
+                declaring_type_index=u[4],
+                parent_index=u[5],
+                method_start=u[10],
+                method_count=h[0],
+                nested_types_start=u[13],
+                nested_type_count=h[4],
+            )
+        else:  # pragma: no cover
+            raise ValueError(f"Unexpected typedef_layout: {typedef_layout}")
+
+        meta.type_defs.append(td)
+        meta.by_full_name.setdefault(td.full_name, []).append(i)
+        if td.byval_type_index >= 0:
+            meta.byval_to_td[td.byval_type_index] = i
+        if td.declaring_type_index >= 0:
+            meta.declaring_children.setdefault(td.declaring_type_index, []).append(i)
+
+    return meta
+
+
+def parse_pe_exports(dll_path: Path) -> set[str]:
+    if lief is None:
+        raise RuntimeError(f"lief is required for PE export inspection: {_LIEF_IMPORT_ERROR}")
+    pe = lief.PE.parse(dll_path)
+    if pe is None:
+        raise RuntimeError(f"Failed to parse PE file: {dll_path}")
+    return {exp.name for exp in pe.exported_functions if exp.name}
+
+
+def inspect_patch_dll(path: Path) -> dict[str, Any]:
+    info: dict[str, Any] = {"path": str(path), "exists": path.is_file(), "imports": [], "highlighted_imports": []}
+    if not path.is_file() or lief is None:
+        return info
+    pe = lief.PE.parse(path)
+    if pe is None:
+        info["error"] = "failed to parse PE"
+        return info
+    imports = [imp.name for imp in pe.imports if imp.name]
+    info["imports"] = imports
+    info["highlighted_imports"] = [
+        name for name in imports if name.lower() in ("florida-17.9.1.dll", "ak_bootstrap.dll")
+    ]
+    return info
+
+
+def discover_game_dir(repo_root: Path) -> Optional[Path]:
+    for rel in ("ak_exe_filepath.txt", "client/ak_exe_filepath.txt"):
+        candidate_file = repo_root / rel
+        if not candidate_file.is_file():
+            continue
+        raw = candidate_file.read_text(encoding="utf-8", errors="ignore").strip().strip('"')
+        if not raw:
+            continue
+        p = Path(raw)
+        if p.is_file():
+            return p.parent
+        if p.is_dir():
+            return p
+    return None
+
+
+def verify_game_dir(game_dir: Path) -> dict[str, Any]:
+    results: list[CheckResult] = []
+    dll_exports_cache: dict[str, tuple[Optional[set[str]], Optional[str]]] = {}
+
+    for entry in NATIVE_EXPORTS:
+        dll_name = entry["dll"]
+        if dll_name not in dll_exports_cache:
+            dll_path = game_dir / dll_name
+            if not dll_path.is_file():
+                dll_exports_cache[dll_name] = (None, f"missing {dll_name}")
+            else:
+                try:
+                    dll_exports_cache[dll_name] = (parse_pe_exports(dll_path), None)
+                except Exception as exc:
+                    dll_exports_cache[dll_name] = (None, str(exc))
+
+        exports, err = dll_exports_cache[dll_name]
+        primary = entry["symbol"]
+        candidates = [primary, *entry.get("fallbacks", [])]
+        if exports is None:
+            results.append(
+                CheckResult("Qt5/libcurl", f"{dll_name}!{entry['label']}", "export", entry["required"], False, err or "load failed")
+            )
+            continue
+
+        matched = [sym for sym in candidates if sym in exports]
+        if matched:
+            detail = matched[0] if matched[0] == primary else f"fallback: {matched[0]}"
+            results.append(
+                CheckResult("Qt5/libcurl", f"{dll_name}!{entry['label']}", "export", entry["required"], True, detail)
+            )
+        else:
+            results.append(
+                CheckResult("Qt5/libcurl", f"{dll_name}!{entry['label']}", "export", entry["required"], False, f"missing {primary}")
+            )
+
+    patch_info = {
+        "hgdownloadsdk.dll": inspect_patch_dll(game_dir / "hgdownloadsdk.dll"),
+        "hgdownloadsdk.dll.bak": inspect_patch_dll(game_dir / "hgdownloadsdk.dll.bak"),
+    }
+
+    meta_path = game_dir / "Arknights_Data" / "il2cpp_data" / "Metadata" / "global-metadata.dat"
+    meta_info: dict[str, Any] = {"path": str(meta_path), "exists": meta_path.is_file()}
+    meta: Optional[Il2CppMetadata] = None
+    if not meta_path.is_file():
+        meta_info["error"] = "global-metadata.dat not found"
+    else:
+        try:
+            meta = parse_il2cpp_metadata(meta_path.read_bytes())
+            meta_info.update(
+                {
+                    "version": meta.version,
+                    "typedef_layout": meta.typedef_layout,
+                    "typedef_stride": meta.typedef_stride,
+                    "method_stride": meta.method_stride,
+                    "type_count": len(meta.type_defs),
+                    "method_count": meta.methods_size // meta.method_stride,
+                }
+            )
+        except Exception as exc:
+            meta_info["error"] = str(exc)
+
+    for group, specs in IL2CPP_SPECS.items():
+        for spec in specs:
+            cls_name = spec["class"]
+            m_name = spec["method"]
+            argc = spec["argc"]
+            target = cls_name if m_name is None else f"{cls_name}::{m_name}({'' if argc is None else argc})"
+            if meta is None:
+                results.append(
+                    CheckResult(group, target, spec["role"], spec["required"], False, meta_info.get("error", "metadata unavailable"))
+                )
+                continue
+
+            ok, _found_cls, detail = meta.find_method(cls_name, m_name, argc)
+            if not ok:
+                for fb_cls, fb_m, fb_argc in spec.get("fallbacks", []):
+                    fb_ok, _fb_found, fb_detail = meta.find_method(fb_cls, fb_m, fb_argc)
+                    if fb_ok:
+                        ok = True
+                        detail = f"fallback {fb_cls}::{fb_m}({fb_argc}) [{fb_detail}]"
+                        break
+            results.append(CheckResult(group, target, spec["role"], spec["required"], ok, detail))
+
+    groups: dict[str, dict[str, Any]] = {}
+    for gname in ("Qt5/libcurl", "net_redirect", "illust_fallback", "battle_trainer"):
+        g_items = [r for r in results if r.group == gname]
+        req_items = [r for r in g_items if r.required]
+        groups[gname] = {
+            "passed": sum(1 for r in g_items if r.ok),
+            "missed": sum(1 for r in g_items if not r.ok),
+            "required_passed": sum(1 for r in req_items if r.ok),
+            "required_missed": sum(1 for r in req_items if not r.ok),
+            "total": len(g_items),
+            "items": [asdict(r) for r in g_items],
+        }
+
+    total_passed = sum(g["passed"] for g in groups.values())
+    total_missed = sum(g["missed"] for g in groups.values())
+    required_missed = sum(g["required_missed"] for g in groups.values())
+
+    return {
+        "game_dir": str(game_dir),
+        "ok": required_missed == 0,
+        "summary": {
+            "passed": total_passed,
+            "missed": total_missed,
+            "required_missed": required_missed,
+            "total": total_passed + total_missed,
+        },
+        "patch_info": patch_info,
+        "metadata": meta_info,
+        "groups": groups,
+    }
+
+
+def format_text(report: dict[str, Any], quiet: bool = False) -> str:
+    lines: list[str] = []
+    s = report["summary"]
+    meta = report["metadata"]
+    status = "PASS" if report["ok"] else "FAIL"
+    header = (
+        f"[{status}] {report['game_dir']} | "
+        f"{s['passed']}/{s['total']} matched (required_missed={s['required_missed']})"
+    )
+    if meta.get("version") is not None:
+        header += (
+            f" | IL2CPP v{meta['version']} ({meta['typedef_layout']}, "
+            f"{meta['type_count']} types, {meta['method_count']} methods)"
+        )
+    elif meta.get("error"):
+        header += f" | IL2CPP ERROR: {meta['error']}"
+    lines.append(header)
+
+    if quiet:
+        for gname, gdata in report["groups"].items():
+            for item in gdata["items"]:
+                if not item["ok"]:
+                    tag = "MISS" if item["required"] else "OPT-MISS"
+                    lines.append(f"  [{tag}] {gname}: {item['target']} — {item['detail']}")
+        return "\n".join(lines)
+
+    for name in ("hgdownloadsdk.dll", "hgdownloadsdk.dll.bak"):
+        info = report["patch_info"][name]
+        if info["exists"]:
+            hi = info["highlighted_imports"] or ["(stock / none)"]
+            lines.append(f"  [INFO] {name}: present | injected={', '.join(hi)} | total_imports={len(info['imports'])}")
+        else:
+            lines.append(f"  [INFO] {name}: absent")
+
+    for gname, gdata in report["groups"].items():
+        lines.append(
+            f"\n== {gname}: {gdata['passed']}/{gdata['total']} pass, "
+            f"{gdata['missed']} miss (req_miss={gdata['required_missed']}) =="
+        )
+        for item in gdata["items"]:
+            if item["ok"]:
+                mark = "PASS"
+            else:
+                mark = "MISS" if item["required"] else "OPT "
+            suffix = f" ({item['detail']})" if item["detail"] else ""
+            lines.append(f"  [{mark}] [{item['role']}] {item['target']}{suffix}")
+    return "\n".join(lines)
+
+
+def format_markdown(report: dict[str, Any]) -> str:
+    s = report["summary"]
+    meta = report["metadata"]
+    lines = [
+        "# Arknights Client Symbol Sentinel Report",
+        "",
+        f"- **Game Dir**: `{report['game_dir']}`",
+        f"- **Result**: **{'PASS' if report['ok'] else 'FAIL'}** ({s['passed']}/{s['total']} matched, required missed: {s['required_missed']})",
+    ]
+    if meta.get("version") is not None:
+        lines.append(
+            f"- **IL2CPP Metadata**: v{meta['version']} (`{meta['typedef_layout']}`, "
+            f"typedef stride {meta['typedef_stride']}B, method stride {meta['method_stride']}B, "
+            f"{meta['type_count']} types, {meta['method_count']} methods)"
+        )
+    elif meta.get("error"):
+        lines.append(f"- **IL2CPP Metadata Error**: `{meta['error']}`")
+
+    lines.extend(["", "## Patch Files", "", "| File | Present | Injected Imports | Total Imports |", "| :--- | :--- | :--- | ---: |"])
+    for name in ("hgdownloadsdk.dll", "hgdownloadsdk.dll.bak"):
+        info = report["patch_info"][name]
+        hi = ", ".join(info["highlighted_imports"]) if info["highlighted_imports"] else "—"
+        lines.append(f"| `{name}` | {'yes' if info['exists'] else 'no'} | {hi} | {len(info['imports'])} |")
+
+    lines.extend(["", "## Summary by Group", "", "| Group | Pass | Miss | Req Miss | Total |", "| :--- | ---: | ---: | ---: | ---: |"])
+    for gname, gdata in report["groups"].items():
+        lines.append(
+            f"| `{gname}` | {gdata['passed']} | {gdata['missed']} | {gdata['required_missed']} | {gdata['total']} |"
+        )
+
+    for gname, gdata in report["groups"].items():
+        lines.extend(["", f"### {gname}", "", "| Status | Role | Symbol | Detail |", "| :--- | :--- | :--- | :--- |"])
+        for item in gdata["items"]:
+            mark = "PASS" if item["ok"] else ("MISS" if item["required"] else "OPT-MISS")
+            lines.append(f"| {mark} | `{item['role']}` | `{item['target']}` | {item['detail']} |")
+    return "\n".join(lines)
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="Verify Arknights PC client native & IL2CPP symbols offline.")
+    parser.add_argument("--exe", type=Path, help="Path to Arknights.exe")
+    parser.add_argument("--game-dir", type=Path, help="Path to Arknights game directory")
+    parser.add_argument("--json", action="store_true", help="Output JSON report")
+    parser.add_argument("--markdown", action="store_true", help="Output Markdown report")
+    parser.add_argument("--quiet", action="store_true", help="Only show summary and missing symbols")
+    args = parser.parse_args(argv)
+
+    repo_root = Path(__file__).resolve().parent.parent
+    if args.game_dir:
+        game_dir = args.game_dir
+    elif args.exe:
+        game_dir = args.exe.parent
+    else:
+        discovered = discover_game_dir(repo_root)
+        if discovered is None:
+            print("error: could not auto-discover game directory; pass --exe or --game-dir", file=sys.stderr)
+            return 2
+        game_dir = discovered
+
+    report = verify_game_dir(game_dir)
+    if args.json:
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+    elif args.markdown:
+        print(format_markdown(report))
+    else:
+        print(format_text(report, quiet=args.quiet))
+
+    return 0 if report["ok"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

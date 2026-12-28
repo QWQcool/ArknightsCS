@@ -5,6 +5,9 @@
 #include "hook/il2cpp_hook.h"
 #include "il2cpp/il2cpp_runtime.h"
 
+#include <windows.h>
+#include <imgui.h>
+
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -58,6 +61,7 @@ std::atomic<bool>           g_pendingKillAll{false};
 std::atomic<bool>           g_pendingWinBattle{false};
 std::atomic<bool>           g_hooksInstalled{false};
 int32_t                     g_fixedTickCounter = 0;
+bool                        g_hotkeyDown[4] = { false, false, false, false };
 
 // Fixed-point FP scale (verified dynamically via Torappu.FP::FromFloat(1.0f))
 int64_t g_fpOneRaw = (1LL << 32);
@@ -398,6 +402,22 @@ void ExecutePendingCommandsOnBattleThread(Il2CppObject *bc)
 
 void DetourBcFixedUpdate(Il2CppObject *self, const MethodInfo *method)
 {
+    bool isFinished = false;
+    if (self && g_miBcGetIsFinished)
+        isFinished = UnboxBool(InvokeChecked(g_miBcGetIsFinished, self, nullptr), false);
+
+    if (isFinished)
+    {
+        if (g_battleCtrl.load(std::memory_order_relaxed) == self)
+        {
+            g_battleCtrl.store(nullptr, std::memory_order_release);
+            g_pendingKillAll.store(false, std::memory_order_release);
+            g_pendingWinBattle.store(false, std::memory_order_release);
+        }
+        g_origBcFixedUpdate(self, method);
+        return;
+    }
+
     g_battleCtrl.store(self, std::memory_order_release);
     if (g_fast.enabled.load(std::memory_order_relaxed) && self)
     {
@@ -422,7 +442,11 @@ void DetourBcFixedUpdate(Il2CppObject *self, const MethodInfo *method)
 void DetourBcDoFinishGame(Il2CppObject *self, uintptr_t a1, uintptr_t a2, const MethodInfo *method)
 {
     if (g_battleCtrl.load(std::memory_order_relaxed) == self)
+    {
         g_battleCtrl.store(nullptr, std::memory_order_release);
+        g_pendingKillAll.store(false, std::memory_order_release);
+        g_pendingWinBattle.store(false, std::memory_order_release);
+    }
     g_origBcDoFinish(self, a1, a2, method);
 }
 
@@ -900,6 +924,7 @@ bool Init(const AkConfig *cfg)
     g_pendingKillAll.store(false, std::memory_order_release);
     g_pendingWinBattle.store(false, std::memory_order_release);
     g_hooksInstalled.store(false, std::memory_order_release);
+    std::memset(g_hotkeyDown, 0, sizeof(g_hotkeyDown));
     SyncFastFromStateLocked();
 
     if (!g_state.enabled)
@@ -924,13 +949,134 @@ void OnIl2CppReady()
         InstallBattleHooks();
 }
 
+bool ImGuiWantsKeyboard()
+{
+    ImGuiContext *ctx = ImGui::GetCurrentContext();
+    if (!ctx) return false;
+    return ImGui::GetIO().WantCaptureKeyboard;
+}
+
+bool IsProcessForeground()
+{
+    HWND fg = GetForegroundWindow();
+    if (!fg) return false;
+    DWORD fgPid = 0;
+    GetWindowThreadProcessId(fg, &fgPid);
+    return fgPid == GetCurrentProcessId();
+}
+
+void PollBattleHotkeys(bool inBattle, bool enableHotkeys)
+{
+    if (!inBattle || !enableHotkeys)
+    {
+        std::memset(g_hotkeyDown, 0, sizeof(g_hotkeyDown));
+        return;
+    }
+
+    if (ImGuiWantsKeyboard() || !IsProcessForeground())
+    {
+        static const int kKeys[4] = { VK_F7, VK_F8, VK_F9, VK_F10 };
+        for (int i = 0; i < 4; ++i)
+            g_hotkeyDown[i] = (GetAsyncKeyState(kKeys[i]) & 0x8000) != 0;
+        return;
+    }
+
+    static const int kKeys[4] = { VK_F7, VK_F8, VK_F9, VK_F10 };
+    bool pressed[4] = {};
+    for (int i = 0; i < 4; ++i)
+    {
+        bool down = (GetAsyncKeyState(kKeys[i]) & 0x8000) != 0;
+        pressed[i] = down && !g_hotkeyDown[i];
+        g_hotkeyDown[i] = down;
+    }
+
+    if (pressed[0]) // VK_F7: toggle trainer enabled
+    {
+        bool nowEnabled = false;
+        {
+            std::lock_guard<std::mutex> lk(g_mu);
+            g_state.enabled = !g_state.enabled;
+            nowEnabled = g_state.enabled;
+            SyncFastFromStateLocked();
+        }
+        Log("[battle_trainer] hotkey F7 -> enabled=%d", nowEnabled ? 1 : 0);
+    }
+
+    if (pressed[1]) // VK_F8: cycle speed_mult (1.0 -> 2.0 -> 4.0 -> 1.0)
+    {
+        float nextSpeed = 1.0f;
+        bool allowed = false;
+        {
+            std::lock_guard<std::mutex> lk(g_mu);
+            if (g_state.enabled)
+            {
+                allowed = true;
+                if (g_state.speed_mult < 1.5f)      nextSpeed = 2.0f;
+                else if (g_state.speed_mult < 3.0f) nextSpeed = 4.0f;
+                else                                nextSpeed = 1.0f;
+                g_state.speed_mult = nextSpeed;
+                SyncFastFromStateLocked();
+            }
+        }
+        if (allowed)
+            Log("[battle_trainer] hotkey F8 -> speed_mult=%.1fx", nextSpeed);
+    }
+
+    if (pressed[2]) // VK_F9: queue kill_all_enemies
+    {
+        bool allowed = false;
+        {
+            std::lock_guard<std::mutex> lk(g_mu);
+            if (g_state.enabled)
+            {
+                allowed = true;
+                g_state.last_error.clear();
+                RecordCommandLocked("hotkey-f9", "kill_all_enemies", 0, true);
+            }
+        }
+        if (allowed)
+        {
+            g_pendingKillAll.store(true, std::memory_order_release);
+            Log("[battle_trainer] hotkey F9 -> queued kill_all_enemies");
+        }
+    }
+
+    if (pressed[3]) // VK_F10: queue win_battle
+    {
+        bool allowed = false;
+        {
+            std::lock_guard<std::mutex> lk(g_mu);
+            if (g_state.enabled)
+            {
+                allowed = true;
+                g_state.last_error.clear();
+                RecordCommandLocked("hotkey-f10", "win_battle", 0, true);
+            }
+        }
+        if (allowed)
+        {
+            g_pendingWinBattle.store(true, std::memory_order_release);
+            Log("[battle_trainer] hotkey F10 -> queued win_battle");
+        }
+    }
+}
+
 void OnGameThread()
 {
+    bool inBattle = (g_battleCtrl.load(std::memory_order_relaxed) != nullptr);
+    bool enableHotkeys = false;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        g_state.in_battle = inBattle;
+        enableHotkeys = g_state.enable_hotkeys;
+    }
+
+    PollBattleHotkeys(inBattle, enableHotkeys);
+
     UserTickCallback cb = nullptr;
     TrainerState snap;
     {
         std::lock_guard<std::mutex> lk(g_mu);
-        g_state.in_battle = (g_battleCtrl.load(std::memory_order_relaxed) != nullptr);
         if (!g_state.enabled || !g_userTickCb)
             return;
         cb = g_userTickCb;
@@ -1018,6 +1164,7 @@ void UpdateControls(const TrainerState &desired)
     g_state.allow_dup_char      = desired.allow_dup_char;
     g_state.auto_skill          = desired.auto_skill;
     g_state.vision              = desired.vision;
+    g_state.enable_hotkeys      = desired.enable_hotkeys;
     SyncFastFromStateLocked();
 }
 
