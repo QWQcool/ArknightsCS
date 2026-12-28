@@ -24,6 +24,7 @@
 #include "dps_meter.h"
 #include "gm_store.h"
 #include "illust_fallback.h"
+#include "level_injector.h"
 #include "net_redirect.h"
 #include "story_injector.h"
 #include "toolbox_bridge.h"
@@ -234,6 +235,7 @@ DWORD WINAPI ModWorkerThread(LPVOID)
     ak::illust_fallback::InstallHooks();
     ak::battle_trainer::OnIl2CppReady();
     ak::story_injector::OnIl2CppReady();
+    ak::level_injector::OnIl2CppReady();
 
     SetStatusText("ready");
     InterlockedExchange(&g_il2cppReady, 1);
@@ -451,6 +453,7 @@ void AkMod_Shutdown(void)
 
     // Reverse-order module shutdown
     ak::gm_store::Shutdown();
+    ak::level_injector::Shutdown();
     ak::story_injector::Shutdown();
     ak::battle_trainer::Shutdown();
     ak::illust_fallback::Shutdown();

@@ -13,6 +13,7 @@ import pytest
 from openbachelors.admin import battle_reports as br_mod
 from openbachelors.admin import studio_bundle as sb_mod
 from openbachelors.admin import studio_chars as sc_mod
+from openbachelors.admin import studio_levels as sl_mod
 from openbachelors.admin import studio_roguelike as sr_mod
 from openbachelors.admin import studio_stories as ss_mod
 from openbachelors.admin import trainer_state as ts_mod
@@ -24,6 +25,9 @@ def offline_studio_dirs(tmp_path, monkeypatch):
     packs_dir = tmp_path / "roguelike_packs"
     stories_dir = tmp_path / "story_packs"
     chars_dir = tmp_path / "custom_chars"
+    levels_dir = tmp_path / "custom_levels"
+    level_runtime_path = tmp_path / "level_runtime.json"
+    sim_config_path = tmp_path / "simulator_bridge.json"
     story_state_path = tmp_path / "story_state.json"
     tech_path = tmp_path / "tech_tree.json"
     rules_path = tmp_path / "runtime_rules.json"
@@ -37,6 +41,9 @@ def offline_studio_dirs(tmp_path, monkeypatch):
     monkeypatch.setattr(ss_mod, "STUDIO_STORIES_DIR", stories_dir)
     monkeypatch.setattr(ss_mod, "STORY_STATE_PATH", story_state_path)
     monkeypatch.setattr(sc_mod, "STUDIO_CHARS_DIR", chars_dir)
+    monkeypatch.setattr(sl_mod, "STUDIO_LEVELS_DIR", levels_dir)
+    monkeypatch.setattr(sl_mod, "LEVEL_RUNTIME_PATH", level_runtime_path)
+    monkeypatch.setattr(sl_mod, "SIMULATOR_CONFIG_PATH", sim_config_path)
     monkeypatch.setattr(sb_mod, "OPERATOR_MODS_PATH", mods_path)
     old_trainer_path = ts_mod.trainer_state_store._path
     ts_mod.trainer_state_store.set_path(trainer_path)
@@ -50,6 +57,9 @@ def offline_studio_dirs(tmp_path, monkeypatch):
         "packs_dir": packs_dir,
         "stories_dir": stories_dir,
         "chars_dir": chars_dir,
+        "levels_dir": levels_dir,
+        "level_runtime_path": level_runtime_path,
+        "sim_config_path": sim_config_path,
         "story_state_path": story_state_path,
         "tech_path": tech_path,
         "rules_path": rules_path,
@@ -349,8 +359,195 @@ def test_bundle_sha256_tamper_and_merge_overwrite_conflicts(offline_studio_dirs)
     assert sc_mod.get_custom_char("offline_char_1")["custom_name"] == "Offline Char V2"
 
 
+def test_validate_aklevel_compile_and_roundtrips():
+    # Built-in starter levels validate cleanly offline
+    levels = sl_mod.list_levels()["levels"]
+    by_id = {lv["id"]: lv for lv in levels}
+    assert set(sl_mod.BUILTIN_LEVEL_IDS).issubset(by_id.keys())
+    gauntlet = by_id["rhodes_gauntlet_01"]
+    assert gauntlet["rows"] == 6 and gauntlet["cols"] == 9
+    assert len(gauntlet["routes"]) == 2
+
+    # Compile to official Torappu.LevelData with inverted bottom-up route rows
+    official = sl_mod.compile_aklevel_to_official_leveldata(
+        gauntlet, level_id_override="Obt/Main/level_test_01"
+    )
+    assert official["levelId"] == "Obt/Main/level_test_01"
+    assert set(official["mapData"].keys()) == {"map", "tiles", "blockEdges", "tags", "effects"}
+    assert "predefines" in official and "randomSeed" in official
+    assert len(official["mapData"]["map"]) == 6
+    assert len(official["mapData"]["map"][0]) == 9
+
+    # Visual top row map[0] matches tiles[0]
+    top_keys = [official["mapData"]["tiles"][i]["tileKey"] for i in official["mapData"]["map"][0]]
+    assert top_keys == gauntlet["tiles"][0]
+
+    # Route row inversion: official_row = rows - 1 - visual_row
+    r0 = official["routes"][0]
+    assert r0["startPosition"] == {"row": 6 - 1 - 1, "col": 0}
+    assert r0["endPosition"] == {"row": 6 - 1 - 2, "col": 8}
+    assert r0["checkpoints"][0]["position"] == {"row": 6 - 1 - 1, "col": 6}
+    r1 = official["routes"][1]
+    assert r1["startPosition"] == {"row": 6 - 1 - 4, "col": 0}
+
+    # enemyDbRefs carries overwrittenData iff multipliers differ from 1.0
+    refs = {ref["id"]: ref for ref in official["enemyDbRefs"]}
+    assert refs["enemy_1007_slime"]["overwrittenData"] is None
+    ov = refs["enemy_1002_nsabr"]["overwrittenData"]
+    assert ov is not None
+    assert ov["attributes"]["maxHp"]["m_defined"] is True
+    assert ov["attributes"]["atk"]["m_defined"] is True
+    assert ov["attributes"]["def"]["m_defined"] is False
+    assert ov["attributes"]["moveSpeed"]["m_defined"] is False
+
+    # Official waves -> fragments -> actions structure
+    assert len(official["waves"]) == 2
+    assert all(
+        act["actionType"] == "SPAWN"
+        for w in official["waves"]
+        for frag in w["fragments"]
+        for act in frag["actions"]
+    )
+
+    # Roundtrip official -> aklevel/v1
+    reimp = sl_mod.import_official_leveldata_to_aklevel(
+        official, level_id="roundtrip_official", name="Roundtrip"
+    )
+    assert reimp["id"] == "roundtrip_official"
+    assert reimp["rows"] == gauntlet["rows"] and reimp["cols"] == gauntlet["cols"]
+    assert reimp["tiles"] == gauntlet["tiles"]
+    assert reimp["options"] == gauntlet["options"]
+    assert reimp["routes"][0]["start"] == gauntlet["routes"][0]["start"]
+    assert reimp["routes"][0]["end"] == gauntlet["routes"][0]["end"]
+    assert reimp["routes"][1]["start"] == gauntlet["routes"][1]["start"]
+    assert reimp["routes"][0]["checkpoints"][0]["row"] == gauntlet["routes"][0]["checkpoints"][0]["row"]
+    assert len(reimp["spawns"]) == len(gauntlet["spawns"])
+    assert reimp["spawns"][0]["enemy_id"] == "enemy_1007_slime"
+    assert reimp["spawns"][0]["count"] == 4
+
+    # Clean-room arksim-v2 export strictly matches allowed keys & expands count > 1
+    v2 = sl_mod.export_aklevel_to_arksim_v2(gauntlet)
+    assert set(v2.keys()) == {"v", "id", "name", "meta", "stage", "spawns"}
+    assert v2["v"] == 2
+    assert set(v2["meta"].keys()) == {"difficulty", "tags", "note", "deployLimit", "lifeLimit"}
+    assert set(v2["stage"].keys()) == {"rows", "rect", "routes"}
+    assert v2["stage"]["rect"] == {"r0": 0, "r1": 5, "c0": 0, "c1": 8}
+    assert all(set(sp.keys()) == {"id", "at", "enemy", "route"} for sp in v2["spawns"])
+    # 4 + 3 + 3 + 2 = 12 expanded spawns
+    assert len(v2["spawns"]) == 12
+    slime_times = [sp["at"] for sp in v2["spawns"] if sp["enemy"] == "enemy_1007_slime"]
+    assert slime_times == [2.0, 4.0, 6.0, 8.0]
+
+    # Roundtrip arksim-v2 -> aklevel/v1
+    reimp_v2 = sl_mod.import_arksim_v2_to_aklevel(v2, level_id="roundtrip_v2")
+    assert reimp_v2["rows"] == 6 and reimp_v2["cols"] == 9
+    assert reimp_v2["tiles"] == gauntlet["tiles"]
+    assert len(reimp_v2["routes"]) == 2
+    assert len(reimp_v2["spawns"]) == 12
+    assert reimp_v2["options"]["characterLimit"] == gauntlet["options"]["characterLimit"]
+    assert reimp_v2["options"]["maxLifePoint"] == gauntlet["options"]["maxLifePoint"]
+
+    # Rejections
+    bad_schema = copy.deepcopy(gauntlet)
+    bad_schema["schema"] = "aklevel/v9"
+    with pytest.raises(ValueError, match="schema"):
+        sl_mod.validate_aklevel(bad_schema)
+
+    bad_rows = copy.deepcopy(gauntlet)
+    bad_rows["rows"] = 2
+    with pytest.raises(ValueError, match="rows"):
+        sl_mod.validate_aklevel(bad_rows)
+
+    bad_tile = copy.deepcopy(gauntlet)
+    bad_tile["tiles"][0][0] = "tile_lava"
+    with pytest.raises(ValueError, match="Invalid tile key"):
+        sl_mod.validate_aklevel(bad_tile)
+
+    bad_route = copy.deepcopy(gauntlet)
+    bad_route["spawns"][0]["route_index"] = 99
+    with pytest.raises(ValueError, match="route_index"):
+        sl_mod.validate_aklevel(bad_route)
+
+    bad_cp = copy.deepcopy(gauntlet)
+    bad_cp["routes"][0]["checkpoints"][0]["type"] = "TELEPORT"
+    with pytest.raises(ValueError, match="MOVE or WAIT_FOR_SECONDS"):
+        sl_mod.validate_aklevel(bad_cp)
+
+    bad_mod = copy.deepcopy(gauntlet)
+    bad_mod["spawns"][0]["mods"] = {"hp_mult": float("nan")}
+    with pytest.raises(ValueError, match="Non-finite"):
+        sl_mod.validate_aklevel(bad_mod)
+
+
+def test_bundle_custom_levels_audit_and_compat(offline_studio_dirs):
+    custom_lv = copy.deepcopy(sl_mod.get_level("rhodes_gauntlet_01"))
+    custom_lv["id"] = "offline_lv_1"
+    custom_lv["name"] = "Offline Level V1"
+    custom_lv["builtin"] = False
+
+    # Backward-compatible bundle WITHOUT custom_levels still validates cleanly
+    legacy_payload = {
+        "roguelike_packs": [],
+        "story_packs": [],
+        "custom_chars": [],
+        "operator_mods": {},
+        "tech_tree_enabled_ids": [],
+        "runtime_rules": {},
+    }
+    legacy_bundle = {
+        "schema": "akbundle/v1",
+        "name": "Legacy",
+        "exported_at": 1700000000,
+        "sha256": sb_mod.compute_bundle_sha256(legacy_payload),
+        "payload": legacy_payload,
+    }
+    assert sb_mod.validate_studio_bundle(legacy_bundle)["ok"] is True
+
+    # Bundle WITH custom_levels + builtin collision
+    payload = {
+        **legacy_payload,
+        "custom_levels": [custom_lv, copy.deepcopy(sl_mod.get_level("boss_arena_patriot"))],
+    }
+    bundle = {
+        "schema": "akbundle/v1",
+        "name": "Level Bundle",
+        "exported_at": 1700000001,
+        "sha256": sb_mod.compute_bundle_sha256(payload),
+        "payload": payload,
+    }
+    audit = sb_mod.validate_studio_bundle(bundle)
+    assert audit["ok"] is True
+    assert audit["counts"]["custom_levels"] == 2
+    assert any(
+        c["kind"] == "custom_level" and c["id"] == "boss_arena_patriot" and c["reason"] == "builtin"
+        for c in audit["conflicts"]
+    )
+    imp = sb_mod.import_studio_bundle(bundle, mode="merge", trigger_reload=False)
+    assert imp["imported"]["custom_levels"] == ["offline_lv_1"]
+    assert imp["skipped"]["custom_levels"] == ["boss_arena_patriot"]
+
+    # Overwrite updates user level but never overwrites builtin
+    v2_lv = copy.deepcopy(custom_lv)
+    v2_lv["name"] = "Offline Level V2"
+    v2_payload = {**legacy_payload, "custom_levels": [v2_lv]}
+    v2_bundle = {
+        "schema": "akbundle/v1",
+        "name": "Level Bundle V2",
+        "exported_at": 1700000002,
+        "sha256": sb_mod.compute_bundle_sha256(v2_payload),
+        "payload": v2_payload,
+    }
+    imp_m = sb_mod.import_studio_bundle(v2_bundle, mode="merge", trigger_reload=False)
+    assert imp_m["skipped"]["custom_levels"] == ["offline_lv_1"]
+    assert sl_mod.get_level("offline_lv_1")["name"] == "Offline Level V1"
+
+    imp_ow = sb_mod.import_studio_bundle(v2_bundle, mode="overwrite", trigger_reload=False)
+    assert imp_ow["imported"]["custom_levels"] == ["offline_lv_1"]
+    assert sl_mod.get_level("offline_lv_1")["name"] == "Offline Level V2"
+
+
 def test_subprocess_import_without_res_excel(tmp_path):
-    """Ensure S2–S4 modules never eagerly read res/excel/*.json at import time."""
+    """Ensure S2–S5 modules never eagerly read res/excel/*.json at import time."""
     conf_dir = tmp_path / "conf"
     conf_dir.mkdir(parents=True, exist_ok=True)
     (conf_dir / "config.json").write_text('{"debug": false}', encoding="utf-8")
@@ -362,10 +559,13 @@ def test_subprocess_import_without_res_excel(tmp_path):
     code = (
         "from openbachelors.util.const_json_loader import const_json_loader\n"
         "assert not any('res/excel/' in k for k in const_json_loader.const_json_dict)\n"
-        "from openbachelors.admin import studio_stories, studio_chars, studio_bundle, studio_roguelike\n"
+        "from openbachelors.admin import studio_stories, studio_chars, studio_levels, studio_bundle, studio_roguelike\n"
         "sid, cids = studio_stories._bind_carrier('rogue_5', 2)\n"
         "assert sid.startswith('scene_ro5_mock_') and len(cids) == 2\n"
         "assert studio_chars.search_studio_skills('test')['total'] == 0\n"
+        "assert studio_levels.search_studio_enemies('slime')['total'] == 0\n"
+        "assert len(studio_levels.list_levels()['levels']) == 2\n"
+        "assert studio_levels.get_level_runtime_payload()['ok'] is True\n"
         "assert studio_bundle.get_studio_runtime_payload()['ok'] is True\n"
         "print('OFFLINE_OK')\n"
     )

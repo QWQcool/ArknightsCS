@@ -478,3 +478,230 @@ ak-server/save/studio/
 - [x] `.akbundle.json`（`akbundle/v1` + 规范化 SHA256 校验）导出、只读冲突审计与 `merge`/`overwrite`/`dry_run` 导入落地（`studio_bundle.py`）
 - [x] Web GM Tab 10 新增顶部摘要条与「整合包 & 审计」子视图（5 子视图切换，100% 离线零 `https?://` / 零 `xmlns`）
 - [x] 新增无版权表离线契约单测 `test_studio_offline_contracts.py` 并接入 `.github/workflows/ci.yml`（同步校验零 `xmlns`）
+
+---
+
+## 9. Milestone S5（关卡制作器 `.aklevel.json` + 真引擎 `LevelUtils` 热注入 + 外部浏览器模拟器 `arksim-v2` 双向桥接）
+
+> **目标**：在不修改任何官方客户端文件、不引入任何 GPL-3.0 外部代码的前提下，提供可视化自定义关卡包（`.aklevel.json`）编辑、官方 `Torappu.LevelData` 编译与 `LevelUtils::LoadLevel` 运行时热注入，并通过清洁室声明式协议与用户外部启动的浏览器模拟器（`arksim-v2`）双向互通。
+
+### 9.1 S5 运行时存储布局
+
+在现有被 `.gitignore` 忽略的 `ak-server/save/studio/` 下新增以下路径：
+
+```text
+ak-server/save/studio/
+├── custom_levels/
+│   └── <level_id>.aklevel.json     # 规范化自定义关卡源文件（aklevel/v1）
+├── level_runtime.json              # 真引擎热注入状态（active_level_id、target_stage_id、revision、enabled、sha256）
+└── simulator_bridge.json           # 外部 arksim-v2 模拟器桥接配置与最近同步元数据
+```
+
+### 9.2 规范 `.aklevel.json`（`aklevel/v1`）Schema
+
+```json
+{
+  "schema": "aklevel/v1",
+  "id": "lvl_demo_01",
+  "name": "示例防线测试图",
+  "desc": "双路汇总与高台输出验证关",
+  "builtin": false,
+  "base_stage_id": "main_01-07",
+  "scene_name": "scene_main_01-07",
+  "target_stage_id": "main_01-07",
+  "options": {
+    "characterLimit": 8,
+    "maxLifePoint": 3,
+    "initialCost": 15,
+    "maxCost": 99,
+    "costIncreaseTime": 1.0,
+    "moveMultiplier": 0.5,
+    "steeringEnabled": true
+  },
+  "map": {
+    "rows": 5,
+    "cols": 7,
+    "origin": "top_left",
+    "grid": [
+      ["tile_forbidden", "tile_forbidden", "tile_wall", "tile_wall", "tile_wall", "tile_forbidden", "tile_forbidden"],
+      ["tile_start",     "tile_road",      "tile_road", "tile_road", "tile_road", "tile_road",      "tile_end"],
+      ["tile_forbidden", "tile_road",      "tile_wall", "tile_grass","tile_wall", "tile_road",      "tile_forbidden"],
+      ["tile_forbidden", "tile_road",      "tile_road", "tile_healing", "tile_road", "tile_road",   "tile_end"],
+      ["tile_forbidden", "tile_forbidden", "tile_gazebo", "tile_hole", "tile_floor", "tile_forbidden", "tile_forbidden"]
+    ]
+  },
+  "routes": [
+    {
+      "id": "r_main",
+      "motionMode": "WALK",
+      "startPosition": { "r": 1, "c": 0 },
+      "endPosition": { "r": 1, "c": 6 },
+      "spawnRandomRange": { "x": 0.0, "y": 0.0 },
+      "spawnOffset": { "x": 0.0, "y": 0.0 },
+      "checkpoints": [
+        { "type": "MOVE", "r": 1, "c": 3, "time": 0.0 },
+        { "type": "WAIT_FOR_SECONDS", "r": 1, "c": 3, "time": 2.0 }
+      ]
+    }
+  ],
+  "enemy_db_refs": [
+    { "id": "enemy_1007_slime", "level": 0, "overridden": {} }
+  ],
+  "waves": [
+    {
+      "preDelay": 1.0,
+      "postDelay": 0.0,
+      "maxTimeWaitingForNextWave": 15.0,
+      "fragments": [
+        {
+          "preDelay": 0.0,
+          "actions": [
+            {
+              "actionType": "SPAWN",
+              "key": "enemy_1007_slime",
+              "count": 5,
+              "preDelay": 1.0,
+              "interval": 2.0,
+              "routeIndex": 0
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "predefines": {
+    "characterInsts": [],
+    "tokenInsts": [],
+    "characterCards": [],
+    "tokenCards": []
+  }
+}
+```
+
+#### 地块映射表（`tile_road`..`tile_gazebo` ↔ 官方 `Torappu.TileData` ↔ `arksim-v2` 字符）
+
+| Canonical `tileKey` | 官方 `heightType` | 官方 `buildableType` | 官方 `passableMask` | `arksim-v2` 字符 | 语义说明 |
+| :--- | :--- | :--- | :--- | :---: | :--- |
+| `tile_road` | `LOWLAND` (`0`) | `MELEE` (`1`) | `ALL` (`3`) | `.` | 可部署近战地面 |
+| `tile_wall` | `HIGHLAND` (`1`) | `RANGED` (`2`) | `FLY_ONLY` (`2`) | `^` | 可部署远程高台 |
+| `tile_forbidden` | `HIGHLAND` (`1`) | `NONE` (`0`) | `FLY_ONLY` (`2`) | `#` | 不可部署/不可通行障碍 |
+| `tile_start` | `LOWLAND` (`0`) | `NONE` (`0`) | `ALL` (`3`) | `S` | 红门（敌方出生点） |
+| `tile_end` | `LOWLAND` (`0`) | `NONE` (`0`) | `ALL` (`3`) | `E` | 蓝门（我方保护点） |
+| `tile_hole` | `LOWLAND` (`0`) | `NONE` (`0`) | `FLY_ONLY` (`2`) | `O` | 地穴/坑洞（仅飞行单位通行） |
+| `tile_grass` | `LOWLAND` (`0`) | `MELEE` (`1`) | `ALL` (`3`) | `G` | 草丛（隐匿/迷彩地面） |
+| `tile_healing` | `LOWLAND` (`0`) | `MELEE` (`1`) | `ALL` (`3`) | `H` | 医疗符文地面 |
+| `tile_telin` | `LOWLAND` (`0`) | `NONE` (`0`) | `ALL` (`3`) | `I` | 传送入口 |
+| `tile_telout` | `LOWLAND` (`0`) | `NONE` (`0`) | `ALL` (`3`) | `T` | 传送出口 |
+| `tile_floor` | `LOWLAND` (`0`) | `NONE` (`0`) | `ALL` (`3`) | `_` | 不可部署地面 |
+| `tile_gazebo` | `HIGHLAND` (`1`) | `NONE` (`0`) | `FLY_ONLY` (`2`) | `~` | 不可部署高台/凉亭 |
+
+> 备注：编译为官方 `Torappu.LevelData` JSON 时，未知或扩展地块键回退校验报错（或在严格模式外显式记录 warning），并保留 `effects` / `blackboard` / `playerSideMask` 默认兼容值；从官方关卡克隆（`from-official`）时尽量无损透传原始 `Torappu.TileData` 属性。
+
+#### 坐标翻转规则（视觉 / `arksim-v2` 顶向下 ↔ 官方 `MapData` 底向上）
+
+- **编辑画布与 `arksim-v2` 字符网格**：采用顶向下（top-down）原点，第 `r = 0` 行为最上方，第 `r = rows - 1` 行为最下方，列 `c` 从左向右 `0 .. cols - 1`。
+- **官方 `Torappu.MapData`**：采用底向上（bottom-up）原点，第 `row = 0` 行为最下方，第 `row = rows - 1` 行为最上方，列 `col` 从左向右 `0 .. cols - 1`。
+- **双向对称换算公式（对合变换）**：
+  - `official_row = rows - 1 - visual_r`
+  - `visual_r = rows - 1 - official_row`
+  - `col = visual_c`
+- **作用范围**：编译/克隆时必须对 `map` 二维索引矩阵、`tiles` 一维行主序数组（`tiles[official_row * cols + col]`）、`routes[].startPosition`、`routes[].endPosition`、`routes[].checkpoints[].position` 以及 `predefines` 中所有 `{row, col}` 坐标同步执行翻转，防止上下镜像与路径错位。
+
+### 9.3 清洁室 `arksim-v2` 互操作规范
+
+> [!IMPORTANT]
+> **许可与清洁室边界**：本规范完全基于公开关卡 JSON 数据结构与独立设计编写，**严禁并确认零复制任何 GPL-3.0 代码**（包括但不限于 `WardTrapXFog/Arknights-Simulator`、`sganggs/Stronghold-Protocol` 或 `ArknightsDevs/Arknights-Universal-Engine`）。本仓库不内置、不随包分发、不拉起上述项目的源码或二进制；仅提供声明式数据交换协议与可选 HTTP 桥接接口，供用户在本地自行启动的外部浏览器模拟器实例之间双向传输关卡数据与仿真结果。
+
+- **导出方向（Studio → `arksim-v2`）**：将 `.aklevel.json` 转换为纯声明式 JSON 交换对象，包含 `format: "arksim-v2"`、`level_id`、`name`、`rows`/`cols`、顶向下字符数组 `grid`（由上表映射）、`tile_legend`、`routes`、`waves`、`enemies`、`options` 与规范化 `sha256` 校验和。
+- **导入方向（`arksim-v2` → Studio）**：对输入 JSON/ASCII 做只读结构校验与字符白名单映射（绝不执行任意脚本或表达式），将字符网格反解为 `tile_road`..`tile_gazebo`，归一化 `routes`/`waves`/`options` 并输出合法 `.aklevel.json`（`aklevel/v1`）。
+- **桥接状态文件（`save/studio/simulator_bridge.json`）**：
+
+```json
+{
+  "version": 1,
+  "mode": "disabled",
+  "simulator_url": "",
+  "auto_sync": false,
+  "last_ping_ok": false,
+  "last_ping_at": null,
+  "last_exported_level_id": null,
+  "last_imported_level_id": null,
+  "last_report_id": null
+}
+```
+
+- **安全与隔离**：外部模拟器地址与本地导出目录保存在 `simulator_bridge.json`（自动剥离协议头），Web GM 页面自身保持 100% 离线、零 `https?://` / 零 `xmlns`；支持 TCP 可达性探测与一键写入本地导出目录。
+
+### 9.4 原生 `GET /api/admin/studio/levels/runtime` 契约（`ak_mod.dll` 消费）
+
+由 `:8444` 端口隔离的管理端暴露，供 `ak_mod.dll` 异步轮询并按 `revision` 增量缓存：
+
+```json
+{
+  "ok": true,
+  "revision": 2,
+  "bindings": [
+    {
+      "stage_id": "main_00-01",
+      "level_key": "Obt/Main/level_main_00-01",
+      "custom_level_id": "rhodes_gauntlet_01",
+      "custom_level_name": "罗德岛战术试炼·初阶",
+      "level_json": "<serialized official Torappu.LevelData JSON string>"
+    }
+  ]
+}
+```
+
+- **未激活行为**：`bindings: []`；此时 `ak_mod.dll` 的 `Torappu.Battle.LevelUtils::LoadLevel(1)` hook（静态 x64 ABI）经 `g_hasBindings` 原子判断严格作为 **no-op** 透传原始实现。
+- **激活热注入链路**：进入关卡时 `LoadLevel(1)` 命中已挂载载体（支持全 `level_key` / 尾文件名 / `stage_id` 归一化匹配）后，优先通过 `LevelUtils::ParseLevelData(1)`（`String` 或构造 `UnityEngine.TextAsset`）反序列化，失败时自动回退至 `Newtonsoft.Json.JsonConvert::DeserializeObject(String, Type)`，校验 `Torappu.LevelData` 类型可赋值后返回，异常时安全回退原版 `LoadLevel`。
+
+### 9.5 S5 REST API 契约（共 16 个，前缀 `/api/admin`，`:8444` 端口隔离）
+
+> 路由注册顺序要求：静态子路径（`/runtime`、`/import/official`、`/import/arksim-v2`、`/bindings/{stage_id}`）必须注册在参数路由 `/{level_id}` 之前。
+
+| # | Method | Path | 说明 |
+| ---: | :--- | :--- | :--- |
+| 1 | `GET` | `/api/admin/studio/enemies?q=&level_type=&limit=60` | 检索 `enemy_handbook_table.json`（支持 `NORMAL`/`ELITE`/`BOSS` 过滤） |
+| 2 | `GET` | `/api/admin/studio/levels` | 列出所有 `.aklevel.json` 自定义关卡摘要与当前挂载列表 |
+| 3 | `GET` | `/api/admin/studio/levels/runtime` | `ak_mod.dll` 消费的真引擎热注入载荷（`revision` + `bindings[]`） |
+| 4 | `POST` | `/api/admin/studio/levels/import/official` | 从官方 `level_*.json` 克隆生成可编辑 `.aklevel.json`（自动翻转行坐标） |
+| 5 | `POST` | `/api/admin/studio/levels/import/arksim-v2` | 从清洁室 `arksim-v2` JSON 导入并归一化为 `.aklevel.json` |
+| 6 | `DELETE` | `/api/admin/studio/levels/bindings/{stage_id}` | 解绑指定载体关的热注入映射 |
+| 7 | `GET` | `/api/admin/studio/levels/{level_id}` | 读取指定 `.aklevel.json` 关卡完整定义 |
+| 8 | `POST` | `/api/admin/studio/levels` | 新建或更新 `.aklevel.json` 自定义关卡（内置示例不可覆盖） |
+| 9 | `DELETE` | `/api/admin/studio/levels/{level_id}` | 删除指定自定义关卡（内置示例不可删；同步清理悬空挂载） |
+| 10 | `POST` | `/api/admin/studio/levels/{level_id}/bind` | 绑定自定义关卡到载体关（`stage_id` 或 `level_key`）并写入 `level_runtime.json` |
+| 11 | `GET` | `/api/admin/studio/levels/{level_id}/compile` | 编译为官方 `Torappu.LevelData` JSON（含底部原点行翻转与属性覆写） |
+| 12 | `GET` | `/api/admin/studio/levels/{level_id}/export/arksim-v2` | 导出清洁室 `arksim-v2` 交换格式（多怪波次自动展开为单条出生） |
+| 13 | `POST` | `/api/admin/studio/levels/{level_id}/export-to-simulator` | 将 `arksim-v2` JSON 原子写入本地模拟器导出目录 |
+| 14 | `GET` | `/api/admin/studio/simulator/config` | 读取 `simulator_bridge.json` 外部模拟器联动配置 |
+| 15 | `POST` | `/api/admin/studio/simulator/config` | 更新外部模拟器 host、HTTPS 开关与导出目录（自动剥离协议头） |
+| 16 | `POST` | `/api/admin/studio/simulator/probe` | TCP 探测外部浏览器模拟器可达性与延迟（1.5s 超时） |
+
+### 9.6 `studio_s5` 符号矩阵（11 项必需，`v2.8.01` `IL2CPP v29 ext_92` 已校验）
+
+已纳入 `scripts/verify-client-symbols.py` 的必需组 `studio_s5`，真实客户端 `D:\Arknights bilibili\games\Arknights` 校验通过（总计 `136/136` matched，`required_missed=0`）：
+
+| 哨兵组 | 类名 | 方法 / 类型 | 参数数 | 角色 | 必需 | 实测 `TypeDef` |
+| :--- | :--- | :--- | ---: | :--- | :---: | :--- |
+| `studio_s5` | `Torappu.Battle.LevelUtils` | `LoadLevel` | 1 | `hook` | 是 | `td[11817]`（1 match） |
+| `studio_s5` | `Torappu.Battle.LevelUtils` | `ParseLevelData` | 1 | `helper` | 是 | `td[11817]`（1 match） |
+| `studio_s5` | `Torappu.Battle.LevelUtils` | `_LoadLevelTextAsset` | 2 | `helper` | 是 | `td[11817]`（1 match） |
+| `studio_s5` | `Torappu.Battle.LevelUtils` | `GetSceneName` | 1 | `helper` | 是 | `td[11817]`（1 match） |
+| `studio_s5` | `Torappu.Battle.ResourceRouter` | `GetLevelDataPath` | 2 | `helper` | 是 | `td[11054]`（1 match） |
+| `studio_s5` | `UnityEngine.TextAsset` | `.ctor` | 1 | `helper` | 是 | `td[46734]`（1 match） |
+| `studio_s5` | `Newtonsoft.Json.JsonConvert` | `DeserializeObject` | 2 | `helper` | 是 | `td[47592]`（4 matches） |
+| `studio_s5` | `Torappu.LevelData` | （类存在性） | — | `class` | 是 | `td[4766]` |
+| `studio_s5` | `Torappu.MapData` | （类存在性） | — | `class` | 是 | `td[4778]` |
+| `studio_s5` | `Torappu.TileData` | （类存在性） | — | `class` | 是 | `td[4776]` |
+| `studio_s5` | `Torappu.RouteData` | （类存在性） | — | `class` | 是 | `td[4735]` |
+
+### 9.7 S5 验收清单
+
+- [x] `studio_s5`（11 项必需符号）纳入 `scripts/verify-client-symbols.py` 与 `test_verify_client_symbols.py`，真实客户端 `v2.8.01` `136/136` 命中（`required_missed=0`）
+- [x] `save/studio/custom_levels/<level_id>.aklevel.json`、`level_runtime.json`、`simulator_bridge.json` 存储与校验器落地（含 2 套内置启动图）
+- [x] `.aklevel.json`（`aklevel/v1`）↔ 官方 `Torappu.LevelData`（含 `row = rows - 1 - r` 对称翻转与 `tile_road`..`tile_gazebo` 映射）双向转换单测通过
+- [x] 16 个 S5 REST 接口注册于 `:8444` 端口隔离管理端，静态路径与 `{level_id}` 无路由冲突（`openbachelors.app` 全部 404）
+- [x] `ak_mod.dll`（`1,386.0 KB`，Zig 0.17.0 0 警告 0 错误）新增 `level_injector.{h,cpp}`，静态 ABI detour `LevelUtils::LoadLevel(1)` 并消费 `/api/admin/studio/levels/runtime`
+- [x] 清洁室 `arksim-v2` 双向互导、TCP 探测与目录导出测试通过，确认零 GPL-3.0 代码引入
+- [x] Web GM Studio 新增「关卡制作器 (S5)」第 6 子视图（顶向下坐标统一、零 `https?://` / 零 `xmlns`），全量离线契约与 CI 校验通过

@@ -1177,16 +1177,25 @@
             <span class="studio-sum-label">魔改数</span>
             <span class="studio-sum-val mono accent-violet" id="studio-sum-mods">--</span>
           </div>
+          <div class="studio-sum-item">
+            <span class="studio-sum-label">自定义关卡</span>
+            <span class="studio-sum-val mono accent-cyan" id="studio-sum-levels">--</span>
+          </div>
+          <div class="studio-sum-item">
+            <span class="studio-sum-label">已挂载载体</span>
+            <span class="studio-sum-val mono accent-amber" id="studio-sum-bindings">--</span>
+          </div>
           <button type="button" class="btn btn-ghost btn-sm studio-sum-refresh" id="btn-studio-sum-refresh" title="刷新工坊概览">刷新</button>
         </div>
 
-        <!-- 5-Button Studio Sub-Nav Bar -->
+        <!-- 6-Button Studio Sub-Nav Bar -->
         <div class="studio-subnav" role="tablist" aria-label="工坊子视图切换">
           <button type="button" class="studio-subnav-btn active" data-studio-view="map" role="tab" aria-selected="true">地图与规则</button>
           <button type="button" class="studio-subnav-btn" data-studio-view="story" role="tab" aria-selected="false">剧情事件工坊 (S3)</button>
           <button type="button" class="studio-subnav-btn" data-studio-view="char" role="tab" aria-selected="false">自定义干员工坊 (S3)</button>
           <button type="button" class="studio-subnav-btn" data-studio-view="bundle" role="tab" aria-selected="false">整合包 &amp; 审计 (S4)</button>
           <button type="button" class="studio-subnav-btn" data-studio-view="reports" role="tab" aria-selected="false">战斗 DPS 战报</button>
+          <button type="button" class="studio-subnav-btn" data-studio-view="level" role="tab" aria-selected="false">关卡制作器 (S5)</button>
         </div>
 
         <!-- Sub-view 1: Map Editor, Rules & 20-Node Tech Tree (existing S2 DOM preserved verbatim) -->
@@ -1818,6 +1827,325 @@
             </div>
           </div>
         </div>
+        </div>
+
+        <!-- Sub-view 6: Visual Level Editor & Simulator Bridge (S5) -->
+        <div class="studio-subview" id="studio-view-level">
+          <!-- Card 1: Level Management & Tactical Canvas Editor -->
+          <div class="card">
+            <div class="card-header">
+              <div class="inline-group">
+                <h2>关卡管理与战术画布编辑器 (S5 · .aklevel.json)</h2>
+                <span class="tag tag-cyan" id="studio-level-mode-tag">未加载</span>
+                <span class="tag mono" id="studio-level-stats-tag">6×10 · 1 路线 · 0 出怪</span>
+              </div>
+              <button type="button" class="btn btn-ghost btn-sm" id="btn-studio-level-refresh">刷新关卡列表</button>
+            </div>
+
+            <div class="studio-toolbar">
+              <select id="studio-level-select" class="input studio-pack-select" aria-label="选择自定义关卡">
+                <option value="">(加载中...)</option>
+              </select>
+              <button type="button" class="btn btn-ghost btn-sm" id="btn-studio-level-new">新建关卡</button>
+              <button type="button" class="btn btn-cyan btn-sm" id="btn-studio-level-save">保存关卡</button>
+              <button type="button" class="btn btn-rose btn-sm" id="btn-studio-level-delete">删除关卡</button>
+              <button type="button" class="btn btn-ghost btn-sm" id="btn-studio-level-export">导出 .aklevel.json</button>
+              <label class="btn btn-ghost btn-sm file-btn">
+                导入 .aklevel.json
+                <input type="file" id="studio-level-import-file" accept=".json,application/json" hidden />
+              </label>
+              <label class="btn btn-ghost btn-sm file-btn">
+                导入官服 level_*.json 二创
+                <input type="file" id="studio-level-import-official-file" accept=".json,application/json" hidden />
+              </label>
+              <button type="button" class="btn btn-amber btn-sm studio-apply-btn" id="btn-studio-level-export-official">导出官方 LevelData JSON</button>
+            </div>
+
+            <div class="studio-meta-panel">
+              <div class="studio-level-meta-grid">
+                <div class="field-row">
+                  <label for="studio-level-id">关卡 ID (id)</label>
+                  <input type="text" id="studio-level-id" class="input mono" placeholder="custom_level_01" />
+                </div>
+                <div class="field-row">
+                  <label for="studio-level-name">关卡名称 (name)</label>
+                  <input type="text" id="studio-level-name" class="input" placeholder="切城外环阻击" />
+                </div>
+                <div class="field-row">
+                  <label for="studio-level-difficulty">难度 (difficulty)</label>
+                  <select id="studio-level-difficulty" class="input mono">
+                    <option value="NORMAL">NORMAL</option>
+                    <option value="FOUR_STAR">FOUR_STAR (突袭)</option>
+                    <option value="SIX_STAR">SIX_STAR (高难)</option>
+                  </select>
+                </div>
+                <div class="field-row">
+                  <label for="studio-level-desc">关卡说明 (desc)</label>
+                  <input type="text" id="studio-level-desc" class="input" placeholder="地形特色、波次节奏或实机测试目标" />
+                </div>
+              </div>
+
+              <div class="studio-level-opts-grid">
+                <div class="field-row">
+                  <label for="studio-level-rows">行数 rows (3..16)</label>
+                  <input type="number" id="studio-level-rows" class="input mono" min="3" max="16" value="6" />
+                </div>
+                <div class="field-row">
+                  <label for="studio-level-cols">列数 cols (4..20)</label>
+                  <input type="number" id="studio-level-cols" class="input mono" min="4" max="20" value="10" />
+                </div>
+                <div class="field-row studio-level-resize-wrap">
+                  <button type="button" class="btn btn-ghost btn-sm" id="btn-studio-level-resize">应用尺寸</button>
+                </div>
+                <div class="field-row">
+                  <label for="studio-level-init-cost">initialCost</label>
+                  <input type="number" id="studio-level-init-cost" class="input mono" min="0" max="999" value="12" />
+                </div>
+                <div class="field-row">
+                  <label for="studio-level-max-cost">maxCost</label>
+                  <input type="number" id="studio-level-max-cost" class="input mono" min="1" max="999" value="99" />
+                </div>
+                <div class="field-row">
+                  <label for="studio-level-max-life">maxLifePoint</label>
+                  <input type="number" id="studio-level-max-life" class="input mono" min="1" max="999" value="3" />
+                </div>
+                <div class="field-row">
+                  <label for="studio-level-char-limit">characterLimit</label>
+                  <input type="number" id="studio-level-char-limit" class="input mono" min="1" max="50" value="8" />
+                </div>
+              </div>
+            </div>
+
+            <div class="studio-level-palette-bar">
+              <div class="inline-group studio-level-mode-toggle" role="group" aria-label="画布交互模式">
+                <button type="button" class="btn btn-cyan btn-sm active" id="btn-studio-level-mode-paint">绘地模式</button>
+                <button type="button" class="btn btn-ghost btn-sm" id="btn-studio-level-mode-route">绘路模式</button>
+              </div>
+              <div class="studio-tile-palette" id="studio-level-tile-palette">
+                <button type="button" class="studio-tile-btn active" data-tile-key="tile_road"><span class="tile-swatch tile-road"></span>地面</button>
+                <button type="button" class="studio-tile-btn" data-tile-key="tile_floor"><span class="tile-swatch tile-floor"></span>禁布地面</button>
+                <button type="button" class="studio-tile-btn" data-tile-key="tile_wall"><span class="tile-swatch tile-wall"></span>高台</button>
+                <button type="button" class="studio-tile-btn" data-tile-key="tile_forbidden"><span class="tile-swatch tile-forbidden"></span>围墙</button>
+                <button type="button" class="studio-tile-btn" data-tile-key="tile_start"><span class="tile-swatch tile-start"></span>红门</button>
+                <button type="button" class="studio-tile-btn" data-tile-key="tile_end"><span class="tile-swatch tile-end"></span>蓝门</button>
+                <button type="button" class="studio-tile-btn" data-tile-key="tile_hole"><span class="tile-swatch tile-hole"></span>地穴</button>
+                <button type="button" class="studio-tile-btn" data-tile-key="tile_healing"><span class="tile-swatch tile-healing"></span>治疗格</button>
+                <button type="button" class="studio-tile-btn" data-tile-key="tile_gazebo"><span class="tile-swatch tile-gazebo"></span>狙击台</button>
+              </div>
+              <span class="muted small-meta studio-canvas-hint" id="studio-level-canvas-hint">绘地模式：点击或拖拽格子绘制地形（row=0 位于底部）</span>
+            </div>
+
+            <div class="studio-level-editor-grid">
+              <div class="studio-level-canvas-col">
+                <div class="studio-level-canvas" id="studio-level-canvas">
+                  <div class="studio-level-stage-wrap" id="studio-level-stage-wrap">
+                    <div class="studio-level-grid" id="studio-level-grid"></div>
+                    <svg class="studio-level-route-svg" id="studio-level-route-svg" viewBox="0 0 560 336" role="img" aria-label="关卡路线叠加预览"></svg>
+                  </div>
+                </div>
+
+                <div class="studio-level-player">
+                  <div class="inline-group">
+                    <button type="button" class="btn btn-emerald btn-sm" id="btn-studio-level-play">播放预览</button>
+                    <button type="button" class="btn btn-ghost btn-sm" id="btn-studio-level-reset">重置</button>
+                    <select id="studio-level-sim-speed" class="input input-sm mono studio-sim-speed" aria-label="预览倍速">
+                      <option value="0.5">0.5×</option>
+                      <option value="1" selected>1×</option>
+                      <option value="2">2×</option>
+                      <option value="4">4×</option>
+                    </select>
+                  </div>
+                  <input type="range" id="studio-level-scrubber" class="studio-level-scrubber" min="0" max="30" step="0.1" value="0" aria-label="波次时间轴进度" />
+                  <span class="mono studio-level-time-label" id="studio-level-time-label">0.0s / 30.0s</span>
+                  <span class="tag mono" id="studio-level-active-enemies">场上: 0 · 完成: 0</span>
+                </div>
+              </div>
+
+              <div class="sub-panel studio-route-sidebar">
+                <div class="card-header studio-inspector-header">
+                  <h3 class="sub-title" style="margin:0;">路线列表 (routes)</h3>
+                  <button type="button" class="btn btn-emerald btn-sm" id="btn-studio-route-add">+ 新增路线</button>
+                </div>
+
+                <div class="studio-route-list" id="studio-route-list"></div>
+
+                <div class="studio-route-controls">
+                  <div class="inline-group" style="justify-content:space-between; width:100%;">
+                    <span class="tag tag-cyan mono" id="studio-route-cur-badge">R0</span>
+                    <div class="inline-group">
+                      <select id="studio-route-motion" class="input input-sm mono" aria-label="路线移动方式">
+                        <option value="WALK">WALK (地面)</option>
+                        <option value="FLY">FLY (飞行)</option>
+                      </select>
+                    </div>
+                  </div>
+                  <div class="inline-group">
+                    <button type="button" class="btn btn-ghost btn-sm" id="btn-studio-route-clear">清空节点</button>
+                    <button type="button" class="btn btn-rose btn-sm" id="btn-studio-route-del">删除路线</button>
+                  </div>
+                </div>
+
+                <div class="studio-route-waypoints" id="studio-route-waypoints">
+                  <div class="empty-cell">请切换至「绘路模式」点击画布格子添加路径节点</div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Card 2: Enemy Catalog & Wave Spawns Editor -->
+          <div class="card">
+            <div class="card-header">
+              <div class="inline-group">
+                <h2>敌人图鉴与波次出怪编辑器</h2>
+                <span class="tag tag-cyan mono" id="studio-level-spawns-tag">0 组出怪 · 共 0 只</span>
+              </div>
+              <div class="inline-group">
+                <button type="button" class="btn btn-emerald btn-sm" id="btn-studio-spawn-add">+ 添加出怪行</button>
+                <button type="button" class="btn btn-ghost btn-sm" id="btn-studio-spawn-sort">按时间排序</button>
+                <button type="button" class="btn btn-rose btn-sm" id="btn-studio-spawn-clear">清空波次</button>
+              </div>
+            </div>
+
+            <div class="sub-panel studio-enemy-picker">
+              <div class="studio-enemy-search-bar">
+                <input type="text" id="studio-enemy-search" class="input" placeholder="搜索敌人名称 / enemy_id / 代号..." />
+                <select id="studio-enemy-type" class="input mono studio-enemy-type-select" aria-label="敌人等级筛选">
+                  <option value="ALL">ALL · 全部</option>
+                  <option value="NORMAL">NORMAL · 普通</option>
+                  <option value="ELITE">ELITE · 精英</option>
+                  <option value="BOSS">BOSS · 领袖</option>
+                </select>
+                <button type="button" class="btn btn-cyan btn-sm" id="btn-studio-enemy-search">检索敌人</button>
+              </div>
+              <div class="studio-enemy-results" id="studio-enemy-results">
+                <div class="muted small-meta studio-stage-empty">输入关键词或选择分类，点击「检索敌人」快速加入波次</div>
+              </div>
+            </div>
+
+            <div class="studio-table-wrap">
+              <table class="data-table studio-spawns-table">
+                <thead>
+                  <tr>
+                    <th>wave</th>
+                    <th>at (s)</th>
+                    <th>enemy_id</th>
+                    <th>count</th>
+                    <th>interval (s)</th>
+                    <th>route_index</th>
+                    <th>hp_mult</th>
+                    <th>atk_mult</th>
+                    <th>def_mult</th>
+                    <th>ms_mult</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody id="studio-level-spawns-tbody">
+                  <tr><td colspan="11" class="empty-cell">暂无出怪记录，可从上方敌人图鉴点击「+ 加入波次」或手动添加</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- Card 3: Arknights.exe Official Engine Hot-Inject Bindings -->
+          <div class="card">
+            <div class="card-header">
+              <div class="inline-group">
+                <h2>Arknights.exe 官方真引擎热注入挂载</h2>
+                <span class="tag tag-amber mono" id="studio-level-bindings-tag">0 个已挂载载体</span>
+              </div>
+            </div>
+
+            <div class="studio-bind-grid">
+              <div class="sub-panel form-stack">
+                <div class="inline-group">
+                  <span class="muted small-meta" style="margin:0;">快捷载体关：</span>
+                  <button type="button" class="btn btn-ghost btn-sm mono" data-carrier-stage="main_00-01">main_00-01 (0-1)</button>
+                  <button type="button" class="btn btn-ghost btn-sm mono" data-carrier-stage="main_01-07">main_01-07 (1-7)</button>
+                </div>
+                <div class="studio-bind-input-row">
+                  <input type="text" id="studio-level-bind-stage" class="input mono" placeholder="输入载体关 stage_id，如 main_00-01" />
+                  <button type="button" class="btn btn-amber" id="btn-studio-level-bind">挂载到实机载体关</button>
+                </div>
+                <div class="studio-bind-search-row">
+                  <input type="text" id="studio-level-stage-query" class="input input-sm" placeholder="搜索官方关卡名或 stage_id..." />
+                  <button type="button" class="btn btn-ghost btn-sm" id="btn-studio-level-stage-search">检索关卡</button>
+                </div>
+                <div class="studio-stage-results" id="studio-level-stage-results">
+                  <div class="muted small-meta studio-stage-empty">输入关键词点击「检索关卡」选择实机载体</div>
+                </div>
+              </div>
+
+              <div class="sub-panel">
+                <h3 class="sub-title">当前已挂载载体 (Active Bindings)</h3>
+                <div class="studio-table-wrap">
+                  <table class="data-table">
+                    <thead>
+                      <tr>
+                        <th>stage_id</th>
+                        <th>level_key</th>
+                        <th>custom_level_name</th>
+                        <th>操作</th>
+                      </tr>
+                    </thead>
+                    <tbody id="studio-level-bindings-tbody">
+                      <tr><td colspan="4" class="empty-cell">暂无已挂载载体</td></tr>
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Card 4: External Browser Simulator Bridge (arksim-v2) -->
+          <div class="card">
+            <div class="card-header">
+              <div class="inline-group">
+                <h2>外部浏览器模拟器联动扩展（Arknights-Simulator / AUE arksim-v2）</h2>
+                <span class="tag mono" id="studio-sim-status-pill">未探测</span>
+              </div>
+            </div>
+
+            <div class="studio-meta-panel">
+              <div class="studio-sim-config-grid">
+                <div class="field-row">
+                  <label for="studio-sim-host">simulator_host</label>
+                  <input type="text" id="studio-sim-host" class="input mono" placeholder="如 127.0.0.1:3000" />
+                </div>
+                <div class="field-row">
+                  <label for="studio-sim-export-dir">export_dir</label>
+                  <input type="text" id="studio-sim-export-dir" class="input mono" placeholder="如 save/simulator_exports" />
+                </div>
+                <div class="field-row">
+                  <label for="studio-sim-notes">notes</label>
+                  <input type="text" id="studio-sim-notes" class="input" placeholder="如本地 AUE 或 Arknights-Simulator 实例备注" />
+                </div>
+              </div>
+
+              <div class="studio-sim-actions-row">
+                <label class="studio-inline-check">
+                  <input type="checkbox" id="studio-sim-https" />
+                  use_https (启用 HTTPS 协议)
+                </label>
+                <div class="inline-group">
+                  <button type="button" class="btn btn-cyan btn-sm" id="btn-studio-sim-save">保存联动配置</button>
+                  <button type="button" class="btn btn-emerald btn-sm" id="btn-studio-sim-probe">探测连接</button>
+                  <button type="button" class="btn btn-amber btn-sm" id="btn-studio-sim-open">打开外部模拟器</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="studio-sim-interop-bar">
+              <button type="button" class="btn btn-cyan btn-sm" id="btn-studio-sim-export">导出 arksim-v2 JSON</button>
+              <button type="button" class="btn btn-ghost btn-sm" id="btn-studio-sim-copy">复制 arksim-v2 JSON</button>
+              <button type="button" class="btn btn-emerald btn-sm" id="btn-studio-sim-write-dir">写入本地导出目录</button>
+              <label class="btn btn-ghost btn-sm file-btn">
+                导入浏览器模拟器 JSON (arksim-v2)
+                <input type="file" id="studio-sim-import-file" accept=".json,application/json" hidden />
+              </label>
+            </div>
+
+            <div id="studio-sim-result-box" class="note-box hidden"></div>
+          </div>
         </div>
       </section>
     </main>

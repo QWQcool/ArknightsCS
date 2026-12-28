@@ -400,6 +400,20 @@ IL2CPP_SPECS: dict[str, list[dict[str, Any]]] = {
         {"class": "Torappu.UI.Roguelike.RoguelikeChoiceView", "method": "Render", "argc": 2, "role": "helper", "required": False},
         {"class": "Torappu.UI.Roguelike.RoguelikeChoiceItemView", "method": "Setup", "argc": 4, "role": "helper", "required": False},
     ],
+    "studio_s5": [
+        # Custom level hot-injection via LevelUtils & JSON deserialization (ArknightsCS Studio S5, v2.8.01)
+        {"class": "Torappu.Battle.LevelUtils", "method": "LoadLevel", "argc": 1, "role": "hook", "required": True},
+        {"class": "Torappu.Battle.LevelUtils", "method": "ParseLevelData", "argc": 1, "role": "helper", "required": True},
+        {"class": "Torappu.Battle.LevelUtils", "method": "_LoadLevelTextAsset", "argc": 2, "role": "helper", "required": True},
+        {"class": "Torappu.Battle.LevelUtils", "method": "GetSceneName", "argc": 1, "role": "helper", "required": True},
+        {"class": "Torappu.Battle.ResourceRouter", "method": "GetLevelDataPath", "argc": 2, "role": "helper", "required": True},
+        {"class": "UnityEngine.TextAsset", "method": ".ctor", "argc": 1, "role": "helper", "required": True},
+        {"class": "Newtonsoft.Json.JsonConvert", "method": "DeserializeObject", "argc": 2, "role": "helper", "required": True},
+        {"class": "Torappu.LevelData", "method": None, "argc": None, "role": "class", "required": True},
+        {"class": "Torappu.MapData", "method": None, "argc": None, "role": "class", "required": True},
+        {"class": "Torappu.TileData", "method": None, "argc": None, "role": "class", "required": True},
+        {"class": "Torappu.RouteData", "method": None, "argc": None, "role": "class", "required": True},
+    ],
 }
 
 

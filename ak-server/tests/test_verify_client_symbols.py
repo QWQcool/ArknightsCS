@@ -346,10 +346,13 @@ def test_verify_game_dir_full_il2cpp_synthetic(tmp_path: Path, monkeypatch):
     assert len(sentinel.IL2CPP_SPECS["studio_s4_preview"]) == 2
     assert report["groups"]["studio_s4_preview"]["required_missed"] == 0
     assert report["groups"]["studio_s4_preview"]["passed"] == len(sentinel.IL2CPP_SPECS["studio_s4_preview"])
+    assert len(sentinel.IL2CPP_SPECS["studio_s5"]) == 11
+    assert report["groups"]["studio_s5"]["required_missed"] == 0
+    assert report["groups"]["studio_s5"]["passed"] == len(sentinel.IL2CPP_SPECS["studio_s5"])
 
 
 def test_studio_optional_vs_required_missing(tmp_path: Path, monkeypatch):
-    # Include studio_s1 and studio_s3 required symbols; omit studio_s4_preview to confirm optional misses keep req_miss=0
+    # Include studio_s1, studio_s3, and studio_s5 required symbols; omit studio_s4_preview to confirm optional misses keep req_miss=0
     studio_classes = [
         {
             "name": "Attributes",
@@ -425,6 +428,39 @@ def test_studio_optional_vs_required_missing(tmp_path: Path, monkeypatch):
         {"name": "RoguelikeChoiceData", "namespace": "Torappu", "byval": 2011, "methods": []},
         {"name": "RoguelikeTopicDetail", "namespace": "Torappu", "byval": 2012, "methods": []},
         {"name": "CharacterData", "namespace": "Torappu", "byval": 2013, "methods": []},
+        {
+            "name": "LevelUtils",
+            "namespace": "Torappu.Battle",
+            "byval": 2014,
+            "methods": [
+                ("LoadLevel", 1),
+                ("ParseLevelData", 1),
+                ("_LoadLevelTextAsset", 2),
+                ("GetSceneName", 1),
+            ],
+        },
+        {
+            "name": "ResourceRouter",
+            "namespace": "Torappu.Battle",
+            "byval": 2015,
+            "methods": [("GetLevelDataPath", 2)],
+        },
+        {
+            "name": "TextAsset",
+            "namespace": "UnityEngine",
+            "byval": 2016,
+            "methods": [(".ctor", 1)],
+        },
+        {
+            "name": "JsonConvert",
+            "namespace": "Newtonsoft.Json",
+            "byval": 2017,
+            "methods": [("DeserializeObject", 2)],
+        },
+        {"name": "LevelData", "namespace": "Torappu", "byval": 2018, "methods": []},
+        {"name": "MapData", "namespace": "Torappu", "byval": 2019, "methods": []},
+        {"name": "TileData", "namespace": "Torappu", "byval": 2020, "methods": []},
+        {"name": "RouteData", "namespace": "Torappu", "byval": 2021, "methods": []},
     ]
     meta_bytes = _build_synthetic_v29_metadata(studio_classes, extended_92=True)
     meta_path = tmp_path / "Arknights_Data" / "il2cpp_data" / "Metadata" / "global-metadata.dat"
@@ -439,6 +475,9 @@ def test_studio_optional_vs_required_missing(tmp_path: Path, monkeypatch):
     assert report["groups"]["studio_s3"]["total"] == 13
     assert report["groups"]["studio_s3"]["passed"] == 13
     assert report["groups"]["studio_s3"]["required_missed"] == 0
+    assert report["groups"]["studio_s5"]["total"] == 11
+    assert report["groups"]["studio_s5"]["passed"] == 11
+    assert report["groups"]["studio_s5"]["required_missed"] == 0
     assert report["groups"]["studio_s4_preview"]["total"] == 2
     assert report["groups"]["studio_s4_preview"]["missed"] == 2
     assert report["groups"]["studio_s4_preview"]["required_missed"] == 0

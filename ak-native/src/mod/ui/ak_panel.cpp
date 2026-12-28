@@ -21,6 +21,7 @@
 #include "dps_meter.h"
 #include "gm_store.h"
 #include "illust_fallback.h"
+#include "level_injector.h"
 #include "mini_json.h"
 #include "mod_state.h"
 #include "net_redirect.h"
@@ -1630,6 +1631,45 @@ void DrawTrainerSyncSubTab()
         ImGui::SameLine(0, 12);
         if (ui::Secondary("刷新工坊热注入"))
             ak::gm_store::RefreshStudioRuntime(false);
+    }
+
+    {
+        auto ls = ak::level_injector::GetSummary();
+        const bool hasBindings = (ls.binding_count > 0);
+        ui::Dot(ls.il2cpp_ready ? (hasBindings ? ui::kOk : ui::kAccent) : ui::kWarn);
+        ImGui::SameLine(0, 6);
+        ImGui::Text("关卡热注入 (S5): 绑定=%d | Hook=%d/%d | %s | 命中/错误=%llu/%llu",
+                    ls.binding_count,
+                    ls.active_hooks,
+                    ls.total_hooks,
+                    ls.deserialize_mode.empty() ? "未解析" : ls.deserialize_mode.c_str(),
+                    (unsigned long long)ls.inject_hits,
+                    (unsigned long long)ls.inject_errors);
+        if (ImGui::IsItemHovered())
+        {
+            ImGui::BeginTooltip();
+            ImGui::TextColored(ui::kAccent, "S5 真引擎关卡 JSON 热注入 (rev=#%d)", ls.revision);
+            ImGui::Text("IL2CPP 就绪: %s | Hook 安装: %s (%d/%d)",
+                        ls.il2cpp_ready ? "是" : "否",
+                        ls.hooks_installed ? "已尝试" : "未执行",
+                        ls.active_hooks, ls.total_hooks);
+            ImGui::Text("反序列化模式: %s",
+                        ls.deserialize_mode.empty() ? "(未解析)" : ls.deserialize_mode.c_str());
+            ImGui::Text("绑定载体数: %d | 命中 %llu | 错误 %llu",
+                        ls.binding_count,
+                        (unsigned long long)ls.inject_hits,
+                        (unsigned long long)ls.inject_errors);
+            ImGui::Text("最近注入关卡: %s",
+                        ls.last_injected_key.empty() ? "(无)" : ls.last_injected_key.c_str());
+            if (!ls.last_error.empty())
+                ImGui::TextColored(ui::kWarn, "最近错误: %s", ls.last_error.c_str());
+            ImGui::EndTooltip();
+        }
+        ImGui::SameLine(0, 12);
+        if (ui::Secondary("刷新关卡热注入"))
+            ak::gm_store::RefreshLevelRuntime(false);
+        if (!ls.last_injected_key.empty())
+            ImGui::TextDisabled("  最近注入关卡: %s", ls.last_injected_key.c_str());
     }
 
     if (!st.recent_commands.empty())

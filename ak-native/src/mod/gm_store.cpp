@@ -2,6 +2,7 @@
 #include "gm_store.h"
 #include "admin_client.h"
 #include "battle_trainer.h"
+#include "level_injector.h"
 #include "operator_mod_runtime.h"
 #include "story_injector.h"
 #include "core/log.h"
@@ -22,6 +23,8 @@ std::atomic<bool>          g_modsPollInFlight{false};
 std::atomic<bool>          g_modsEndpointMissing{false};
 std::atomic<bool>          g_studioPollInFlight{false};
 std::atomic<bool>          g_studioEndpointMissing{false};
+std::atomic<bool>          g_levelPollInFlight{false};
+std::atomic<bool>          g_levelEndpointMissing{false};
 int                        g_tickCounter = 0;
 
 ServerStatus                  g_status;
@@ -301,6 +304,8 @@ void Init()
     g_modsEndpointMissing.store(false);
     g_studioPollInFlight.store(false);
     g_studioEndpointMissing.store(false);
+    g_levelPollInFlight.store(false);
+    g_levelEndpointMissing.store(false);
     g_active.store(true);
 
     Log("[gm_store] initialized — kicking off initial :8444 bootstrap fetches");
@@ -313,6 +318,7 @@ void Init()
     RefreshProfileSlots(true);
     RefreshModSummary(true);
     RefreshStudioRuntime(true);
+    RefreshLevelRuntime(true);
     SearchRelics("rogue_5", "");
 }
 
@@ -345,6 +351,8 @@ void OnWorkerTick()
                 RefreshModSummary(true);
             if (!g_studioEndpointMissing.load())
                 RefreshStudioRuntime(true);
+            if (!g_levelEndpointMissing.load())
+                RefreshLevelRuntime(true);
         }
     }
 }
@@ -356,6 +364,7 @@ void Shutdown()
     g_trainerPollInFlight.store(false);
     g_modsPollInFlight.store(false);
     g_studioPollInFlight.store(false);
+    g_levelPollInFlight.store(false);
     Log("[gm_store] shutdown");
 }
 
@@ -470,11 +479,14 @@ void RefreshStatusAndConfig(bool quiet)
             {
                 g_modsEndpointMissing.store(false);
                 g_studioEndpointMissing.store(false);
+                g_levelEndpointMissing.store(false);
             }
             if (!g_modsEndpointMissing.load())
                 RefreshModSummary(true);
             if (!g_studioEndpointMissing.load())
                 RefreshStudioRuntime(true);
+            if (!g_levelEndpointMissing.load())
+                RefreshLevelRuntime(true);
         }
     });
 }
@@ -1321,6 +1333,47 @@ void RefreshStudioRuntime(bool quiet)
                            ", 场景=" + std::to_string(ss.scene_override_count) +
                            ", 选项=" + std::to_string(ss.choice_override_count) +
                            ", 干员名=" + std::to_string(ss.char_name_count) + ")");
+        }
+    });
+}
+
+void RefreshLevelRuntime(bool quiet)
+{
+    if (!g_active.load()) return;
+    if (quiet && g_levelPollInFlight.exchange(true)) return;
+    if (!quiet) g_levelPollInFlight.store(true);
+
+    ak::admin_client::GetAsync("/api/admin/studio/levels/runtime", [quiet](const ak::admin_client::HttpResponse &r) {
+        g_levelPollInFlight.store(false);
+        if (!g_active.load()) return;
+        if (!r.ok)
+        {
+            if (r.status_code == 404)
+            {
+                g_levelEndpointMissing.store(true);
+                if (!quiet)
+                    SetToast(false, "服务端未提供 /api/admin/studio/levels/runtime (404)");
+                return;
+            }
+            if (!quiet)
+                SetToast(false, "读取关卡热注入状态失败: " + ExtractErrorDetail(r));
+            return;
+        }
+        g_levelEndpointMissing.store(false);
+        ak::json::Value v;
+        if (!ak::json::Parse(r.body, v) || !v.IsObject())
+        {
+            if (!quiet)
+                SetToast(false, "关卡热注入 JSON 解析失败");
+            return;
+        }
+        ak::level_injector::UpdateFromRuntimeJson(v);
+        if (!quiet)
+        {
+            auto ls = ak::level_injector::GetSummary();
+            SetToast(true, "已刷新关卡热注入 (rev=#" + std::to_string(ls.revision) +
+                           ", 绑定=" + std::to_string(ls.binding_count) +
+                           ", 命中=" + std::to_string(ls.inject_hits) + ")");
         }
     });
 }

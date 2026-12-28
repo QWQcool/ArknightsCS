@@ -30,6 +30,24 @@ from .studio_chars import (
     save_custom_char,
     search_studio_skills,
 )
+from .studio_levels import (
+    bind_level_to_carrier,
+    compile_aklevel_to_official_leveldata,
+    delete_level,
+    export_aklevel_to_arksim_v2,
+    export_level_to_simulator_dir,
+    get_level,
+    get_level_runtime_payload,
+    get_simulator_bridge_config,
+    import_arksim_v2_to_aklevel,
+    import_official_leveldata_to_aklevel,
+    list_levels,
+    probe_simulator_bridge,
+    save_level,
+    search_studio_enemies,
+    unbind_carrier,
+    update_simulator_bridge_config,
+)
 from .studio_roguelike import (
     apply_pack_to_player_data,
     delete_pack,
@@ -135,6 +153,22 @@ class StudioBundleImportReq(BaseModel):
     mode: str = "merge"
     dry_run: bool = False
     trigger_reload: bool = True
+
+
+class StudioLevelBindReq(BaseModel):
+    stage_id: str = ""
+    level_key: str = ""
+
+
+class StudioSimulatorConfigReq(BaseModel):
+    simulator_host: str | None = None
+    use_https: bool | None = None
+    export_dir: str | None = None
+
+
+class StudioSimulatorProbeReq(BaseModel):
+    simulator_host: str | None = None
+    use_https: bool | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -477,6 +511,194 @@ async def studio_import_bundle(req: StudioBundleImportReq):
             mode=req.mode,
             dry_run=req.dry_run,
             trigger_reload=req.trigger_reload,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+# ---------------------------------------------------------------------------
+# S5: Level Editor & External Browser Simulator Bridge
+# (Static /levels/* subpaths MUST precede /levels/{level_id})
+# ---------------------------------------------------------------------------
+
+
+@router.get("/studio/enemies")
+async def studio_search_enemies(
+    q: str = Query(default=""),
+    level_type: str = Query(default=""),
+    limit: int = Query(default=60, ge=1, le=200),
+):
+    return search_studio_enemies(q=q, level_type=level_type, limit=limit)
+
+
+@router.get("/studio/levels")
+async def studio_list_levels():
+    return list_levels()
+
+
+@router.get("/studio/levels/runtime")
+async def studio_get_levels_runtime():
+    return get_level_runtime_payload()
+
+
+@router.post("/studio/levels/import/official")
+async def studio_import_official_level(req: dict[str, Any]):
+    try:
+        if "mapData" in req:
+            raw_official = req
+        elif isinstance(req.get("level_json"), dict):
+            raw_official = req["level_json"]
+        elif isinstance(req.get("data"), dict):
+            raw_official = req["data"]
+        else:
+            raw_official = req
+        level = import_official_leveldata_to_aklevel(
+            raw_official,
+            level_id=req.get("level_id"),
+            name=req.get("name"),
+        )
+        do_save = bool(req.get("save", True)) if raw_official is not req else True
+        if do_save:
+            level = save_level(level)
+        return {"ok": True, "level": level, "saved": do_save}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.post("/studio/levels/import/arksim-v2")
+async def studio_import_arksim_v2_level(req: dict[str, Any]):
+    try:
+        if "stage" in req and "v" in req:
+            raw_v2 = req
+        elif isinstance(req.get("data"), dict):
+            raw_v2 = req["data"]
+        elif isinstance(req.get("arksim"), dict):
+            raw_v2 = req["arksim"]
+        else:
+            raw_v2 = req
+        level = import_arksim_v2_to_aklevel(
+            raw_v2,
+            level_id=req.get("level_id"),
+        )
+        do_save = bool(req.get("save", True)) if raw_v2 is not req else True
+        if do_save:
+            level = save_level(level)
+        return {"ok": True, "level": level, "saved": do_save}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.delete("/studio/levels/bindings/{stage_id}")
+async def studio_unbind_level(stage_id: str):
+    try:
+        return unbind_carrier(stage_id)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except KeyError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+
+
+@router.get("/studio/levels/{level_id}")
+async def studio_get_level(level_id: str):
+    try:
+        return {"ok": True, "level": get_level(level_id)}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except KeyError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+
+
+@router.post("/studio/levels")
+async def studio_save_level(req: dict[str, Any]):
+    try:
+        return {"ok": True, "level": save_level(req)}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.delete("/studio/levels/{level_id}")
+async def studio_delete_level(level_id: str):
+    try:
+        return delete_level(level_id)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except KeyError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+
+
+@router.post("/studio/levels/{level_id}/bind")
+async def studio_bind_level(level_id: str, req: StudioLevelBindReq):
+    try:
+        return bind_level_to_carrier(
+            level_id,
+            stage_id=req.stage_id,
+            level_key=req.level_key,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except KeyError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+
+
+@router.get("/studio/levels/{level_id}/compile")
+async def studio_compile_level(
+    level_id: str,
+    level_id_override: str = Query(default=""),
+):
+    try:
+        lvl = get_level(level_id)
+        compiled = compile_aklevel_to_official_leveldata(
+            lvl,
+            level_id_override=level_id_override,
+        )
+        return {"ok": True, "level_id": lvl["id"], "level_json": compiled}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except KeyError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+
+
+@router.get("/studio/levels/{level_id}/export/arksim-v2")
+async def studio_export_level_arksim_v2(level_id: str):
+    try:
+        lvl = get_level(level_id)
+        return export_aklevel_to_arksim_v2(lvl)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except KeyError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+
+
+@router.post("/studio/levels/{level_id}/export-to-simulator")
+async def studio_export_level_to_sim(level_id: str):
+    try:
+        return export_level_to_simulator_dir(level_id)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except KeyError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+
+
+@router.get("/studio/simulator/config")
+async def studio_get_sim_config():
+    return get_simulator_bridge_config()
+
+
+@router.post("/studio/simulator/config")
+async def studio_update_sim_config(req: StudioSimulatorConfigReq):
+    try:
+        return update_simulator_bridge_config(req.model_dump(exclude_none=True))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.post("/studio/simulator/probe")
+async def studio_probe_sim(req: StudioSimulatorProbeReq | None = None):
+    body = req or StudioSimulatorProbeReq()
+    try:
+        return probe_simulator_bridge(
+            simulator_host=body.simulator_host,
+            use_https=body.use_https,
         )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))

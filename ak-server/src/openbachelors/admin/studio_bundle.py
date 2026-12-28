@@ -10,9 +10,14 @@ import sys
 import time
 from typing import Any
 
-from ..const.filepath import CHARACTER_TABLE, ROGUELIKE_TOPIC_TABLE, STAGE_TABLE
+from ..const.filepath import (
+    CHARACTER_TABLE,
+    ENEMY_HANDBOOK_TABLE,
+    ROGUELIKE_TOPIC_TABLE,
+    STAGE_TABLE,
+)
 from ..util.const_json_loader import const_json_loader
-from . import studio_chars, studio_roguelike, studio_stories
+from . import studio_chars, studio_levels, studio_roguelike, studio_stories
 from .battle_reports import list_battle_reports
 from .snapshots import _atomic_write_json
 from .trainer_state import trainer_state_store
@@ -97,6 +102,11 @@ def export_studio_bundle(
         for c in studio_chars.list_custom_chars()["chars"]
         if include_builtin or not c.get("builtin")
     ]
+    levels = [
+        lv
+        for lv in studio_levels.list_levels()["levels"]
+        if include_builtin or not lv.get("builtin")
+    ]
 
     mods_store = _load_mods_store() if include_mods else {"mods": {}}
     operator_mods: dict[str, Any] = {}
@@ -123,6 +133,7 @@ def export_studio_bundle(
         "roguelike_packs": packs,
         "story_packs": stories,
         "custom_chars": chars,
+        "custom_levels": levels,
         "operator_mods": operator_mods,
         "tech_tree_enabled_ids": tech_enabled_ids,
         "runtime_rules": runtime_rules,
@@ -193,11 +204,31 @@ def _existing_user_story_ids() -> set[str]:
     }
 
 
+def _known_enemy_ids() -> set[str] | None:
+    if ENEMY_HANDBOOK_TABLE not in const_json_loader:
+        return None
+    try:
+        ed = const_json_loader[ENEMY_HANDBOOK_TABLE]["enemyData"].copy()
+        if isinstance(ed, dict) and ed:
+            return {str(k) for k in ed.keys()}
+    except Exception:
+        pass
+    return None
+
+
 def _existing_user_char_ids() -> set[str]:
     return {
         str(c["id"])
         for c in studio_chars.list_custom_chars()["chars"]
         if not c.get("builtin") and c.get("id")
+    }
+
+
+def _existing_user_level_ids() -> set[str]:
+    return {
+        str(lv["id"])
+        for lv in studio_levels.list_levels()["levels"]
+        if not lv.get("builtin") and lv.get("id")
     }
 
 
@@ -248,9 +279,11 @@ def validate_studio_bundle(bundle: dict[str, Any]) -> dict[str, Any]:
 
     known_stages = _known_stage_ids()
     known_chars, known_skills = _known_char_and_skill_ids()
+    known_enemies = _known_enemy_ids()
     existing_packs = _existing_user_pack_ids()
     existing_stories = _existing_user_story_ids()
     existing_chars = _existing_user_char_ids()
+    existing_levels = _existing_user_level_ids()
     existing_mods = set(_load_mods_store().get("mods", {}).keys())
 
     # 1. roguelike_packs
@@ -342,6 +375,30 @@ def validate_studio_bundle(bundle: dict[str, Any]) -> dict[str, Any]:
             if not (slots_and_illusts.CUSTOM_ILLUSTS_DIR / illust).is_file():
                 warnings.append(f"Illustration file not found locally: {illust}")
 
+    # 3b. custom_levels (backward-compatible default [] for older bundles)
+    levels_raw = payload.get("custom_levels") or []
+    if not isinstance(levels_raw, list):
+        errors.append("payload.custom_levels must be a list")
+        levels_raw = []
+    for idx, lv_raw in enumerate(levels_raw):
+        try:
+            norm = studio_levels.validate_aklevel(lv_raw)
+        except Exception as exc:
+            errors.append(f"custom_levels[{idx}]: {exc}")
+            continue
+        lid = norm["id"]
+        if lid in studio_levels.BUILTIN_LEVEL_IDS:
+            conflicts.append({"kind": "custom_level", "id": lid, "reason": "builtin"})
+        elif lid in existing_levels:
+            conflicts.append({"kind": "custom_level", "id": lid, "reason": "existing"})
+        if known_enemies is not None:
+            for sp in norm["spawns"]:
+                eid = str(sp.get("enemy_id") or "").strip()
+                if eid and eid not in known_enemies:
+                    missing_refs.append(
+                        {"kind": "enemy", "id": eid, "owner": f"level:{lid}"}
+                    )
+
     # 4. operator_mods
     mods_raw = payload.get("operator_mods")
     if mods_raw is None:
@@ -393,6 +450,7 @@ def validate_studio_bundle(bundle: dict[str, Any]) -> dict[str, Any]:
         "roguelike_packs": len(packs_raw),
         "story_packs": len(stories_raw),
         "custom_chars": len(chars_raw),
+        "custom_levels": len(levels_raw),
         "operator_mods": len(mods_raw),
         "tech_tree_enabled_ids": len(tech_raw) if isinstance(tech_raw, list) else 0,
         "runtime_rules": len(rules_raw) if isinstance(rules_raw, dict) else 0,
@@ -439,12 +497,14 @@ def import_studio_bundle(
         "roguelike_packs": [],
         "story_packs": [],
         "custom_chars": [],
+        "custom_levels": [],
         "operator_mods": [],
     }
     skipped: dict[str, list[str]] = {
         "roguelike_packs": [],
         "story_packs": [],
         "custom_chars": [],
+        "custom_levels": [],
         "operator_mods": [],
     }
 
@@ -495,6 +555,21 @@ def import_studio_bundle(
         _atomic_write_json(studio_chars._char_file(cid_prof), norm)
         existing_chars.add(cid_prof)
         imported["custom_chars"].append(cid_prof)
+
+    # 3b. custom_levels
+    existing_levels = _existing_user_level_ids()
+    for lv_raw in payload.get("custom_levels") or []:
+        norm = studio_levels.validate_aklevel(lv_raw)
+        lid = norm["id"]
+        if lid in studio_levels.BUILTIN_LEVEL_IDS:
+            skipped["custom_levels"].append(lid)
+            continue
+        if lid in existing_levels and use_mode == "merge":
+            skipped["custom_levels"].append(lid)
+            continue
+        studio_levels.save_level(norm)
+        existing_levels.add(lid)
+        imported["custom_levels"].append(lid)
 
     # 4. operator_mods
     mods_raw = payload.get("operator_mods")
@@ -587,6 +662,8 @@ def get_studio_summary() -> dict[str, Any]:
     stories = studio_stories.list_stories()["stories"]
     story_state = studio_stories.get_story_state()
     chars = studio_chars.list_custom_chars()["chars"]
+    levels = studio_levels.list_levels()["levels"]
+    level_bindings = studio_levels.list_level_bindings()["bindings"]
     reports = list_battle_reports(limit=1)
     tech = studio_roguelike.get_tech_tree()
     rules = studio_roguelike.get_studio_rules()
@@ -598,6 +675,8 @@ def get_studio_summary() -> dict[str, Any]:
         "stories_count": len(stories),
         "active_story_id": str(story_state.get("active_story_id") or ""),
         "chars_count": len(chars),
+        "levels_count": len(levels),
+        "level_bindings_count": len(level_bindings),
         "reports_count": int(reports.get("total") or 0),
         "tech_enabled": int(tech.get("enabled_count") or 0),
         "tech_total": int(tech.get("total") or 20),

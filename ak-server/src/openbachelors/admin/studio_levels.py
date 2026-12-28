@@ -1,0 +1,1619 @@
+"""Studio S5: Custom level editor (aklevel/v1), official/arksim-v2 conversion & simulator bridge."""
+
+from __future__ import annotations
+
+from copy import deepcopy
+import hashlib
+import json
+import math
+from pathlib import Path
+import re
+import socket
+import time
+from typing import Any
+from urllib.parse import urlsplit
+
+from ..const.filepath import ENEMY_HANDBOOK_TABLE, STAGE_TABLE
+from ..util.const_json_loader import const_json_loader
+from .snapshots import _atomic_write_json
+
+STUDIO_LEVELS_DIR = Path("save/studio/custom_levels")
+LEVEL_RUNTIME_PATH = Path("save/studio/level_runtime.json")
+SIMULATOR_CONFIG_PATH = Path("save/studio/simulator_bridge.json")
+
+_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
+_STAGE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$")
+_ENEMY_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$")
+
+MIN_ROWS, MAX_ROWS = 3, 16
+MIN_COLS, MAX_COLS = 4, 20
+
+# aklevel tileKey -> (official heightType, buildableType, passableMask, arksim-v2 char)
+TILE_SPECS: dict[str, tuple[str, str, str, str]] = {
+    "tile_road": ("LOWLAND", "MELEE", "ALL", "r"),
+    "tile_floor": ("LOWLAND", "NONE", "ALL", "f"),
+    "tile_wall": ("HIGHLAND", "RANGED", "FLY_ONLY", "h"),
+    "tile_forbidden": ("HIGHLAND", "NONE", "FLY_ONLY", "X"),
+    "tile_hole": ("LOWLAND", "NONE", "ALL", "#"),
+    "tile_start": ("LOWLAND", "NONE", "ALL", "S"),
+    "tile_end": ("LOWLAND", "NONE", "ALL", "E"),
+    "tile_healing": ("LOWLAND", "MELEE", "ALL", "r"),
+    "tile_gazebo": ("HIGHLAND", "RANGED", "FLY_ONLY", "h"),
+}
+
+ARKSIM_CHAR_TO_TILE: dict[str, str] = {
+    "r": "tile_road",
+    "f": "tile_floor",
+    "h": "tile_wall",
+    "X": "tile_forbidden",
+    "#": "tile_hole",
+    "S": "tile_start",
+    "E": "tile_end",
+}
+
+VALID_MOTION_MODES: frozenset[str] = frozenset({"WALK", "FLY"})
+VALID_CHECKPOINT_TYPES: frozenset[str] = frozenset({"MOVE", "WAIT_FOR_SECONDS"})
+
+DEFAULT_LEVEL_OPTIONS: dict[str, Any] = {
+    "characterLimit": 8,
+    "maxLifePoint": 3,
+    "initialCost": 10,
+    "maxCost": 99,
+    "costIncreaseTime": 1.0,
+    "moveMultiplier": 0.5,
+    "steeringEnabled": True,
+    "isTrainingLevel": False,
+    "isHardTrainingLevel": False,
+    "isPredefinedCardsSelectable": False,
+    "maxPlayTime": -1.0,
+    "functionDisableMask": "NONE",
+}
+
+DEFAULT_SPAWN_MODS: dict[str, float] = {
+    "hp_mult": 1.0,
+    "atk_mult": 1.0,
+    "def_mult": 1.0,
+    "ms_mult": 1.0,
+}
+
+# Fallback baseline stats used solely when emitting official overwrittenData values
+_BASE_ENEMY_STATS: dict[str, dict[str, float]] = {
+    "NORMAL": {"maxHp": 1500.0, "atk": 250.0, "def": 100.0, "moveSpeed": 1.0},
+    "ELITE": {"maxHp": 6000.0, "atk": 550.0, "def": 350.0, "moveSpeed": 0.8},
+    "BOSS": {"maxHp": 40000.0, "atk": 1200.0, "def": 600.0, "moveSpeed": 0.6},
+}
+
+DEFAULT_SIMULATOR_CONFIG: dict[str, Any] = {
+    "simulator_host": "localhost:5173",
+    "use_https": False,
+    "export_dir": "",
+}
+
+BUILTIN_LEVEL_IDS: tuple[str, ...] = (
+    "rhodes_gauntlet_01",
+    "boss_arena_patriot",
+)
+
+
+# ---------------------------------------------------------------------------
+# Internal Helpers
+# ---------------------------------------------------------------------------
+
+
+def _validate_slug(raw_id: Any, label: str = "id") -> str:
+    val = str(raw_id or "").strip()
+    if not val or ".." in val or not _SLUG_RE.fullmatch(val):
+        raise ValueError(f"Invalid {label}: {raw_id!r}")
+    return val
+
+
+def _sanitize_slug(raw_text: str, fallback: str = "imported_level") -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", str(raw_text or "").strip())
+    cleaned = cleaned.strip("._-")
+    while ".." in cleaned:
+        cleaned = cleaned.replace("..", "_")
+    if not cleaned:
+        return fallback
+    if not cleaned[0].isalnum():
+        cleaned = f"lv_{cleaned}"
+    return cleaned[:80]
+
+
+def _require_int(raw: Any, label: str, lo: int, hi: int) -> int:
+    if isinstance(raw, bool):
+        raise ValueError(f"Invalid integer for {label}: {raw!r}")
+    try:
+        val = int(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid integer for {label}: {raw!r}") from exc
+    if isinstance(raw, float) and (not math.isfinite(raw) or raw != val):
+        raise ValueError(f"Invalid integer for {label}: {raw!r}")
+    if val < lo or val > hi:
+        raise ValueError(f"{label} must be in [{lo}, {hi}], got {val}")
+    return val
+
+
+def _require_finite_float(raw: Any, label: str, lo: float | None = None, hi: float | None = None) -> float:
+    if isinstance(raw, bool):
+        raise ValueError(f"Invalid number for {label}: {raw!r}")
+    try:
+        num = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid number for {label}: {raw!r}") from exc
+    if not math.isfinite(num):
+        raise ValueError(f"Non-finite number for {label}: {raw!r}")
+    if lo is not None:
+        num = max(lo, num)
+    if hi is not None:
+        num = min(hi, num)
+    return round(num, 4)
+
+
+def _normalize_options(raw_opts: Any) -> dict[str, Any]:
+    opts = dict(DEFAULT_LEVEL_OPTIONS)
+    if raw_opts is None:
+        return opts
+    if not isinstance(raw_opts, dict):
+        raise ValueError("options must be a JSON object")
+    for k, v in raw_opts.items():
+        if v is None:
+            continue
+        if k in ("characterLimit", "maxLifePoint", "initialCost", "maxCost"):
+            opts[k] = _require_int(v, f"options.{k}", 0, 9999)
+        elif k in ("costIncreaseTime", "moveMultiplier", "maxPlayTime"):
+            opts[k] = _require_finite_float(v, f"options.{k}", -1.0, 9999.0)
+        elif k in ("steeringEnabled", "isTrainingLevel", "isHardTrainingLevel", "isPredefinedCardsSelectable"):
+            opts[k] = bool(v)
+        elif k == "functionDisableMask":
+            opts[k] = str(v)
+        else:
+            opts[k] = deepcopy(v)
+    return opts
+
+
+def _normalize_mods(raw_mods: Any) -> dict[str, float]:
+    mods = dict(DEFAULT_SPAWN_MODS)
+    if raw_mods is None:
+        return mods
+    if not isinstance(raw_mods, dict):
+        raise ValueError("spawn.mods must be a JSON object")
+    clamps = {
+        "hp_mult": (0.1, 50.0),
+        "atk_mult": (0.1, 50.0),
+        "def_mult": (0.1, 50.0),
+        "ms_mult": (0.1, 10.0),
+    }
+    for key, (lo, hi) in clamps.items():
+        if key in raw_mods and raw_mods[key] is not None:
+            mods[key] = _require_finite_float(raw_mods[key], f"mods.{key}", lo, hi)
+    return mods
+
+
+def _has_non_default_mods(mods: dict[str, float]) -> bool:
+    return any(abs(float(mods.get(k, 1.0)) - 1.0) > 1e-6 for k in DEFAULT_SPAWN_MODS)
+
+
+def _extract_rc(raw_pos: Any, label: str, rows: int, cols: int) -> tuple[int, int]:
+    if isinstance(raw_pos, dict):
+        r_raw = raw_pos.get("row", raw_pos.get("r"))
+        c_raw = raw_pos.get("col", raw_pos.get("c"))
+    elif isinstance(raw_pos, (list, tuple)) and len(raw_pos) == 2:
+        r_raw, c_raw = raw_pos[0], raw_pos[1]
+    else:
+        raise ValueError(f"{label} must be an object with row/col or [row, col]")
+    r = _require_int(r_raw, f"{label}.row", 0, rows - 1)
+    c = _require_int(c_raw, f"{label}.col", 0, cols - 1)
+    return r, c
+
+
+def _map_official_tile_to_aklevel(tile_obj: Any) -> str:
+    if not isinstance(tile_obj, dict):
+        return "tile_forbidden"
+    tile_key = str(tile_obj.get("tileKey") or "").strip()
+    if tile_key in TILE_SPECS:
+        return tile_key
+    low_key = tile_key.lower()
+    if "start" in low_key:
+        return "tile_start"
+    if "end" in low_key:
+        return "tile_end"
+    if "hole" in low_key:
+        return "tile_hole"
+    if "heal" in low_key:
+        return "tile_healing"
+    if "gazebo" in low_key:
+        return "tile_gazebo"
+    height = str(tile_obj.get("heightType") or "LOWLAND").upper()
+    buildable = str(tile_obj.get("buildableType") or "NONE").upper()
+    if height == "HIGHLAND":
+        return "tile_wall" if buildable in ("RANGED", "ALL") else "tile_forbidden"
+    return "tile_road" if buildable in ("MELEE", "ALL") else "tile_floor"
+
+
+def _get_enemy_level_type(enemy_id: str) -> str:
+    if ENEMY_HANDBOOK_TABLE not in const_json_loader:
+        return "NORMAL"
+    try:
+        ed = const_json_loader[ENEMY_HANDBOOK_TABLE]["enemyData"]
+        if enemy_id in ed:
+            lvl_type = str(ed[enemy_id].get("enemyLevel") or "NORMAL").upper()
+            if lvl_type in _BASE_ENEMY_STATS:
+                return lvl_type
+    except Exception:
+        pass
+    return "NORMAL"
+
+
+def _resolve_level_key_from_stage(stage_id: str) -> str | None:
+    if STAGE_TABLE not in const_json_loader:
+        return None
+    try:
+        stages = const_json_loader[STAGE_TABLE]["stages"]
+        if stage_id in stages:
+            level_id = stages[stage_id].get("levelId")
+            if level_id:
+                return str(level_id).strip()
+    except Exception:
+        pass
+    return None
+
+
+def _strip_host_scheme(raw_host: str) -> str:
+    val = str(raw_host or "").strip()
+    if not val:
+        return ""
+    if "://" in val:
+        parsed = urlsplit(val)
+        val = parsed.netloc or parsed.path.split("/", 1)[0]
+    else:
+        val = val.split("/", 1)[0]
+    return val.strip()
+
+
+def _parse_host_port(host_str: str, use_https: bool) -> tuple[str, int]:
+    cleaned = _strip_host_scheme(host_str)
+    if not cleaned:
+        raise ValueError("simulator_host cannot be empty")
+    default_port = 443 if use_https else 80
+    if cleaned.startswith("["):
+        end_idx = cleaned.find("]")
+        if end_idx == -1:
+            raise ValueError(f"Invalid IPv6 simulator_host: {host_str!r}")
+        host = cleaned[1:end_idx]
+        rest = cleaned[end_idx + 1 :]
+        if rest.startswith(":"):
+            port = _require_int(rest[1:], "port", 1, 65535)
+        elif rest:
+            raise ValueError(f"Invalid simulator_host: {host_str!r}")
+        else:
+            port = default_port
+        return host, port
+    if ":" in cleaned:
+        host, port_s = cleaned.rsplit(":", 1)
+        host = host.strip()
+        if not host:
+            raise ValueError(f"Invalid simulator_host: {host_str!r}")
+        port = _require_int(port_s, "port", 1, 65535)
+        return host, port
+    return cleaned, default_port
+
+
+def _build_overwritten_data(enemy_id: str, mods: dict[str, float]) -> dict[str, Any]:
+    level_type = _get_enemy_level_type(enemy_id)
+    base = _BASE_ENEMY_STATS.get(level_type, _BASE_ENEMY_STATS["NORMAL"])
+
+    hp_def = abs(mods["hp_mult"] - 1.0) > 1e-6
+    atk_def = abs(mods["atk_mult"] - 1.0) > 1e-6
+    def_def = abs(mods["def_mult"] - 1.0) > 1e-6
+    ms_def = abs(mods["ms_mult"] - 1.0) > 1e-6
+
+    return {
+        "name": {"m_defined": False, "m_value": None},
+        "description": {"m_defined": False, "m_value": None},
+        "prefabKey": {"m_defined": False, "m_value": None},
+        "attributes": {
+            "maxHp": {
+                "m_defined": hp_def,
+                "m_value": int(round(base["maxHp"] * mods["hp_mult"])),
+            },
+            "atk": {
+                "m_defined": atk_def,
+                "m_value": int(round(base["atk"] * mods["atk_mult"])),
+            },
+            "def": {
+                "m_defined": def_def,
+                "m_value": int(round(base["def"] * mods["def_mult"])),
+            },
+            "moveSpeed": {
+                "m_defined": ms_def,
+                "m_value": round(base["moveSpeed"] * mods["ms_mult"], 4),
+            },
+        },
+        "applyWay": {"m_defined": False, "m_value": "NONE"},
+        "motion": {"m_defined": False, "m_value": "WALK"},
+        "enemyTags": {"m_defined": False, "m_value": None},
+        "notCountInTotal": {"m_defined": False, "m_value": False},
+        "alias": {"m_defined": False, "m_value": None},
+        "lifePointReduce": {"m_defined": False, "m_value": 1},
+        "levelType": {"m_defined": False, "m_value": level_type},
+        "rangeRadius": {"m_defined": False, "m_value": 0.0},
+        "numOfExtraDrops": {"m_defined": False, "m_value": 0},
+        "viewRadius": {"m_defined": False, "m_value": 0.0},
+        "talentBlackboard": None,
+        "skills": None,
+        "spData": None,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Validation & Normalization (aklevel/v1)
+# ---------------------------------------------------------------------------
+
+
+def validate_aklevel(data: dict[str, Any]) -> dict[str, Any]:
+    """Validate and normalize an aklevel/v1 custom level definition."""
+    if not isinstance(data, dict):
+        raise ValueError("Level payload must be a JSON object")
+    if str(data.get("schema") or "").strip() != "aklevel/v1":
+        raise ValueError("Level schema must be 'aklevel/v1'")
+
+    level_id = _validate_slug(data.get("id"), "level id")
+    name = str(data.get("name") or "").strip()
+    if not name:
+        raise ValueError("name is required")
+    description = str(data.get("description") or "").strip()[:1000]
+    difficulty = str(data.get("difficulty") or "NORMAL").strip().upper() or "NORMAL"
+
+    raw_tags = data.get("tags") or []
+    if not isinstance(raw_tags, list):
+        raise ValueError("tags must be a list")
+    tags = [str(t).strip()[:40] for t in raw_tags if str(t or "").strip()]
+
+    options = _normalize_options(data.get("options"))
+
+    raw_tiles = data.get("tiles")
+    if not isinstance(raw_tiles, list):
+        raise ValueError("tiles must be a 2D list of tile keys")
+
+    rows = _require_int(data.get("rows", len(raw_tiles)), "rows", MIN_ROWS, MAX_ROWS)
+    if len(raw_tiles) != rows:
+        raise ValueError(f"tiles row count {len(raw_tiles)} does not match rows={rows}")
+
+    cols_hint = data.get("cols")
+    if cols_hint is None:
+        cols_hint = len(raw_tiles[0]) if isinstance(raw_tiles[0], list) else 0
+    cols = _require_int(cols_hint, "cols", MIN_COLS, MAX_COLS)
+
+    norm_tiles: list[list[str]] = []
+    for r, row in enumerate(raw_tiles):
+        if not isinstance(row, list) or len(row) != cols:
+            raise ValueError(f"tiles[{r}] must be a list of length cols={cols}")
+        norm_row: list[str] = []
+        for c, raw_key in enumerate(row):
+            tile_key = str(raw_key or "").strip()
+            if tile_key not in TILE_SPECS:
+                raise ValueError(f"Invalid tile key {tile_key!r} at ({r}, {c})")
+            norm_row.append(tile_key)
+        norm_tiles.append(norm_row)
+
+    raw_routes = data.get("routes")
+    if not isinstance(raw_routes, list) or not raw_routes:
+        raise ValueError("routes must be a non-empty list")
+
+    norm_routes: list[dict[str, Any]] = []
+    for idx, r_raw in enumerate(raw_routes):
+        if not isinstance(r_raw, dict):
+            raise ValueError(f"routes[{idx}] must be an object")
+        motion = str(r_raw.get("motion_mode") or r_raw.get("motionMode") or "WALK").strip().upper()
+        if motion not in VALID_MOTION_MODES:
+            raise ValueError(f"routes[{idx}].motion_mode must be WALK or FLY, got {motion!r}")
+
+        sr, sc = _extract_rc(r_raw.get("start"), f"routes[{idx}].start", rows, cols)
+        er, ec = _extract_rc(r_raw.get("end"), f"routes[{idx}].end", rows, cols)
+
+        raw_cps = r_raw.get("checkpoints") or []
+        if not isinstance(raw_cps, list):
+            raise ValueError(f"routes[{idx}].checkpoints must be a list")
+        norm_cps: list[dict[str, Any]] = []
+        for c_idx, cp_raw in enumerate(raw_cps):
+            if not isinstance(cp_raw, dict):
+                raise ValueError(f"routes[{idx}].checkpoints[{c_idx}] must be an object")
+            cp_type = str(cp_raw.get("type") or "MOVE").strip().upper()
+            if cp_type not in VALID_CHECKPOINT_TYPES:
+                raise ValueError(
+                    f"routes[{idx}].checkpoints[{c_idx}].type must be MOVE or WAIT_FOR_SECONDS, got {cp_type!r}"
+                )
+            cr, cc = _extract_rc(
+                cp_raw if ("row" in cp_raw or "r" in cp_raw) else cp_raw.get("position"),
+                f"routes[{idx}].checkpoints[{c_idx}]",
+                rows,
+                cols,
+            )
+            cp_time = _require_finite_float(cp_raw.get("time", 0.0), f"routes[{idx}].checkpoints[{c_idx}].time", 0.0, 3600.0)
+            cp_reach = _require_finite_float(
+                cp_raw.get("reach_distance", 0.1 if cp_type == "MOVE" else 0.0),
+                f"routes[{idx}].checkpoints[{c_idx}].reach_distance",
+                0.0,
+                10.0,
+            )
+            norm_cps.append(
+                {
+                    "type": cp_type,
+                    "row": cr,
+                    "col": cc,
+                    "time": cp_time,
+                    "reach_distance": cp_reach,
+                }
+            )
+
+        raw_offset = r_raw.get("spawn_offset") or {}
+        if not isinstance(raw_offset, dict):
+            raw_offset = {}
+        spawn_offset = {
+            "x": _require_finite_float(raw_offset.get("x", 0.0), f"routes[{idx}].spawn_offset.x", -5.0, 5.0),
+            "y": _require_finite_float(raw_offset.get("y", 0.0), f"routes[{idx}].spawn_offset.y", -5.0, 5.0),
+        }
+
+        norm_routes.append(
+            {
+                "motion_mode": motion,
+                "start": {"row": sr, "col": sc},
+                "end": {"row": er, "col": ec},
+                "checkpoints": norm_cps,
+                "spawn_offset": spawn_offset,
+                "visit_every_tile_center": bool(r_raw.get("visit_every_tile_center", False)),
+            }
+        )
+
+    raw_spawns = data.get("spawns")
+    if raw_spawns is None:
+        raw_spawns = []
+    if not isinstance(raw_spawns, list):
+        raise ValueError("spawns must be a list")
+
+    norm_spawns: list[dict[str, Any]] = []
+    route_count = len(norm_routes)
+    for idx, sp_raw in enumerate(raw_spawns):
+        if not isinstance(sp_raw, dict):
+            raise ValueError(f"spawns[{idx}] must be an object")
+        raw_sp_id = str(sp_raw.get("id") or "").strip()
+        sp_id = _validate_slug(raw_sp_id, f"spawns[{idx}].id") if raw_sp_id else f"sp_{idx + 1:02d}"
+        wave = _require_int(sp_raw.get("wave", 0), f"spawns[{idx}].wave", 0, 99)
+        enemy_id = str(sp_raw.get("enemy_id") or sp_raw.get("enemy") or "").strip()
+        if not enemy_id or ".." in enemy_id or not _ENEMY_ID_RE.fullmatch(enemy_id):
+            raise ValueError(f"Invalid spawns[{idx}].enemy_id: {enemy_id!r}")
+        route_idx = _require_int(sp_raw.get("route_index", 0), f"spawns[{idx}].route_index", 0, route_count - 1)
+        at = _require_finite_float(sp_raw.get("at", 0.0), f"spawns[{idx}].at", 0.0, 36000.0)
+        count = _require_int(sp_raw.get("count", 1), f"spawns[{idx}].count", 1, 500)
+        interval = _require_finite_float(sp_raw.get("interval", 0.0), f"spawns[{idx}].interval", 0.0, 3600.0)
+        mods = _normalize_mods(sp_raw.get("mods"))
+
+        norm_spawns.append(
+            {
+                "id": sp_id,
+                "wave": wave,
+                "enemy_id": enemy_id,
+                "route_index": route_idx,
+                "at": at,
+                "count": count,
+                "interval": interval,
+                "mods": mods,
+            }
+        )
+
+    return {
+        "schema": "aklevel/v1",
+        "id": level_id,
+        "name": name,
+        "description": description,
+        "difficulty": difficulty,
+        "tags": tags,
+        "options": options,
+        "rows": rows,
+        "cols": cols,
+        "tiles": norm_tiles,
+        "routes": norm_routes,
+        "spawns": norm_spawns,
+        "builtin": bool(data.get("builtin", False)),
+        "updated_at": int(data.get("updated_at") or int(time.time())),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Built-in Starter Levels
+# ---------------------------------------------------------------------------
+
+_BUILTIN_LEVELS_CACHE: dict[str, dict[str, Any]] | None = None
+
+
+def _build_builtin_levels() -> dict[str, dict[str, Any]]:
+    global _BUILTIN_LEVELS_CACHE
+    if _BUILTIN_LEVELS_CACHE is not None:
+        return _BUILTIN_LEVELS_CACHE
+
+    # 1. rhodes_gauntlet_01 (6x9): 2 red gates, 1 blue gate, ground + highground lanes, 2 routes, 2 waves
+    gauntlet_tiles = [
+        ["tile_forbidden", "tile_wall", "tile_wall", "tile_wall", "tile_wall", "tile_wall", "tile_wall", "tile_wall", "tile_forbidden"],
+        ["tile_start", "tile_road", "tile_road", "tile_road", "tile_road", "tile_road", "tile_road", "tile_road", "tile_wall"],
+        ["tile_forbidden", "tile_wall", "tile_wall", "tile_road", "tile_wall", "tile_wall", "tile_road", "tile_road", "tile_end"],
+        ["tile_forbidden", "tile_wall", "tile_wall", "tile_road", "tile_wall", "tile_wall", "tile_road", "tile_wall", "tile_forbidden"],
+        ["tile_start", "tile_road", "tile_road", "tile_road", "tile_road", "tile_road", "tile_road", "tile_wall", "tile_forbidden"],
+        ["tile_forbidden", "tile_wall", "tile_wall", "tile_wall", "tile_wall", "tile_wall", "tile_wall", "tile_wall", "tile_forbidden"],
+    ]
+
+    # 2. boss_arena_patriot (7x10): boss arena with highground islands, healing tile & Patriot wave
+    patriot_tiles = [
+        ["tile_forbidden", "tile_wall", "tile_wall", "tile_wall", "tile_wall", "tile_wall", "tile_wall", "tile_wall", "tile_wall", "tile_forbidden"],
+        ["tile_start", "tile_road", "tile_road", "tile_road", "tile_road", "tile_road", "tile_road", "tile_road", "tile_road", "tile_wall"],
+        ["tile_forbidden", "tile_road", "tile_wall", "tile_wall", "tile_road", "tile_wall", "tile_wall", "tile_road", "tile_road", "tile_wall"],
+        ["tile_start", "tile_road", "tile_road", "tile_road", "tile_healing", "tile_road", "tile_road", "tile_road", "tile_road", "tile_end"],
+        ["tile_forbidden", "tile_road", "tile_wall", "tile_wall", "tile_road", "tile_wall", "tile_wall", "tile_road", "tile_road", "tile_wall"],
+        ["tile_forbidden", "tile_road", "tile_road", "tile_road", "tile_road", "tile_road", "tile_road", "tile_road", "tile_road", "tile_wall"],
+        ["tile_forbidden", "tile_wall", "tile_wall", "tile_wall", "tile_wall", "tile_wall", "tile_wall", "tile_wall", "tile_wall", "tile_forbidden"],
+    ]
+
+    raw_builtins = [
+        {
+            "schema": "aklevel/v1",
+            "id": "rhodes_gauntlet_01",
+            "name": "罗德岛战术试炼·初阶",
+            "description": "双红门单蓝门标准 6×9 战术演习图，包含地面主干道与高台火力区。",
+            "difficulty": "NORMAL",
+            "tags": ["starter", "gauntlet"],
+            "options": {
+                **DEFAULT_LEVEL_OPTIONS,
+                "characterLimit": 8,
+                "maxLifePoint": 5,
+                "initialCost": 15,
+            },
+            "rows": 6,
+            "cols": 9,
+            "tiles": gauntlet_tiles,
+            "routes": [
+                {
+                    "motion_mode": "WALK",
+                    "start": {"row": 1, "col": 0},
+                    "end": {"row": 2, "col": 8},
+                    "checkpoints": [
+                        {"type": "MOVE", "row": 1, "col": 6, "time": 0.0, "reach_distance": 0.1},
+                        {"type": "MOVE", "row": 2, "col": 6, "time": 0.0, "reach_distance": 0.1},
+                    ],
+                },
+                {
+                    "motion_mode": "WALK",
+                    "start": {"row": 4, "col": 0},
+                    "end": {"row": 2, "col": 8},
+                    "checkpoints": [
+                        {"type": "MOVE", "row": 4, "col": 6, "time": 0.0, "reach_distance": 0.1},
+                        {"type": "MOVE", "row": 2, "col": 6, "time": 0.0, "reach_distance": 0.1},
+                    ],
+                },
+            ],
+            "spawns": [
+                {
+                    "id": "w1_slime",
+                    "wave": 0,
+                    "enemy_id": "enemy_1007_slime",
+                    "route_index": 0,
+                    "at": 2.0,
+                    "count": 4,
+                    "interval": 2.0,
+                },
+                {
+                    "id": "w1_nsabr",
+                    "wave": 0,
+                    "enemy_id": "enemy_1002_nsabr",
+                    "route_index": 1,
+                    "at": 5.0,
+                    "count": 3,
+                    "interval": 3.0,
+                },
+                {
+                    "id": "w2_gopro",
+                    "wave": 1,
+                    "enemy_id": "enemy_1000_gopro",
+                    "route_index": 0,
+                    "at": 18.0,
+                    "count": 3,
+                    "interval": 1.5,
+                },
+                {
+                    "id": "w2_nsabr_vet",
+                    "wave": 1,
+                    "enemy_id": "enemy_1002_nsabr",
+                    "route_index": 1,
+                    "at": 22.0,
+                    "count": 2,
+                    "interval": 2.5,
+                    "mods": {"hp_mult": 1.2, "atk_mult": 1.1, "def_mult": 1.0, "ms_mult": 1.0},
+                },
+            ],
+            "builtin": True,
+        },
+        {
+            "schema": "aklevel/v1",
+            "id": "boss_arena_patriot",
+            "name": "荒野死斗·铁血首领测试场",
+            "description": "7×10 首领攻坚测试场，中央配置治疗地块与高台岛屿，次波爱国者登场。",
+            "difficulty": "HARD",
+            "tags": ["boss", "arena", "patriot"],
+            "options": {
+                **DEFAULT_LEVEL_OPTIONS,
+                "characterLimit": 9,
+                "maxLifePoint": 3,
+                "initialCost": 25,
+            },
+            "rows": 7,
+            "cols": 10,
+            "tiles": patriot_tiles,
+            "routes": [
+                {
+                    "motion_mode": "WALK",
+                    "start": {"row": 3, "col": 0},
+                    "end": {"row": 3, "col": 9},
+                    "checkpoints": [
+                        {"type": "WAIT_FOR_SECONDS", "row": 3, "col": 4, "time": 3.0, "reach_distance": 0.0},
+                    ],
+                },
+                {
+                    "motion_mode": "WALK",
+                    "start": {"row": 1, "col": 0},
+                    "end": {"row": 3, "col": 9},
+                    "checkpoints": [
+                        {"type": "MOVE", "row": 1, "col": 8, "time": 0.0, "reach_distance": 0.1},
+                        {"type": "MOVE", "row": 3, "col": 8, "time": 0.0, "reach_distance": 0.1},
+                    ],
+                },
+            ],
+            "spawns": [
+                {
+                    "id": "p1_slime2",
+                    "wave": 0,
+                    "enemy_id": "enemy_1007_slime_2",
+                    "route_index": 0,
+                    "at": 2.0,
+                    "count": 4,
+                    "interval": 2.0,
+                },
+                {
+                    "id": "p1_escort",
+                    "wave": 0,
+                    "enemy_id": "enemy_1002_nsabr",
+                    "route_index": 1,
+                    "at": 6.0,
+                    "count": 2,
+                    "interval": 3.0,
+                },
+                {
+                    "id": "p2_patriot",
+                    "wave": 1,
+                    "enemy_id": "enemy_1506_patrt",
+                    "route_index": 0,
+                    "at": 16.0,
+                    "count": 1,
+                    "interval": 0.0,
+                    "mods": {"hp_mult": 1.0, "atk_mult": 1.0, "def_mult": 1.0, "ms_mult": 1.0},
+                },
+                {
+                    "id": "p2_slime2_flank",
+                    "wave": 1,
+                    "enemy_id": "enemy_1007_slime_2",
+                    "route_index": 1,
+                    "at": 20.0,
+                    "count": 3,
+                    "interval": 2.0,
+                },
+            ],
+            "builtin": True,
+        },
+    ]
+
+    _BUILTIN_LEVELS_CACHE = {lv["id"]: validate_aklevel(lv) for lv in raw_builtins}
+    return _BUILTIN_LEVELS_CACHE
+
+
+# ---------------------------------------------------------------------------
+# Pure Format Converters
+# ---------------------------------------------------------------------------
+
+
+def compile_aklevel_to_official_leveldata(
+    aklevel: dict[str, Any],
+    level_id_override: str = "",
+) -> dict[str, Any]:
+    """Compile aklevel/v1 into official Torappu.LevelData JSON structure."""
+    norm = validate_aklevel(aklevel)
+    rows = norm["rows"]
+
+    # Build deduplicated mapData.tiles & index matrix (map[0] = visual top row)
+    tile_index_map: dict[str, int] = {}
+    tiles_table: list[dict[str, Any]] = []
+    map_grid: list[list[int]] = []
+    for row in norm["tiles"]:
+        map_row: list[int] = []
+        for tile_key in row:
+            if tile_key not in tile_index_map:
+                height_type, buildable_type, passable_mask, _ = TILE_SPECS[tile_key]
+                tile_index_map[tile_key] = len(tiles_table)
+                tiles_table.append(
+                    {
+                        "tileKey": tile_key,
+                        "heightType": height_type,
+                        "buildableType": buildable_type,
+                        "passableMask": passable_mask,
+                        "playerSideMask": "ALL",
+                        "blackboard": None,
+                        "effects": None,
+                    }
+                )
+            map_row.append(tile_index_map[tile_key])
+        map_grid.append(map_row)
+
+    # Convert routes with inverted bottom-up official Row: official_row = rows - 1 - r
+    official_routes: list[dict[str, Any]] = []
+    for route in norm["routes"]:
+        official_routes.append(
+            {
+                "motionMode": route["motion_mode"],
+                "startPosition": {
+                    "row": rows - 1 - route["start"]["row"],
+                    "col": route["start"]["col"],
+                },
+                "endPosition": {
+                    "row": rows - 1 - route["end"]["row"],
+                    "col": route["end"]["col"],
+                },
+                "spawnRandomRange": {"x": 0.0, "y": 0.0},
+                "spawnOffset": {
+                    "x": route["spawn_offset"]["x"],
+                    "y": route["spawn_offset"]["y"],
+                },
+                "checkpoints": [
+                    {
+                        "type": cp["type"],
+                        "time": cp["time"],
+                        "position": {
+                            "row": rows - 1 - cp["row"],
+                            "col": cp["col"],
+                        },
+                        "reachOffset": {"x": 0.0, "y": 0.0},
+                        "randomizeReachOffset": False,
+                        "reachDistance": cp["reach_distance"],
+                    }
+                    for cp in route["checkpoints"]
+                ],
+                "allowDiagonalMove": True,
+                "visitEveryTileCenter": route["visit_every_tile_center"],
+                "visitEveryNodeCenter": False,
+                "visitEveryCheckPoint": False,
+            }
+        )
+
+    # Build enemyDbRefs (include overwrittenData whenever multipliers differ from 1.0)
+    enemy_refs_by_id: dict[str, dict[str, Any]] = {}
+    for sp in norm["spawns"]:
+        eid = sp["enemy_id"]
+        mods = sp["mods"]
+        has_override = _has_non_default_mods(mods)
+        if eid not in enemy_refs_by_id:
+            enemy_refs_by_id[eid] = {
+                "useDb": True,
+                "id": eid,
+                "level": 0,
+                "overwrittenData": _build_overwritten_data(eid, mods) if has_override else None,
+            }
+        elif has_override and enemy_refs_by_id[eid]["overwrittenData"] is None:
+            enemy_refs_by_id[eid]["overwrittenData"] = _build_overwritten_data(eid, mods)
+
+    # Group spawns into waves -> fragments -> actions
+    waves_map: dict[int, list[dict[str, Any]]] = {}
+    for sp in norm["spawns"]:
+        waves_map.setdefault(sp["wave"], []).append(sp)
+
+    official_waves: list[dict[str, Any]] = []
+    for wave_idx in sorted(waves_map.keys()):
+        wave_spawns = sorted(waves_map[wave_idx], key=lambda s: (s["at"], s["id"]))
+        actions = [
+            {
+                "actionType": "SPAWN",
+                "managedByLight": False,
+                "key": sp["enemy_id"],
+                "count": sp["count"],
+                "preDelay": sp["at"],
+                "interval": sp["interval"],
+                "routeIndex": sp["route_index"],
+                "blockFragment": False,
+                "autoPreviewRoute": False,
+                "autoDisplayEnemyInfo": False,
+                "isUnharmfulAndAlwaysCountAsKilled": False,
+                "hiddenGroup": None,
+                "randomSpawnGroupKey": None,
+                "randomSpawnGroupPackKey": None,
+                "randomType": "ALWAYS",
+                "refreshType": "ALWAYS",
+                "weight": 0,
+                "dontBlockWave": False,
+                "forceBlockWaveInBranch": False,
+            }
+            for sp in wave_spawns
+        ]
+        official_waves.append(
+            {
+                "preDelay": 0.0,
+                "postDelay": 0.0,
+                "maxTimeWaitingForNextWave": -1.0,
+                "fragments": [
+                    {
+                        "preDelay": 0.0,
+                        "actions": actions,
+                        "name": f"wave_{wave_idx}_frag_0",
+                    }
+                ],
+                "name": f"wave_{wave_idx}",
+                "advancedWaveTag": None,
+            }
+        )
+
+    level_id_val = str(level_id_override or "").strip() or f"custom/{norm['id']}"
+    seed = int(hashlib.sha256(norm["id"].encode("utf-8")).hexdigest()[:8], 16) % 2147483647
+
+    return {
+        "options": deepcopy(norm["options"]),
+        "levelId": level_id_val,
+        "mapId": None,
+        "bgmEvent": "",
+        "environmentSe": "",
+        "mapData": {
+            "map": map_grid,
+            "tiles": tiles_table,
+            "blockEdges": [],
+            "tags": [],
+            "effects": [],
+        },
+        "routes": official_routes,
+        "enemyDbRefs": list(enemy_refs_by_id.values()),
+        "waves": official_waves,
+        "predefines": {
+            "characterInsts": [],
+            "tokenInsts": [],
+            "characterCards": [],
+            "tokenCards": [],
+        },
+        "randomSeed": seed,
+    }
+
+
+def import_official_leveldata_to_aklevel(
+    raw_official: dict[str, Any],
+    level_id: str | None = None,
+    name: str | None = None,
+) -> dict[str, Any]:
+    """Reverse-convert an official Torappu.LevelData JSON dict into aklevel/v1."""
+    if not isinstance(raw_official, dict):
+        raise ValueError("Official level JSON must be an object")
+
+    map_data = raw_official.get("mapData")
+    if not isinstance(map_data, dict):
+        raise ValueError("Official level JSON missing mapData object")
+
+    raw_map = map_data.get("map")
+    raw_tiles_table = map_data.get("tiles")
+    if not isinstance(raw_map, list) or not raw_map or not isinstance(raw_tiles_table, list):
+        raise ValueError("mapData must contain non-empty map and tiles lists")
+
+    rows = len(raw_map)
+    cols = len(raw_map[0]) if isinstance(raw_map[0], list) else 0
+    if cols <= 0:
+        raise ValueError("mapData.map rows cannot be empty")
+
+    tiles_grid: list[list[str]] = []
+    for r, row in enumerate(raw_map):
+        if not isinstance(row, list) or len(row) != cols:
+            raise ValueError(f"mapData.map[{r}] has inconsistent column length")
+        grid_row: list[str] = []
+        for idx in row:
+            tile_idx = int(idx)
+            if 0 <= tile_idx < len(raw_tiles_table):
+                tile_key = _map_official_tile_to_aklevel(raw_tiles_table[tile_idx])
+            else:
+                tile_key = "tile_forbidden"
+            grid_row.append(tile_key)
+        tiles_grid.append(grid_row)
+
+    # Reverse routes: official bottom-up row -> visual top-down row (rows - 1 - r)
+    raw_routes = raw_official.get("routes") or []
+    ak_routes: list[dict[str, Any]] = []
+    for r_raw in raw_routes:
+        if not isinstance(r_raw, dict):
+            continue
+        start_pos = r_raw.get("startPosition") or {"row": 0, "col": 0}
+        end_pos = r_raw.get("endPosition") or {"row": 0, "col": 0}
+        s_row = max(0, min(rows - 1, rows - 1 - int(start_pos.get("row", 0))))
+        s_col = max(0, min(cols - 1, int(start_pos.get("col", 0))))
+        e_row = max(0, min(rows - 1, rows - 1 - int(end_pos.get("row", 0))))
+        e_col = max(0, min(cols - 1, int(end_pos.get("col", 0))))
+
+        cps: list[dict[str, Any]] = []
+        for cp_raw in r_raw.get("checkpoints") or []:
+            if not isinstance(cp_raw, dict):
+                continue
+            cp_type = str(cp_raw.get("type") or "MOVE").upper()
+            if cp_type not in VALID_CHECKPOINT_TYPES:
+                continue
+            cp_pos = cp_raw.get("position") or {"row": 0, "col": 0}
+            cp_row = max(0, min(rows - 1, rows - 1 - int(cp_pos.get("row", 0))))
+            cp_col = max(0, min(cols - 1, int(cp_pos.get("col", 0))))
+            cps.append(
+                {
+                    "type": cp_type,
+                    "row": cp_row,
+                    "col": cp_col,
+                    "time": max(0.0, float(cp_raw.get("time") or 0.0)),
+                    "reach_distance": max(0.0, float(cp_raw.get("reachDistance") or 0.0)),
+                }
+            )
+
+        offset = r_raw.get("spawnOffset") or {}
+        motion = str(r_raw.get("motionMode") or "WALK").upper()
+        if motion not in VALID_MOTION_MODES:
+            motion = "WALK"
+        ak_routes.append(
+            {
+                "motion_mode": motion,
+                "start": {"row": s_row, "col": s_col},
+                "end": {"row": e_row, "col": e_col},
+                "checkpoints": cps,
+                "spawn_offset": {
+                    "x": float(offset.get("x") or 0.0),
+                    "y": float(offset.get("y") or 0.0),
+                },
+                "visit_every_tile_center": bool(r_raw.get("visitEveryTileCenter", False)),
+            }
+        )
+
+    if not ak_routes:
+        raise ValueError("Official level JSON contains no valid routes")
+
+    # Extract SPAWN actions across waves/fragments
+    ak_spawns: list[dict[str, Any]] = []
+    sp_counter = 0
+    for w_idx, wave in enumerate(raw_official.get("waves") or []):
+        if not isinstance(wave, dict):
+            continue
+        wave_delay = max(0.0, float(wave.get("preDelay") or 0.0))
+        for frag in wave.get("fragments") or []:
+            if not isinstance(frag, dict):
+                continue
+            frag_delay = max(0.0, float(frag.get("preDelay") or 0.0))
+            for act in frag.get("actions") or []:
+                if not isinstance(act, dict):
+                    continue
+                if str(act.get("actionType") or "").upper() != "SPAWN":
+                    continue
+                enemy_id = str(act.get("key") or "").strip()
+                if not enemy_id:
+                    continue
+                route_index = max(0, min(len(ak_routes) - 1, int(act.get("routeIndex") or 0)))
+                count = max(1, min(500, int(act.get("count") or 1)))
+                interval = max(0.0, float(act.get("interval") or 0.0))
+                at = round(wave_delay + frag_delay + max(0.0, float(act.get("preDelay") or 0.0)), 4)
+                sp_counter += 1
+                ak_spawns.append(
+                    {
+                        "id": f"sp_{sp_counter:03d}",
+                        "wave": w_idx,
+                        "enemy_id": enemy_id,
+                        "route_index": route_index,
+                        "at": at,
+                        "count": count,
+                        "interval": interval,
+                        "mods": dict(DEFAULT_SPAWN_MODS),
+                    }
+                )
+
+    raw_lid = str(raw_official.get("levelId") or "").strip()
+    derived_id = raw_lid.rsplit("/", 1)[-1] if raw_lid else "imported_official"
+    final_id = _validate_slug(level_id, "level_id") if level_id else _sanitize_slug(derived_id, "imported_official")
+    final_name = str(name or "").strip() or derived_id or final_id
+
+    candidate = {
+        "schema": "aklevel/v1",
+        "id": final_id,
+        "name": final_name,
+        "description": f"Imported from official levelId={raw_lid}" if raw_lid else "Imported official level",
+        "difficulty": "NORMAL",
+        "tags": ["imported", "official"],
+        "options": _normalize_options(raw_official.get("options")),
+        "rows": rows,
+        "cols": cols,
+        "tiles": tiles_grid,
+        "routes": ak_routes,
+        "spawns": ak_spawns,
+        "builtin": False,
+    }
+    return validate_aklevel(candidate)
+
+
+def export_aklevel_to_arksim_v2(aklevel: dict[str, Any]) -> dict[str, Any]:
+    """Clean-room export of aklevel/v1 strictly matching allowed arksim-v2 schema keys."""
+    norm = validate_aklevel(aklevel)
+    rows = norm["rows"]
+    cols = norm["cols"]
+
+    tile_rows: list[str] = [
+        "".join(TILE_SPECS[tk][3] for tk in row)
+        for row in norm["tiles"]
+    ]
+
+    exported_routes: list[dict[str, Any]] = [
+        {
+            "id": f"route_{idx}",
+            "motion": route["motion_mode"],
+            "start": {"r": route["start"]["row"], "c": route["start"]["col"]},
+            "end": {"r": route["end"]["row"], "c": route["end"]["col"]},
+            "checkpoints": [
+                {
+                    "type": cp["type"],
+                    "r": cp["row"],
+                    "c": cp["col"],
+                    "time": cp["time"],
+                }
+                for cp in route["checkpoints"]
+            ],
+        }
+        for idx, route in enumerate(norm["routes"])
+    ]
+
+    expanded_spawns: list[dict[str, Any]] = []
+    for sp in norm["spawns"]:
+        count = sp["count"]
+        for i in range(count):
+            expanded_spawns.append(
+                {
+                    "id": sp["id"] if count == 1 else f"{sp['id']}_{i + 1}",
+                    "at": round(sp["at"] + i * sp["interval"], 3),
+                    "enemy": sp["enemy_id"],
+                    "route": sp["route_index"],
+                }
+            )
+    expanded_spawns.sort(key=lambda item: (item["at"], item["route"], item["id"]))
+
+    return {
+        "v": 2,
+        "id": norm["id"],
+        "name": norm["name"],
+        "meta": {
+            "difficulty": norm["difficulty"],
+            "tags": list(norm["tags"]),
+            "note": norm["description"],
+            "deployLimit": int(norm["options"]["characterLimit"]),
+            "lifeLimit": int(norm["options"]["maxLifePoint"]),
+        },
+        "stage": {
+            "rows": tile_rows,
+            "rect": {"r0": 0, "r1": rows - 1, "c0": 0, "c1": cols - 1},
+            "routes": exported_routes,
+        },
+        "spawns": expanded_spawns,
+    }
+
+
+def import_arksim_v2_to_aklevel(
+    raw_v2: dict[str, Any],
+    level_id: str | None = None,
+) -> dict[str, Any]:
+    """Reverse-convert an arksim-v2 JSON object into aklevel/v1."""
+    if not isinstance(raw_v2, dict):
+        raise ValueError("arksim-v2 payload must be a JSON object")
+    if int(raw_v2.get("v") or 0) != 2:
+        raise ValueError("arksim-v2 payload requires v == 2")
+
+    stage = raw_v2.get("stage")
+    if not isinstance(stage, dict):
+        raise ValueError("arksim-v2 payload missing stage object")
+
+    raw_rows = stage.get("rows")
+    if not isinstance(raw_rows, list) or not raw_rows:
+        raise ValueError("stage.rows must be a non-empty list of strings")
+
+    rows = len(raw_rows)
+    cols = len(str(raw_rows[0])) if raw_rows else 0
+    if cols <= 0:
+        raise ValueError("stage.rows entries cannot be empty")
+
+    tiles_grid: list[list[str]] = []
+    for r, row_str in enumerate(raw_rows):
+        s = str(row_str)
+        if len(s) != cols:
+            raise ValueError(f"stage.rows[{r}] length {len(s)} does not match cols={cols}")
+        grid_row: list[str] = []
+        for c, ch in enumerate(s):
+            if ch not in ARKSIM_CHAR_TO_TILE:
+                raise ValueError(f"Unsupported arksim-v2 tile char {ch!r} at ({r}, {c})")
+            grid_row.append(ARKSIM_CHAR_TO_TILE[ch])
+        tiles_grid.append(grid_row)
+
+    raw_routes = stage.get("routes") or []
+    ak_routes: list[dict[str, Any]] = []
+    for idx, r_raw in enumerate(raw_routes):
+        if not isinstance(r_raw, dict):
+            raise ValueError(f"stage.routes[{idx}] must be an object")
+        sr, sc = _extract_rc(r_raw.get("start"), f"stage.routes[{idx}].start", rows, cols)
+        er, ec = _extract_rc(r_raw.get("end"), f"stage.routes[{idx}].end", rows, cols)
+        motion = str(r_raw.get("motion") or r_raw.get("motion_mode") or "WALK").strip().upper()
+        if motion not in VALID_MOTION_MODES:
+            motion = "WALK"
+        cps: list[dict[str, Any]] = []
+        for c_idx, cp_raw in enumerate(r_raw.get("checkpoints") or []):
+            if not isinstance(cp_raw, dict):
+                continue
+            cp_type = str(cp_raw.get("type") or "MOVE").strip().upper()
+            if cp_type not in VALID_CHECKPOINT_TYPES:
+                continue
+            cr, cc = _extract_rc(
+                cp_raw if ("r" in cp_raw or "row" in cp_raw) else cp_raw.get("position"),
+                f"stage.routes[{idx}].checkpoints[{c_idx}]",
+                rows,
+                cols,
+            )
+            cps.append(
+                {
+                    "type": cp_type,
+                    "row": cr,
+                    "col": cc,
+                    "time": max(0.0, float(cp_raw.get("time") or 0.0)),
+                    "reach_distance": 0.1 if cp_type == "MOVE" else 0.0,
+                }
+            )
+        ak_routes.append(
+            {
+                "motion_mode": motion,
+                "start": {"row": sr, "col": sc},
+                "end": {"row": er, "col": ec},
+                "checkpoints": cps,
+            }
+        )
+
+    if not ak_routes:
+        raise ValueError("stage.routes must contain at least one route")
+
+    meta = raw_v2.get("meta") if isinstance(raw_v2.get("meta"), dict) else {}
+    options = dict(DEFAULT_LEVEL_OPTIONS)
+    if meta.get("deployLimit") is not None:
+        options["characterLimit"] = _require_int(meta["deployLimit"], "meta.deployLimit", 0, 9999)
+    if meta.get("lifeLimit") is not None:
+        options["maxLifePoint"] = _require_int(meta["lifeLimit"], "meta.lifeLimit", 0, 9999)
+
+    ak_spawns: list[dict[str, Any]] = []
+    for idx, sp_raw in enumerate(raw_v2.get("spawns") or []):
+        if not isinstance(sp_raw, dict):
+            raise ValueError(f"spawns[{idx}] must be an object")
+        sp_id_raw = str(sp_raw.get("id") or f"sp_{idx + 1:03d}").strip()
+        sp_id = _sanitize_slug(sp_id_raw, f"sp_{idx + 1:03d}")
+        enemy_id = str(sp_raw.get("enemy") or sp_raw.get("enemy_id") or "").strip()
+        route_idx = int(sp_raw.get("route", sp_raw.get("route_index", 0)))
+        at = float(sp_raw.get("at", 0.0))
+        ak_spawns.append(
+            {
+                "id": sp_id,
+                "wave": 0,
+                "enemy_id": enemy_id,
+                "route_index": route_idx,
+                "at": at,
+                "count": 1,
+                "interval": 0.0,
+                "mods": dict(DEFAULT_SPAWN_MODS),
+            }
+        )
+
+    final_id = (
+        _validate_slug(level_id, "level_id")
+        if level_id
+        else _sanitize_slug(str(raw_v2.get("id") or "imported_arksim"), "imported_arksim")
+    )
+    final_name = str(raw_v2.get("name") or final_id).strip() or final_id
+
+    candidate = {
+        "schema": "aklevel/v1",
+        "id": final_id,
+        "name": final_name,
+        "description": str(meta.get("note") or "").strip(),
+        "difficulty": str(meta.get("difficulty") or "NORMAL").strip().upper() or "NORMAL",
+        "tags": list(meta.get("tags") or []),
+        "options": options,
+        "rows": rows,
+        "cols": cols,
+        "tiles": tiles_grid,
+        "routes": ak_routes,
+        "spawns": ak_spawns,
+        "builtin": False,
+    }
+    return validate_aklevel(candidate)
+
+
+# ---------------------------------------------------------------------------
+# Enemy Search (Lazy offline-safe ENEMY_HANDBOOK_TABLE lookup)
+# ---------------------------------------------------------------------------
+
+
+def search_studio_enemies(
+    q: str = "",
+    level_type: str = "",
+    limit: int = 60,
+) -> dict[str, Any]:
+    """Search ENEMY_HANDBOOK_TABLE lazily; returns empty result offline."""
+    safe_limit = max(1, min(int(limit or 60), 200))
+    q_norm = str(q or "").strip().lower()
+    lt_norm = str(level_type or "").strip().upper()
+
+    if ENEMY_HANDBOOK_TABLE not in const_json_loader:
+        return {"ok": True, "total": 0, "enemies": []}
+
+    try:
+        eh = const_json_loader[ENEMY_HANDBOOK_TABLE]
+        ed = eh["enemyData"]
+    except Exception:
+        return {"ok": True, "total": 0, "enemies": []}
+
+    matches: list[tuple[int, dict[str, Any]]] = []
+    for eid, raw in ed:
+        entry = raw.copy() if hasattr(raw, "copy") else raw
+        if not isinstance(entry, dict):
+            continue
+        lvl = str(entry.get("enemyLevel") or "NORMAL").upper()
+        if lt_norm and lvl != lt_norm:
+            continue
+        name = str(entry.get("name") or eid)
+        enemy_index = str(entry.get("enemyIndex") or "")
+        desc = str(entry.get("description") or "")
+        if q_norm:
+            hay = f"{eid} {name} {enemy_index} {desc}".lower()
+            if q_norm not in hay:
+                continue
+        sort_id = int(entry.get("sortId") or 999999)
+        damage_type = entry.get("damageType") or []
+        matches.append(
+            (
+                sort_id,
+                {
+                    "enemy_id": str(eid),
+                    "name": name,
+                    "enemy_index": enemy_index,
+                    "level_type": lvl,
+                    "damage_type": list(damage_type) if isinstance(damage_type, list) else [],
+                    "description": desc,
+                    "hide_in_handbook": bool(entry.get("hideInHandbook", False)),
+                },
+            )
+        )
+
+    matches.sort(key=lambda pair: (pair[0], pair[1]["enemy_id"]))
+    items = [item for _, item in matches]
+    return {"ok": True, "total": len(items), "enemies": items[:safe_limit]}
+
+
+# ---------------------------------------------------------------------------
+# Persistence & CRUD
+# ---------------------------------------------------------------------------
+
+
+def _level_file(level_id: str) -> Path:
+    safe_id = _validate_slug(level_id, "level id")
+    return STUDIO_LEVELS_DIR / f"{safe_id}.aklevel.json"
+
+
+def _load_user_levels() -> list[dict[str, Any]]:
+    customs: list[dict[str, Any]] = []
+    if STUDIO_LEVELS_DIR.is_dir():
+        for fp in sorted(STUDIO_LEVELS_DIR.glob("*.aklevel.json")):
+            try:
+                with open(fp, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict) and data.get("id") not in BUILTIN_LEVEL_IDS:
+                    data["builtin"] = False
+                    customs.append(data)
+            except Exception:
+                continue
+    return customs
+
+
+def list_levels() -> dict[str, Any]:
+    """List built-in starter levels followed by user-saved custom levels."""
+    builtins = [deepcopy(lv) for lv in _build_builtin_levels().values()]
+    customs = _load_user_levels()
+    return {"ok": True, "levels": builtins + customs}
+
+
+def get_level(level_id: str) -> dict[str, Any]:
+    """Fetch a single built-in or user custom level."""
+    safe_id = _validate_slug(level_id, "level id")
+    builtins = _build_builtin_levels()
+    if safe_id in builtins:
+        return deepcopy(builtins[safe_id])
+    fp = _level_file(safe_id)
+    if not fp.is_file():
+        raise KeyError(f"Level not found: {safe_id}")
+    with open(fp, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    data["builtin"] = False
+    return data
+
+
+def save_level(data: dict[str, Any]) -> dict[str, Any]:
+    """Validate and persist a custom level (forbidding built-in overwrites)."""
+    if not isinstance(data, dict):
+        raise ValueError("Level payload must be a JSON object")
+    raw_id = str(data.get("id") or "").strip()
+    if raw_id:
+        safe_check = _validate_slug(raw_id, "level id")
+        if safe_check in BUILTIN_LEVEL_IDS:
+            raise ValueError(f"Cannot overwrite built-in level: {safe_check}")
+
+    payload = dict(data)
+    payload.setdefault("schema", "aklevel/v1")
+    normalized = validate_aklevel(payload)
+    if normalized["id"] in BUILTIN_LEVEL_IDS:
+        raise ValueError(f"Cannot overwrite built-in level: {normalized['id']}")
+
+    normalized["builtin"] = False
+    normalized["updated_at"] = int(time.time())
+    _atomic_write_json(_level_file(normalized["id"]), normalized)
+    return normalized
+
+
+def delete_level(level_id: str) -> dict[str, Any]:
+    """Delete a user custom level (rejecting built-in deletion)."""
+    safe_id = _validate_slug(level_id, "level id")
+    if safe_id in BUILTIN_LEVEL_IDS:
+        raise ValueError(f"Cannot delete built-in level: {safe_id}")
+    fp = _level_file(safe_id)
+    if not fp.is_file():
+        raise KeyError(f"Level not found: {safe_id}")
+    fp.unlink(missing_ok=True)
+
+    # Prune any carrier bindings pointing at the deleted level
+    state = _load_runtime_state()
+    bindings = state["bindings"]
+    removed = [sid for sid, b in bindings.items() if b.get("custom_level_id") == safe_id]
+    if removed:
+        for sid in removed:
+            bindings.pop(sid, None)
+        state["revision"] += 1
+        _atomic_write_json(LEVEL_RUNTIME_PATH, state)
+
+    return {"ok": True, "deleted": safe_id}
+
+
+# ---------------------------------------------------------------------------
+# Runtime Carrier Bindings
+# ---------------------------------------------------------------------------
+
+
+def _load_runtime_state() -> dict[str, Any]:
+    path = Path(LEVEL_RUNTIME_PATH)
+    if not path.is_file():
+        return {"revision": 0, "bindings": {}}
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            bindings = data.get("bindings")
+            return {
+                "revision": int(data.get("revision") or 0),
+                "bindings": dict(bindings) if isinstance(bindings, dict) else {},
+            }
+    except Exception:
+        pass
+    return {"revision": 0, "bindings": {}}
+
+
+def bind_level_to_carrier(
+    level_id: str,
+    stage_id: str = "",
+    level_key: str = "",
+) -> dict[str, Any]:
+    """Bind a custom or built-in level to a carrier stage_id / level_key."""
+    level = get_level(level_id)
+    sid = str(stage_id or "").strip()
+    lkey = str(level_key or "").strip()
+
+    if not sid and not lkey:
+        raise ValueError("Either stage_id or level_key is required")
+
+    if sid:
+        if ".." in sid or not _STAGE_ID_RE.fullmatch(sid):
+            raise ValueError(f"Invalid stage_id: {stage_id!r}")
+        if not lkey:
+            resolved = _resolve_level_key_from_stage(sid)
+            lkey = resolved if resolved else f"obt/main/level_{sid}"
+    else:
+        if ".." in lkey or "\\" in lkey:
+            raise ValueError(f"Invalid level_key: {level_key!r}")
+        tail = lkey.rsplit("/", 1)[-1]
+        derived = tail[6:] if tail.startswith("level_") and len(tail) > 6 else tail
+        sid = _sanitize_slug(derived, "custom_carrier")
+
+    if ".." in lkey or "\\" in lkey:
+        raise ValueError(f"Invalid level_key: {lkey!r}")
+
+    state = _load_runtime_state()
+    binding = {
+        "stage_id": sid,
+        "level_key": lkey,
+        "custom_level_id": level["id"],
+        "custom_level_name": level["name"],
+        "updated_at": int(time.time()),
+    }
+    state["bindings"][sid] = binding
+    state["revision"] += 1
+    _atomic_write_json(LEVEL_RUNTIME_PATH, state)
+    return {"ok": True, "revision": state["revision"], "binding": deepcopy(binding)}
+
+
+def unbind_carrier(stage_id: str) -> dict[str, Any]:
+    """Remove a carrier stage binding and increment runtime revision."""
+    sid = str(stage_id or "").strip()
+    if not sid or ".." in sid or not _STAGE_ID_RE.fullmatch(sid):
+        raise ValueError(f"Invalid stage_id: {stage_id!r}")
+    state = _load_runtime_state()
+    if sid not in state["bindings"]:
+        raise KeyError(f"Level binding not found for stage_id: {sid}")
+    state["bindings"].pop(sid, None)
+    state["revision"] += 1
+    _atomic_write_json(LEVEL_RUNTIME_PATH, state)
+    return {"ok": True, "deleted": sid, "revision": state["revision"]}
+
+
+def list_level_bindings() -> dict[str, Any]:
+    """List all active carrier level bindings ordered by stage_id."""
+    state = _load_runtime_state()
+    bindings = [deepcopy(state["bindings"][k]) for k in sorted(state["bindings"].keys())]
+    return {"ok": True, "revision": state["revision"], "bindings": bindings}
+
+
+def get_level_runtime_payload() -> dict[str, Any]:
+    """Return runtime payload containing compiled official level_json per bound carrier."""
+    state = _load_runtime_state()
+    out_bindings: list[dict[str, Any]] = []
+    for sid in sorted(state["bindings"].keys()):
+        entry = state["bindings"][sid]
+        if not isinstance(entry, dict):
+            continue
+        custom_id = str(entry.get("custom_level_id") or "").strip()
+        lkey = str(entry.get("level_key") or "").strip()
+        try:
+            lvl = get_level(custom_id)
+        except (KeyError, ValueError):
+            continue
+        level_json = compile_aklevel_to_official_leveldata(lvl, level_id_override=lkey)
+        out_bindings.append(
+            {
+                "stage_id": str(entry.get("stage_id") or sid),
+                "level_key": lkey,
+                "custom_level_id": lvl["id"],
+                "custom_level_name": lvl["name"],
+                "level_json": level_json,
+            }
+        )
+    return {
+        "ok": True,
+        "revision": int(state["revision"]),
+        "bindings": out_bindings,
+    }
+
+
+# ---------------------------------------------------------------------------
+# External Browser Simulator Bridge
+# ---------------------------------------------------------------------------
+
+
+def _load_simulator_config() -> dict[str, Any]:
+    cfg = dict(DEFAULT_SIMULATOR_CONFIG)
+    path = Path(SIMULATOR_CONFIG_PATH)
+    if path.is_file():
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                if data.get("simulator_host") is not None:
+                    stripped = _strip_host_scheme(str(data["simulator_host"]))
+                    if stripped:
+                        cfg["simulator_host"] = stripped
+                if data.get("use_https") is not None:
+                    cfg["use_https"] = bool(data["use_https"])
+                if data.get("export_dir") is not None:
+                    cfg["export_dir"] = str(data["export_dir"]).strip()
+        except Exception:
+            pass
+    return cfg
+
+
+def get_simulator_bridge_config() -> dict[str, Any]:
+    """Return current external browser simulator bridge config."""
+    cfg = _load_simulator_config()
+    scheme = "https" if cfg["use_https"] else "http"
+    return {
+        "ok": True,
+        "config": cfg,
+        "simulator_url": f"{scheme}://{cfg['simulator_host']}",
+    }
+
+
+def update_simulator_bridge_config(patch: dict[str, Any]) -> dict[str, Any]:
+    """Update external browser simulator bridge config, stripping URL schemes."""
+    if not isinstance(patch, dict):
+        raise ValueError("Config patch must be a JSON object")
+    cfg = _load_simulator_config()
+    if "simulator_host" in patch and patch["simulator_host"] is not None:
+        cleaned = _strip_host_scheme(str(patch["simulator_host"]))
+        if not cleaned:
+            raise ValueError("simulator_host cannot be empty")
+        _parse_host_port(cleaned, bool(patch.get("use_https", cfg["use_https"])))
+        cfg["simulator_host"] = cleaned
+    if "use_https" in patch and patch["use_https"] is not None:
+        cfg["use_https"] = bool(patch["use_https"])
+    if "export_dir" in patch and patch["export_dir"] is not None:
+        cfg["export_dir"] = str(patch["export_dir"]).strip()
+
+    _atomic_write_json(SIMULATOR_CONFIG_PATH, cfg)
+    scheme = "https" if cfg["use_https"] else "http"
+    return {
+        "ok": True,
+        "config": cfg,
+        "simulator_url": f"{scheme}://{cfg['simulator_host']}",
+    }
+
+
+def probe_simulator_bridge(
+    simulator_host: str | None = None,
+    use_https: bool | None = None,
+) -> dict[str, Any]:
+    """Probe the external browser simulator TCP endpoint with a 1.5s timeout."""
+    cfg = _load_simulator_config()
+    raw_host = cfg["simulator_host"] if simulator_host is None else str(simulator_host)
+    https_flag = cfg["use_https"] if use_https is None else bool(use_https)
+    host, port = _parse_host_port(raw_host, https_flag)
+
+    t0 = time.perf_counter()
+    try:
+        with socket.create_connection((host, port), timeout=1.5):
+            latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        return {
+            "ok": True,
+            "reachable": True,
+            "host": host,
+            "port": port,
+            "latency_ms": latency_ms,
+            "detail": f"TCP connected to {host}:{port}",
+        }
+    except OSError as exc:
+        latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        return {
+            "ok": True,
+            "reachable": False,
+            "host": host,
+            "port": port,
+            "latency_ms": latency_ms,
+            "detail": str(exc),
+        }
+
+
+def export_level_to_simulator_dir(level_id: str) -> dict[str, Any]:
+    """Export a level as arksim-v2 JSON into the configured simulator export_dir."""
+    level = get_level(level_id)
+    cfg = _load_simulator_config()
+    export_dir_str = str(cfg.get("export_dir") or "").strip()
+    if not export_dir_str:
+        raise ValueError("Simulator export_dir is not configured")
+    export_dir = Path(export_dir_str)
+    if not export_dir.exists() or not export_dir.is_dir():
+        raise ValueError(f"Simulator export_dir does not exist or is not a directory: {export_dir_str}")
+
+    data = export_aklevel_to_arksim_v2(level)
+    target = export_dir / f"{level['id']}.json"
+    _atomic_write_json(target, data)
+    return {
+        "ok": True,
+        "written_path": str(target),
+        "data": data,
+    }
