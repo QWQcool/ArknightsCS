@@ -4,6 +4,7 @@
 #include "battle_trainer.h"
 #include "core/log.h"
 
+#include <algorithm>
 #include <atomic>
 #include <mutex>
 
@@ -15,16 +16,26 @@ std::mutex                 g_mu;
 std::atomic<bool>          g_active{false};
 std::atomic<bool>          g_statusPollInFlight{false};
 std::atomic<bool>          g_trainerPollInFlight{false};
+std::atomic<bool>          g_modsPollInFlight{false};
+std::atomic<bool>          g_modsEndpointMissing{false};
 int                        g_tickCounter = 0;
 
-ServerStatus               g_status;
-Rlv2State                  g_rlv2;
-RelicCatalogSnapshot       g_catalog;
-std::string                g_presetsTheme = "rogue_5";
-std::vector<Rlv2Preset>    g_presets;
-std::vector<SpecialOpItem> g_specialOps;
-std::vector<SnapshotItem>  g_snapshots;
-ToastNotice                g_toast;
+ServerStatus                  g_status;
+Rlv2State                     g_rlv2;
+RelicCatalogSnapshot          g_catalog;
+std::string                   g_presetsTheme = "rogue_5";
+std::vector<Rlv2Preset>       g_presets;
+std::string                   g_endingsTheme;
+std::string                   g_endingsReqTheme;
+std::vector<Rlv2EndingItem>   g_endings;
+std::string                   g_customPresetsTheme;
+std::string                   g_customPresetsReqTheme;
+std::vector<CustomPresetItem> g_customPresets;
+std::vector<SpecialOpItem>    g_specialOps;
+std::vector<SnapshotItem>     g_snapshots;
+std::vector<ProfileSlotItem>  g_profileSlots;
+int                           g_activeModCount = 0;
+ToastNotice                   g_toast;
 
 bool                       g_initialStatusLogged = false;
 bool                       g_initialTrainerLogged = false;
@@ -185,19 +196,33 @@ void ApplyRlv2StateAndSyncTheme(const ak::json::Value &stateVal)
     Rlv2State parsed = ParseRlv2State(stateVal);
     std::string activeTheme;
     bool needPresets = false;
+    bool needEndings = false;
+    bool needCustomPresets = false;
     {
         std::lock_guard<std::mutex> lk(g_mu);
         g_rlv2 = std::move(parsed);
-        if (g_rlv2.active && !g_rlv2.theme.empty() && g_rlv2.theme != g_presetsTheme)
+        if (g_rlv2.active && !g_rlv2.theme.empty())
         {
             activeTheme = g_rlv2.theme;
-            needPresets = true;
+            if (g_rlv2.theme != g_presetsTheme)
+                needPresets = true;
+            if (g_rlv2.theme != g_endingsTheme && g_rlv2.theme != g_endingsReqTheme)
+                needEndings = true;
+            if (g_rlv2.theme != g_customPresetsTheme && g_rlv2.theme != g_customPresetsReqTheme)
+                needCustomPresets = true;
         }
     }
-    if (needPresets && !activeTheme.empty())
+    if (!activeTheme.empty())
     {
-        RefreshPresets(activeTheme);
-        SearchRelics(activeTheme, "");
+        if (needPresets)
+        {
+            RefreshPresets(activeTheme);
+            SearchRelics(activeTheme, "");
+        }
+        if (needEndings)
+            RefreshEndings(activeTheme);
+        if (needCustomPresets)
+            RefreshCustomPresets(activeTheme);
     }
 }
 
@@ -249,8 +274,16 @@ void Init()
         g_catalog = RelicCatalogSnapshot{};
         g_presetsTheme = "rogue_5";
         g_presets.clear();
+        g_endingsTheme.clear();
+        g_endingsReqTheme.clear();
+        g_endings.clear();
+        g_customPresetsTheme.clear();
+        g_customPresetsReqTheme.clear();
+        g_customPresets.clear();
         g_specialOps.clear();
         g_snapshots.clear();
+        g_profileSlots.clear();
+        g_activeModCount = 0;
         g_toast = ToastNotice{};
         g_tickCounter = 0;
         g_initialStatusLogged = false;
@@ -260,6 +293,8 @@ void Init()
     }
     g_statusPollInFlight.store(false);
     g_trainerPollInFlight.store(false);
+    g_modsPollInFlight.store(false);
+    g_modsEndpointMissing.store(false);
     g_active.store(true);
 
     Log("[gm_store] initialized — kicking off initial :8444 bootstrap fetches");
@@ -267,6 +302,10 @@ void Init()
     SyncTrainerState(false);
     RefreshSpecialOps(false);
     RefreshPresets("rogue_5");
+    RefreshEndings("rogue_5");
+    RefreshCustomPresets("rogue_5");
+    RefreshProfileSlots(true);
+    RefreshModSummary(true);
     SearchRelics("rogue_5", "");
 }
 
@@ -285,6 +324,17 @@ void OnWorkerTick()
     {
         RefreshStatusAndConfig(true);
     }
+    // Every 30.0s (300 ticks x 100ms): refresh active operator mod count if available
+    if (g_tickCounter % 300 == 0 && !g_modsEndpointMissing.load())
+    {
+        bool connected = false;
+        {
+            std::lock_guard<std::mutex> lk(g_mu);
+            connected = g_status.connected;
+        }
+        if (connected)
+            RefreshModSummary(true);
+    }
 }
 
 void Shutdown()
@@ -292,6 +342,7 @@ void Shutdown()
     g_active.store(false);
     g_statusPollInFlight.store(false);
     g_trainerPollInFlight.store(false);
+    g_modsPollInFlight.store(false);
     Log("[gm_store] shutdown");
 }
 
@@ -303,6 +354,7 @@ void SetSelectedPlayer(const std::string &playerId)
     }
     RefreshRlv2State(false);
     RefreshSnapshots(false);
+    RefreshProfileSlots(true);
 }
 
 std::string GetSelectedPlayer()
@@ -400,6 +452,11 @@ void RefreshStatusAndConfig(bool quiet)
             });
             RefreshRlv2State(quiet);
             RefreshSnapshots(quiet);
+            RefreshProfileSlots(true);
+            if (!quiet)
+                g_modsEndpointMissing.store(false);
+            if (!g_modsEndpointMissing.load())
+                RefreshModSummary(true);
         }
     });
 }
@@ -551,6 +608,222 @@ void RefreshPresets(const std::string &theme)
         std::lock_guard<std::mutex> lk(g_mu);
         g_presetsTheme = v.GetString("theme", th);
         g_presets = std::move(list);
+    });
+}
+
+void RefreshEndings(const std::string &theme)
+{
+    if (!g_active.load()) return;
+    std::string th = theme.empty() ? "rogue_5" : theme;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        g_endingsReqTheme = th;
+    }
+    std::string path = "/api/admin/rlv2/endings?theme=" + ak::admin_client::UrlEncode(th);
+    ak::admin_client::GetAsync(path, [th, path](const ak::admin_client::HttpResponse &r) {
+        if (!g_active.load()) return;
+        if (!r.ok)
+        {
+            {
+                std::lock_guard<std::mutex> lk(g_mu);
+                if (g_endingsReqTheme == th) g_endingsReqTheme.clear();
+            }
+            Log("[gm_store] WARN: GET %s -> %s", path.c_str(), ExtractErrorDetail(r).c_str());
+            return;
+        }
+        ak::json::Value v;
+        if (!ak::json::Parse(r.body, v) || !v.IsObject()) return;
+
+        std::vector<Rlv2EndingItem> list;
+        if (const auto *endings = v.GetArray("endings"))
+        {
+            list.reserve(endings->size());
+            for (const auto &e : *endings)
+            {
+                Rlv2EndingItem item;
+                item.id   = e.GetString("id");
+                item.name = e.GetString("name", item.id);
+                item.desc = e.GetString("desc");
+                if (const auto *rr = e.GetArray("recommended_relics"))
+                    item.trigger_relic_count = (int)rr->size();
+                else
+                    item.trigger_relic_count = e.GetInt("trigger_relic_count", 0);
+                list.push_back(std::move(item));
+            }
+        }
+        std::lock_guard<std::mutex> lk(g_mu);
+        g_endingsTheme = v.GetString("theme", th);
+        g_endings = std::move(list);
+    });
+}
+
+void LockEnding(const std::string &endingId, bool grantTriggerRelics)
+{
+    if (!g_active.load() || endingId.empty()) return;
+    ak::json::Value body = WithSelectedPlayer(ak::json::Value::MakeObject());
+    body["ending_id"] = endingId;
+    body["grant_trigger_relics"] = grantTriggerRelics;
+    ak::admin_client::PostJsonAsync("/api/admin/rlv2/ending", ak::json::Dump(body),
+        [endingId](const ak::admin_client::HttpResponse &r) {
+            if (!g_active.load()) return;
+            if (!r.ok)
+            {
+                SetToast(false, "锁定结局失败: " + ExtractErrorDetail(r));
+                return;
+            }
+            int granted = 0;
+            ak::json::Value v;
+            if (ak::json::Parse(r.body, v) && v.IsObject())
+            {
+                if (const auto *gr = v.GetArray("granted_relics"))
+                    granted = (int)gr->size();
+                if (const auto *st = v.Find("state"); st && st->IsObject())
+                    ApplyRlv2StateAndSyncTheme(*st);
+            }
+            if (granted > 0)
+                SetToast(true, "已锁定结局: " + endingId + "（已注入 " + std::to_string(granted) + " 件前置藏品）");
+            else
+                SetToast(true, "已锁定结局: " + endingId + "（游戏中刷新界面生效）");
+            Log("[gm_store] POST /api/admin/rlv2/ending (%s) -> HTTP %d OK",
+                endingId.c_str(), r.status_code);
+        });
+}
+
+void RefreshCustomPresets(const std::string &theme)
+{
+    if (!g_active.load()) return;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        g_customPresetsReqTheme = theme;
+    }
+    std::string path = "/api/admin/rlv2/custom-presets";
+    if (!theme.empty())
+        path += "?theme=" + ak::admin_client::UrlEncode(theme);
+    ak::admin_client::GetAsync(path, [theme](const ak::admin_client::HttpResponse &r) {
+        if (!g_active.load()) return;
+        if (!r.ok)
+        {
+            std::lock_guard<std::mutex> lk(g_mu);
+            if (g_customPresetsReqTheme == theme) g_customPresetsReqTheme.clear();
+            return;
+        }
+        ak::json::Value v;
+        if (!ak::json::Parse(r.body, v) || !v.IsObject()) return;
+
+        std::vector<CustomPresetItem> list;
+        if (const auto *presets = v.GetArray("presets"))
+        {
+            list.reserve(presets->size());
+            for (const auto &p : *presets)
+            {
+                CustomPresetItem cp;
+                cp.id    = p.GetString("id");
+                cp.name  = p.GetString("name");
+                cp.theme = p.GetString("theme");
+                cp.desc  = p.GetString("desc");
+                if (const auto *rids = p.GetArray("relic_ids"))
+                {
+                    cp.relic_ids.reserve(rids->size());
+                    for (const auto &rid : *rids)
+                        cp.relic_ids.push_back(rid.AsString());
+                }
+                list.push_back(std::move(cp));
+            }
+        }
+        std::lock_guard<std::mutex> lk(g_mu);
+        g_customPresetsTheme = theme;
+        g_customPresets = std::move(list);
+    });
+}
+
+void SaveCustomPreset(const std::string &name, const std::string &theme,
+                      const std::vector<std::string> &relicIds)
+{
+    if (!g_active.load()) return;
+    if (name.empty())
+    {
+        SetToast(false, "请先输入自定义预设名称");
+        return;
+    }
+    if (relicIds.empty())
+    {
+        SetToast(false, "当前肉鸽局暂无可保存的藏品");
+        return;
+    }
+    std::string th = theme.empty() ? "rogue_5" : theme;
+    ak::json::Value body = ak::json::Value::MakeObject();
+    body["name"] = name;
+    body["theme"] = th;
+    ak::json::Value rids = ak::json::Value::MakeArray();
+    for (const auto &rid : relicIds)
+        rids.Push(rid);
+    body["relic_ids"] = std::move(rids);
+    body["desc"] = "";
+
+    ak::admin_client::PostJsonAsync("/api/admin/rlv2/custom-presets", ak::json::Dump(body),
+        [name, th](const ak::admin_client::HttpResponse &r) {
+            if (!g_active.load()) return;
+            if (!r.ok)
+            {
+                SetToast(false, "保存自定义预设失败: " + ExtractErrorDetail(r));
+                return;
+            }
+            SetToast(true, "已保存自定义藏品预设: " + name);
+            Log("[gm_store] POST /api/admin/rlv2/custom-presets -> HTTP %d OK", r.status_code);
+            RefreshCustomPresets(th);
+        });
+}
+
+void ApplyCustomPreset(const std::string &presetId)
+{
+    if (!g_active.load() || presetId.empty()) return;
+    ak::json::Value body = WithSelectedPlayer(ak::json::Value::MakeObject());
+    std::string path = "/api/admin/rlv2/custom-presets/" +
+                       ak::admin_client::UrlEncode(presetId) + "/apply";
+    ak::admin_client::PostJsonAsync(path, ak::json::Dump(body),
+        [presetId](const ak::admin_client::HttpResponse &r) {
+            if (!g_active.load()) return;
+            if (!r.ok)
+            {
+                SetToast(false, "应用自定义预设失败: " + ExtractErrorDetail(r));
+                return;
+            }
+            int added = 0;
+            ak::json::Value v;
+            if (ak::json::Parse(r.body, v) && v.IsObject())
+            {
+                if (const auto *ad = v.GetArray("added"))
+                    added = (int)ad->size();
+                if (const auto *st = v.Find("state"); st && st->IsObject())
+                    ApplyRlv2StateAndSyncTheme(*st);
+            }
+            SetToast(true, "已应用自定义预设（新增 " + std::to_string(added) + " 件藏品）");
+            Log("[gm_store] POST custom-preset/%s/apply -> HTTP %d OK",
+                presetId.c_str(), r.status_code);
+        });
+}
+
+void DeleteCustomPreset(const std::string &presetId)
+{
+    if (!g_active.load() || presetId.empty()) return;
+    std::string refreshTheme;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        refreshTheme = g_customPresetsTheme;
+    }
+    std::string path = "/api/admin/rlv2/custom-presets/" +
+                       ak::admin_client::UrlEncode(presetId);
+    ak::admin_client::DeleteAsync(path, [presetId, refreshTheme](const ak::admin_client::HttpResponse &r) {
+        if (!g_active.load()) return;
+        if (!r.ok)
+        {
+            SetToast(false, "删除自定义预设失败: " + ExtractErrorDetail(r));
+            return;
+        }
+        SetToast(true, "已删除自定义预设: " + presetId);
+        Log("[gm_store] DELETE custom-preset/%s -> HTTP %d OK",
+            presetId.c_str(), r.status_code);
+        RefreshCustomPresets(refreshTheme);
     });
 }
 
@@ -804,6 +1077,193 @@ void DeleteSnapshot(const std::string &snapId)
     });
 }
 
+void RefreshProfileSlots(bool quiet)
+{
+    if (!g_active.load()) return;
+    std::string path = "/api/admin/slots" + PlayerQuerySuffix();
+    ak::admin_client::GetAsync(path, [quiet](const ak::admin_client::HttpResponse &r) {
+        if (!g_active.load()) return;
+        if (!r.ok)
+        {
+            if (!quiet)
+                SetToast(false, "读取存档槽位列表失败: " + ExtractErrorDetail(r));
+            return;
+        }
+        ak::json::Value v;
+        if (!ak::json::Parse(r.body, v) || !v.IsObject()) return;
+
+        std::vector<ProfileSlotItem> list;
+        if (const auto *slots = v.GetArray("slots"))
+        {
+            list.reserve(slots->size());
+            for (const auto &s : *slots)
+            {
+                ProfileSlotItem item;
+                item.slot_id    = s.GetString("slot_id");
+                item.name       = s.GetString("name", item.slot_id);
+                item.kind       = s.GetString("kind", "snapshot");
+                item.note       = s.GetString("note");
+                item.char_count = s.GetInt("char_count", 0);
+                item.updated_at = s.GetInt64("updated_at", 0);
+                list.push_back(std::move(item));
+            }
+        }
+        std::lock_guard<std::mutex> lk(g_mu);
+        g_profileSlots = std::move(list);
+    });
+}
+
+void SaveProfileSlot(const std::string &name, const std::string &note)
+{
+    if (!g_active.load()) return;
+    if (name.empty())
+    {
+        SetToast(false, "请先输入存档槽位名称");
+        return;
+    }
+    ak::json::Value body = WithSelectedPlayer(ak::json::Value::MakeObject());
+    body["name"] = name;
+    body["note"] = note;
+    ak::admin_client::PostJsonAsync("/api/admin/slots", ak::json::Dump(body),
+        [name](const ak::admin_client::HttpResponse &r) {
+            if (!g_active.load()) return;
+            if (!r.ok)
+            {
+                SetToast(false, "保存存档槽位失败: " + ExtractErrorDetail(r));
+                return;
+            }
+            SetToast(true, "已保存存档槽位: " + name);
+            Log("[gm_store] POST /api/admin/slots -> HTTP %d OK", r.status_code);
+            RefreshProfileSlots(true);
+        });
+}
+
+void ActivateProfileSlot(const std::string &slotId)
+{
+    if (!g_active.load() || slotId.empty()) return;
+    ak::json::Value body = WithSelectedPlayer(ak::json::Value::MakeObject());
+    body["create_backup"] = true;
+    std::string path = "/api/admin/slots/" + ak::admin_client::UrlEncode(slotId) + "/activate";
+    ak::admin_client::PostJsonAsync(path, ak::json::Dump(body),
+        [slotId](const ak::admin_client::HttpResponse &r) {
+            if (!g_active.load()) return;
+            if (!r.ok)
+            {
+                SetToast(false, "切换存档槽位失败: " + ExtractErrorDetail(r));
+                return;
+            }
+            SetToast(true, "已切换存档槽位（已自动备份当前存档，重登游戏生效）");
+            Log("[gm_store] POST /api/admin/slots/%s/activate -> HTTP %d OK",
+                slotId.c_str(), r.status_code);
+            RefreshProfileSlots(true);
+            RefreshRlv2State(true);
+            RefreshSnapshots(true);
+        });
+}
+
+void UnlockAllStages()
+{
+    if (!g_active.load()) return;
+    ak::json::Value body = WithSelectedPlayer(ak::json::Value::MakeObject());
+    body["prefix"] = "";
+    ak::admin_client::PostJsonAsync("/api/admin/player/unlock-stages", ak::json::Dump(body),
+        [](const ak::admin_client::HttpResponse &r) {
+            if (!g_active.load()) return;
+            if (!r.ok)
+            {
+                SetToast(false, "全关卡三星解锁失败: " + ExtractErrorDetail(r));
+                return;
+            }
+            int cnt = 0;
+            ak::json::Value v;
+            if (ak::json::Parse(r.body, v) && v.IsObject())
+                cnt = v.GetInt("unlocked_count", 0);
+            if (cnt > 0)
+                SetToast(true, "已解锁全关卡三星（共 " + std::to_string(cnt) + " 关，重进关卡生效）");
+            else
+                SetToast(true, "已解锁全关卡三星（重进关卡界面生效）");
+            Log("[gm_store] POST /api/admin/player/unlock-stages -> HTTP %d (count=%d)",
+                r.status_code, cnt);
+        });
+}
+
+void GrantUnlimitedCurrencies()
+{
+    if (!g_active.load()) return;
+    ak::json::Value body = WithSelectedPlayer(ak::json::Value::MakeObject());
+    body["diamond_shard"]    = 999999;
+    body["gacha_ticket"]     = 999;
+    body["ten_gacha_ticket"] = 99;
+    body["android_diamond"]  = 9999;
+    body["gold"]             = 99999999;
+    ak::admin_client::PostJsonAsync("/api/admin/player/currencies", ak::json::Dump(body),
+        [](const ak::admin_client::HttpResponse &r) {
+            if (!g_active.load()) return;
+            if (!r.ok)
+            {
+                SetToast(false, "发放无限货币失败: " + ExtractErrorDetail(r));
+                return;
+            }
+            SetToast(true, "已发放无限抽卡/养成货币（重登或刷新主页生效）");
+            Log("[gm_store] POST /api/admin/player/currencies -> HTTP %d OK", r.status_code);
+        });
+}
+
+void RefreshModSummary(bool quiet)
+{
+    if (!g_active.load()) return;
+    if (quiet && g_modsPollInFlight.exchange(true)) return;
+    if (!quiet) g_modsPollInFlight.store(true);
+
+    ak::admin_client::GetAsync("/api/admin/mods/active", [quiet](const ak::admin_client::HttpResponse &r) {
+        g_modsPollInFlight.store(false);
+        if (!g_active.load()) return;
+        if (!r.ok)
+        {
+            if (r.status_code == 404)
+            {
+                g_modsEndpointMissing.store(true);
+                std::lock_guard<std::mutex> lk(g_mu);
+                g_activeModCount = 0;
+                return;
+            }
+            if (!quiet)
+                SetToast(false, "读取干员魔改状态失败: " + ExtractErrorDetail(r));
+            return;
+        }
+        g_modsEndpointMissing.store(false);
+        ak::json::Value v;
+        if (!ak::json::Parse(r.body, v)) return;
+
+        int count = 0;
+        if (v.IsObject())
+        {
+            if (v.Has("active_count"))
+                count = v.GetInt("active_count", 0);
+            else if (v.Has("count"))
+                count = v.GetInt("count", 0);
+            else if (const auto *a = v.GetArray("mods"))
+                count = (int)a->size();
+            else if (const auto *a = v.GetArray("active"))
+                count = (int)a->size();
+            else if (const auto *a = v.GetArray("items"))
+                count = (int)a->size();
+            else if (const auto *o = v.GetObj("mods"))
+                count = (int)o->size();
+            else if (const auto *o = v.GetObj("active"))
+                count = (int)o->size();
+            else if (v.Has("total"))
+                count = v.GetInt("total", 0);
+        }
+        else if (v.IsArray())
+        {
+            count = (int)v.a_val.size();
+        }
+        std::lock_guard<std::mutex> lk(g_mu);
+        g_activeModCount = std::max(0, count);
+    });
+}
+
 void SyncTrainerState(bool quiet)
 {
     if (!g_active.load()) return;
@@ -901,6 +1361,24 @@ std::string GetPresetsTheme()
     return g_presetsTheme;
 }
 
+std::vector<Rlv2EndingItem> GetEndings()
+{
+    std::lock_guard<std::mutex> lk(g_mu);
+    return g_endings;
+}
+
+std::string GetEndingsTheme()
+{
+    std::lock_guard<std::mutex> lk(g_mu);
+    return g_endingsTheme;
+}
+
+std::vector<CustomPresetItem> GetCustomPresets()
+{
+    std::lock_guard<std::mutex> lk(g_mu);
+    return g_customPresets;
+}
+
 std::vector<SpecialOpItem> GetSpecialOps()
 {
     std::lock_guard<std::mutex> lk(g_mu);
@@ -911,6 +1389,18 @@ std::vector<SnapshotItem> GetSnapshots()
 {
     std::lock_guard<std::mutex> lk(g_mu);
     return g_snapshots;
+}
+
+std::vector<ProfileSlotItem> GetProfileSlots()
+{
+    std::lock_guard<std::mutex> lk(g_mu);
+    return g_profileSlots;
+}
+
+int GetActiveModCount()
+{
+    std::lock_guard<std::mutex> lk(g_mu);
+    return g_activeModCount;
 }
 
 ToastNotice GetLastToast()

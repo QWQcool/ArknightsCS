@@ -16,6 +16,13 @@
     illustDataBase64: "",
     illustFiles: [],
     slots: [],
+    modOps: [],
+    selectedModOp: null,
+    activeMods: {},
+    activeModsRev: 0,
+    modLoaderEnabled: false,
+    modAbPacks: [],
+    replays: [],
   };
 
   const TRAINER_TOGGLES = [
@@ -130,6 +137,8 @@
         } else if (target === "slots-illusts") {
           loadSlots();
           loadIllustsState();
+        } else if (target === "mod-sandbox") {
+          loadModSandboxAll();
         }
       });
     });
@@ -1809,6 +1818,790 @@
   }
 
   // -------------------------------------------------------------------------
+  // Tab 9: Operator Mod Sandbox, Battle Replays, Rlv2 Topology & LAN Info
+  // -------------------------------------------------------------------------
+  const DEFAULT_OPMOD_PARAMS = {
+    hp_mult: 1,
+    atk_mult: 1,
+    def_mult: 1,
+    res_add: 0,
+    cost_delta: 0,
+    block_add: 0,
+    atk_speed_add: 0,
+    respawn_mult: 1,
+    sp_cost_mult: 1,
+    init_sp_add: 0,
+    note: "",
+  };
+
+  function stripScheme(raw) {
+    const s = String(raw == null ? "" : raw).trim();
+    const idx = s.indexOf("://");
+    return idx >= 0 ? s.slice(idx + 3) : s;
+  }
+
+  function safeNum(val, fallback) {
+    const n = Number(val);
+    return Number.isFinite(n) ? n : fallback;
+  }
+
+  function fmtNum(val, digits = 0) {
+    const n = Number(val);
+    if (!Number.isFinite(n)) return "--";
+    if (digits === 0) return String(Math.round(n));
+    return String(Number(n.toFixed(digits)));
+  }
+
+  function fmtOpStars(op) {
+    if (!op) return "";
+    const stars = Math.max(1, Math.min(6, normalizeStars(op)));
+    return `${stars}★`;
+  }
+
+  function extractBaseStats(op) {
+    const src = (op && (op.base_stats || op.base || op.vanilla_stats || op.stats || op)) || {};
+    const bat = safeNum(src.baseAttackTime ?? src.base_attack_time ?? src.attack_interval, 1.0);
+    return {
+      maxHp: safeNum(src.maxHp ?? src.max_hp, 0),
+      atk: safeNum(src.atk, 0),
+      def: safeNum(src.def, 0),
+      magicResistance: safeNum(src.magicResistance ?? src.magic_resistance ?? src.res, 0),
+      cost: safeNum(src.cost, 0),
+      blockCnt: safeNum(src.blockCnt ?? src.block_cnt ?? src.block, 0),
+      baseAttackTime: bat > 0 ? bat : 1.0,
+      respawnTime: safeNum(src.respawnTime ?? src.respawn_time ?? src.respawn, 70),
+    };
+  }
+
+  function extractSkills(op) {
+    const raw = (op && (op.skills || op.skill_list)) || [];
+    if (!Array.isArray(raw)) return [];
+    return raw.map((sk) => ({
+      skillId: sk.skillId || sk.skill_id || sk.id || "--",
+      name: sk.name || sk.skill_name || "--",
+      spCost: safeNum(sk.spCost ?? sk.sp_cost, 0),
+      initSp: safeNum(sk.initSp ?? sk.init_sp, 0),
+      duration: sk.duration ?? sk.dur ?? "--",
+    }));
+  }
+
+  function readModFormValues() {
+    return {
+      hp_mult: safeNum($("opmod-hp-mult").value, 1),
+      atk_mult: safeNum($("opmod-atk-mult").value, 1),
+      def_mult: safeNum($("opmod-def-mult").value, 1),
+      res_add: safeNum($("opmod-res-add").value, 0),
+      cost_delta: safeNum($("opmod-cost-delta").value, 0),
+      block_add: safeNum($("opmod-block-add").value, 0),
+      atk_speed_add: safeNum($("opmod-atk-speed-add").value, 0),
+      respawn_mult: safeNum($("opmod-respawn-mult").value, 1),
+      sp_cost_mult: safeNum($("opmod-sp-cost-mult").value, 1),
+      init_sp_add: safeNum($("opmod-init-sp-add").value, 0),
+      note: $("opmod-note").value.trim(),
+    };
+  }
+
+  function writeModFormValues(mod) {
+    const m = { ...DEFAULT_OPMOD_PARAMS, ...(mod || {}) };
+    $("opmod-hp-mult").value = m.hp_mult;
+    $("opmod-atk-mult").value = m.atk_mult;
+    $("opmod-def-mult").value = m.def_mult;
+    $("opmod-res-add").value = m.res_add;
+    $("opmod-cost-delta").value = m.cost_delta;
+    $("opmod-block-add").value = m.block_add;
+    $("opmod-atk-speed-add").value = m.atk_speed_add;
+    $("opmod-respawn-mult").value = m.respawn_mult;
+    $("opmod-sp-cost-mult").value = m.sp_cost_mult;
+    $("opmod-init-sp-add").value = m.init_sp_add;
+    $("opmod-note").value = m.note || "";
+  }
+
+  function computeModdedStats(base, mod) {
+    const aspd = Math.max(10, 100 + safeNum(mod.atk_speed_add, 0));
+    const effectiveAttackInterval = Number(((base.baseAttackTime * 100) / aspd).toFixed(3));
+    return {
+      maxHp: Math.max(1, Math.round(base.maxHp * Math.max(0.05, safeNum(mod.hp_mult, 1)))),
+      atk: Math.max(1, Math.round(base.atk * Math.max(0.05, safeNum(mod.atk_mult, 1)))),
+      def: Math.max(0, Math.round(base.def * Math.max(0, safeNum(mod.def_mult, 1)))),
+      magicResistance: Math.max(0, Number((base.magicResistance + safeNum(mod.res_add, 0)).toFixed(1))),
+      cost: Math.max(0, Math.round(base.cost + safeNum(mod.cost_delta, 0))),
+      blockCnt: Math.max(0, Math.round(base.blockCnt + safeNum(mod.block_add, 0))),
+      effectiveAttackInterval,
+      respawnTime: Math.max(0, Math.round(base.respawnTime * Math.max(0.05, safeNum(mod.respawn_mult, 1)))),
+    };
+  }
+
+  function renderModPreview() {
+    const op = state.selectedModOp;
+    const statsBody = $("opmod-stats-tbody");
+    const skillsBody = $("opmod-skills-tbody");
+    if (!op || !statsBody || !skillsBody) return;
+
+    const base = extractBaseStats(op);
+    const mod = readModFormValues();
+    const eff = computeModdedStats(base, mod);
+
+    const rows = [
+      { label: "最大生命 (maxHp)", v0: base.maxHp, v1: eff.maxHp, digits: 0, higherGood: true },
+      { label: "攻击力 (atk)", v0: base.atk, v1: eff.atk, digits: 0, higherGood: true },
+      { label: "防御力 (def)", v0: base.def, v1: eff.def, digits: 0, higherGood: true },
+      { label: "法术抗性 (magicResistance)", v0: base.magicResistance, v1: eff.magicResistance, digits: 1, higherGood: true },
+      { label: "部署费用 (cost)", v0: base.cost, v1: eff.cost, digits: 0, higherGood: false },
+      { label: "阻挡数 (blockCnt)", v0: base.blockCnt, v1: eff.blockCnt, digits: 0, higherGood: true },
+      {
+        label: "攻击间隔 (baseAttackTime / effectiveAttackInterval)",
+        v0: base.baseAttackTime,
+        v1: eff.effectiveAttackInterval,
+        digits: 3,
+        suffix: "s",
+        higherGood: false,
+      },
+      { label: "再部署时间 (respawnTime)", v0: base.respawnTime, v1: eff.respawnTime, digits: 0, suffix: "s", higherGood: false },
+    ];
+
+    statsBody.innerHTML = rows
+      .map((r) => {
+        const diff = Number((r.v1 - r.v0).toFixed(r.digits));
+        const suffix = r.suffix || "";
+        let cls = "opmod-same";
+        let diffText = "0";
+        if (diff !== 0) {
+          const isBetter = r.higherGood ? diff > 0 : diff < 0;
+          cls = isBetter ? "opmod-up" : "opmod-down";
+          diffText = `${diff > 0 ? "+" : ""}${fmtNum(diff, r.digits)}${suffix}`;
+        }
+        return `
+        <tr>
+          <td>${esc(r.label)}</td>
+          <td class="mono">${esc(fmtNum(r.v0, r.digits))}${suffix}</td>
+          <td class="mono ${cls}">${esc(fmtNum(r.v1, r.digits))}${suffix}</td>
+          <td class="mono ${cls}">${esc(diffText)}</td>
+        </tr>`;
+      })
+      .join("");
+
+    const skills = extractSkills(op);
+    if (!skills.length) {
+      skillsBody.innerHTML = '<tr><td colspan="5" class="empty-cell">该干员暂无技能数据</td></tr>';
+      return;
+    }
+
+    const spMult = Math.max(0.05, safeNum(mod.sp_cost_mult, 1));
+    const initAdd = safeNum(mod.init_sp_add, 0);
+    skillsBody.innerHTML = skills
+      .map((sk) => {
+        const effSpCost = sk.spCost > 0 ? Math.max(1, Math.round(sk.spCost * spMult)) : sk.spCost;
+        const effInitSp = Math.max(0, Math.round(sk.initSp + initAdd));
+        const costCls = effSpCost < sk.spCost ? "opmod-up" : effSpCost > sk.spCost ? "opmod-down" : "opmod-same";
+        const initCls = effInitSp > sk.initSp ? "opmod-up" : effInitSp < sk.initSp ? "opmod-down" : "opmod-same";
+        const costDisp = effSpCost !== sk.spCost ? `${sk.spCost} → <span class="${costCls}">${effSpCost}</span>` : `${sk.spCost}`;
+        const initDisp = effInitSp !== sk.initSp ? `${sk.initSp} → <span class="${initCls}">${effInitSp}</span>` : `${sk.initSp}`;
+        return `
+        <tr>
+          <td class="mono">${esc(sk.skillId)}</td>
+          <td>${esc(sk.name)}</td>
+          <td class="mono">${costDisp}</td>
+          <td class="mono">${initDisp}</td>
+          <td class="mono">${esc(sk.duration)}</td>
+        </tr>`;
+      })
+      .join("");
+  }
+
+  function selectModOperator(op) {
+    state.selectedModOp = op || null;
+    const head = $("opmod-selected-head");
+    const badge = $("opmod-selected-badge");
+    const empty = $("opmod-editor-empty");
+    const body = $("opmod-editor-body");
+    if (!op) {
+      head.innerHTML = '<h3 class="sub-title" style="margin:0;">干员面板编辑器</h3><span class="muted small-meta" style="margin:0;">未选中干员</span>';
+      badge.classList.add("hidden");
+      empty.classList.remove("hidden");
+      body.classList.add("hidden");
+      return;
+    }
+
+    const cid = op.char_id || op.charId || op.id || "";
+    const name = op.name || cid;
+    const activeMod = op.mod || state.activeMods[cid] || null;
+    head.innerHTML = `
+      <h3 class="sub-title" style="margin:0;">${esc(name)}</h3>
+      <span class="op-stars">${esc(fmtOpStars(op))}</span>
+      <span class="mono muted small-meta" style="margin:0;">${esc(cid)}</span>
+    `;
+    if (activeMod) {
+      badge.textContent = "已魔改";
+      badge.className = "tag tag-amber";
+    } else {
+      badge.textContent = "原版";
+      badge.className = "tag";
+    }
+    empty.classList.add("hidden");
+    body.classList.remove("hidden");
+    writeModFormValues(activeMod);
+    renderModPreview();
+    renderModOperatorList();
+  }
+
+  function renderModOperatorList() {
+    const list = $("opmod-op-list");
+    if (!list) return;
+    if (!state.modOps.length) {
+      list.innerHTML = '<div class="empty-cell">未检索到匹配干员</div>';
+      return;
+    }
+    const selId = state.selectedModOp ? (state.selectedModOp.char_id || state.selectedModOp.charId || state.selectedModOp.id) : "";
+    list.innerHTML = state.modOps
+      .map((op) => {
+        const cid = op.char_id || op.charId || op.id || "";
+        const name = op.name || cid;
+        const prof = op.profession_cn || op.profession || "";
+        const isModded = Boolean(op.mod || state.activeMods[cid]);
+        const isSel = cid && cid === selId;
+        return `
+        <div class="item-row opmod-op-row ${isSel ? "selected" : ""}" data-select-op="${esc(cid)}">
+          <div class="item-row-main">
+            <div class="item-title">
+              <span class="op-stars">${esc(fmtOpStars(op))}</span>
+              <span>${esc(name)}</span>
+              ${isModded ? '<span class="tag tag-amber">已魔改</span>' : ""}
+            </div>
+            <div class="item-sub mono">${esc(cid)}${prof ? ` · ${esc(prof)}` : ""}</div>
+          </div>
+          <button class="btn btn-ghost btn-sm" type="button">编辑</button>
+        </div>`;
+      })
+      .join("");
+
+    list.querySelectorAll("[data-select-op]").forEach((row) => {
+      row.addEventListener("click", () => {
+        const cid = row.dataset.selectOp;
+        const found = state.modOps.find((x) => (x.char_id || x.charId || x.id) === cid);
+        if (found) selectModOperator(found);
+      });
+    });
+  }
+
+  function normalizeModMap(raw) {
+    const map = {};
+    if (Array.isArray(raw)) {
+      raw.forEach((entry) => {
+        if (entry && typeof entry === "object") {
+          const cid = entry.char_id || entry.charId || entry.id;
+          if (cid) map[cid] = entry.mod && typeof entry.mod === "object" ? entry.mod : entry;
+        }
+      });
+    } else if (raw && typeof raw === "object") {
+      Object.entries(raw).forEach(([cid, val]) => {
+        if (cid && val && typeof val === "object") map[cid] = val;
+      });
+    }
+    return map;
+  }
+
+  function fmtModBadges(mod) {
+    if (!mod || typeof mod !== "object") return "";
+    const parts = [];
+    if (mod.hp_mult != null && Number(mod.hp_mult) !== 1) parts.push(`HP×${mod.hp_mult}`);
+    if (mod.atk_mult != null && Number(mod.atk_mult) !== 1) parts.push(`ATK×${mod.atk_mult}`);
+    if (mod.def_mult != null && Number(mod.def_mult) !== 1) parts.push(`DEF×${mod.def_mult}`);
+    if (mod.res_add) parts.push(`RES${Number(mod.res_add) > 0 ? "+" : ""}${mod.res_add}`);
+    if (mod.cost_delta) parts.push(`COST${Number(mod.cost_delta) > 0 ? "+" : ""}${mod.cost_delta}`);
+    if (mod.block_add) parts.push(`BLK${Number(mod.block_add) > 0 ? "+" : ""}${mod.block_add}`);
+    if (mod.atk_speed_add) parts.push(`ASPD${Number(mod.atk_speed_add) > 0 ? "+" : ""}${mod.atk_speed_add}`);
+    if (mod.respawn_mult != null && Number(mod.respawn_mult) !== 1) parts.push(`CD×${mod.respawn_mult}`);
+    if (mod.sp_cost_mult != null && Number(mod.sp_cost_mult) !== 1) parts.push(`SP×${mod.sp_cost_mult}`);
+    if (mod.init_sp_add) parts.push(`ISP${Number(mod.init_sp_add) > 0 ? "+" : ""}${mod.init_sp_add}`);
+    return parts.map((p) => `<span class="chip mono">${esc(p)}</span>`).join("");
+  }
+
+  async function searchModOperators(silent = false) {
+    const list = $("opmod-op-list");
+    if (!list) return;
+    const q = $("opmod-search-input") ? $("opmod-search-input").value.trim() : "";
+    try {
+      const data = await api(`/api/admin/mods/operators${qp({ q, limit: 40 })}`);
+      const ops = Array.isArray(data) ? data : (data.operators || data.items || data.data || []);
+      state.modOps = ops;
+      if (state.selectedModOp) {
+        const curId = state.selectedModOp.char_id || state.selectedModOp.charId || state.selectedModOp.id;
+        const refreshed = ops.find((x) => (x.char_id || x.charId || x.id) === curId);
+        if (refreshed) {
+          state.selectedModOp = refreshed;
+          writeModFormValues(refreshed.mod || state.activeMods[curId] || null);
+          renderModPreview();
+        }
+      }
+      renderModOperatorList();
+    } catch (e) {
+      list.innerHTML = `<div class="empty-cell">魔改干员接口暂不可用：${esc(e.message)}</div>`;
+      if (!silent) toast(`检索干员失败: ${e.message}`, "err");
+    }
+  }
+
+  async function loadActiveMods(silent = false) {
+    const list = $("opmod-active-list");
+    if (!list) return;
+    try {
+      const data = await api("/api/admin/mods/active");
+      const rawMods = data.mods || data.entries || data.operators || {};
+      const modMap = normalizeModMap(rawMods);
+      state.activeMods = modMap;
+
+      const entries = Object.entries(modMap);
+      const count = data.count ?? data.active_count ?? entries.length;
+      const rev = data.revision ?? data.rev ?? 0;
+      state.activeModsRev = rev;
+
+      const loaderOn = Boolean(data.loader_enabled ?? data.ab_loader_enabled ?? data.enabled ?? false);
+      state.modLoaderEnabled = loaderOn;
+      const packs = Array.isArray(data.ab_packs) ? data.ab_packs : [];
+      state.modAbPacks = packs;
+
+      $("opmod-active-cnt-tag").textContent = `${count} 项魔改`;
+      $("opmod-rev-tag").textContent = `REV ${rev}`;
+      $("opmod-active-summary").textContent = `${count} 项 · rev ${rev}`;
+      const loaderTag = $("opmod-loader-tag");
+      loaderTag.textContent = loaderOn ? "AB 加载器: ON" : "AB 加载器: OFF";
+      loaderTag.className = loaderOn ? "tag tag-emerald" : "tag";
+      $("opmod-loader-enabled").checked = loaderOn;
+
+      const packsEl = $("opmod-ab-packs");
+      if (!packs.length) {
+        packsEl.innerHTML = '<span class="muted small-meta" style="margin:0;">暂无 .dat 资源包</span>';
+      } else {
+        packsEl.innerHTML = packs
+          .map((pk) => {
+            if (typeof pk === "string") return `<span class="chip mono">${esc(pk)}</span>`;
+            const nm = pk.filename || pk.name || pk.id || "pack.dat";
+            const sz = pk.size ?? pk.size_bytes;
+            return `<span class="chip mono">${esc(nm)}${sz != null ? ` (${esc(fmtBytes(sz))})` : ""}</span>`;
+          })
+          .join("");
+      }
+
+      if (!entries.length) {
+        list.innerHTML = '<div class="empty-cell">当前没有已生效的干员魔改</div>';
+      } else {
+        list.innerHTML = entries
+          .map(([cid, mod]) => {
+            const name = mod.name || cid;
+            const note = mod.note ? `<div class="item-sub">${esc(mod.note)}</div>` : "";
+            return `
+            <div class="item-row">
+              <div class="item-row-main">
+                <div class="item-title">
+                  <span>${esc(name)}</span>
+                  <span class="mono muted">${esc(cid)}</span>
+                </div>
+                <div class="chip-list opmod-stat-chips">${fmtModBadges(mod) || '<span class="chip">自定义参数</span>'}</div>
+                ${note}
+              </div>
+              <div class="inline-group">
+                <button class="btn btn-cyan btn-sm" data-edit-mod="${esc(cid)}">编辑</button>
+                <button class="btn btn-rose btn-sm" data-del-mod="${esc(cid)}">还原</button>
+              </div>
+            </div>`;
+          })
+          .join("");
+
+        list.querySelectorAll("[data-edit-mod]").forEach((btn) => {
+          btn.addEventListener("click", async () => {
+            const cid = btn.dataset.editMod;
+            let op = state.modOps.find((x) => (x.char_id || x.charId || x.id) === cid);
+            if (!op) {
+              try {
+                const res = await api(`/api/admin/mods/operators${qp({ q: cid, limit: 10 })}`);
+                const ops = Array.isArray(res) ? res : (res.operators || res.items || res.data || []);
+                op = ops.find((x) => (x.char_id || x.charId || x.id) === cid) || ops[0];
+              } catch (e) {
+                toast(`加载干员 ${cid} 失败: ${e.message}`, "err");
+                return;
+              }
+            }
+            if (op) selectModOperator(op);
+          });
+        });
+
+        list.querySelectorAll("[data-del-mod]").forEach((btn) => {
+          btn.addEventListener("click", () => deleteOperatorMod(btn.dataset.delMod));
+        });
+      }
+
+      if (state.selectedModOp) {
+        const curId = state.selectedModOp.char_id || state.selectedModOp.charId || state.selectedModOp.id;
+        const badge = $("opmod-selected-badge");
+        if (state.activeMods[curId]) {
+          badge.textContent = "已魔改";
+          badge.className = "tag tag-amber";
+        } else {
+          badge.textContent = "原版";
+          badge.className = "tag";
+        }
+      }
+      renderModOperatorList();
+    } catch (e) {
+      list.innerHTML = `<div class="empty-cell">已生效魔改接口暂不可用：${esc(e.message)}</div>`;
+      if (!silent) toast(`读取魔改状态失败: ${e.message}`, "err");
+    }
+  }
+
+  async function saveOperatorMod(preset = null) {
+    const op = state.selectedModOp;
+    if (!op) {
+      toast("请先选择一名干员", "err");
+      return;
+    }
+    const cid = op.char_id || op.charId || op.id;
+    const payload = preset ? { char_id: cid, preset } : { char_id: cid, ...readModFormValues() };
+    try {
+      const res = await api("/api/admin/mods/operator", {
+        method: "POST",
+        body: payload,
+      });
+      const updatedMod = res.mod || (preset ? null : readModFormValues());
+      if (updatedMod) {
+        op.mod = updatedMod;
+        state.activeMods[cid] = updatedMod;
+        writeModFormValues(updatedMod);
+        renderModPreview();
+      }
+      toast(preset ? `已应用预设 ${preset} -> ${cid}` : `已保存干员魔改: ${cid}`, "ok");
+      await loadActiveMods(true);
+      await searchModOperators(true);
+    } catch (e) {
+      toast(`保存魔改失败: ${e.message}`, "err");
+    }
+  }
+
+  async function deleteOperatorMod(cid) {
+    if (!cid) return;
+    try {
+      await api(`/api/admin/mods/operator/${encodeURIComponent(cid)}`, {
+        method: "DELETE",
+      });
+      delete state.activeMods[cid];
+      const match = state.modOps.find((x) => (x.char_id || x.charId || x.id) === cid);
+      if (match) match.mod = null;
+      if (state.selectedModOp && (state.selectedModOp.char_id || state.selectedModOp.charId || state.selectedModOp.id) === cid) {
+        state.selectedModOp.mod = null;
+        writeModFormValues(null);
+        renderModPreview();
+      }
+      toast(`已还原干员: ${cid}`, "ok");
+      await loadActiveMods(true);
+    } catch (e) {
+      toast(`还原干员失败: ${e.message}`, "err");
+    }
+  }
+
+  async function resetAllMods() {
+    if (!window.confirm("确定要清空全部干员魔改吗？此操作无法撤销。")) return;
+    try {
+      await api("/api/admin/mods/reset-all", { method: "POST" });
+      state.activeMods = {};
+      state.modOps.forEach((op) => {
+        op.mod = null;
+      });
+      if (state.selectedModOp) {
+        state.selectedModOp.mod = null;
+        writeModFormValues(null);
+        renderModPreview();
+      }
+      toast("已清空全部干员魔改", "ok");
+      await loadActiveMods(true);
+    } catch (e) {
+      toast(`清空魔改失败: ${e.message}`, "err");
+    }
+  }
+
+  function exportModsJson() {
+    const out = { mods: state.activeMods || {} };
+    $("opmod-json-textarea").value = JSON.stringify(out, null, 2);
+    toast("已导出当前魔改 JSON 到文本框", "ok");
+  }
+
+  async function importModsJson() {
+    const raw = $("opmod-json-textarea").value.trim();
+    if (!raw) {
+      toast("请先在文本框中粘贴魔改 JSON", "err");
+      return;
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (e) {
+      toast(`JSON 解析失败: ${e.message}`, "err");
+      return;
+    }
+    const mods = parsed && typeof parsed === "object" && parsed.mods && typeof parsed.mods === "object"
+      ? parsed.mods
+      : parsed;
+    const replace = $("opmod-import-replace").checked;
+    try {
+      await api("/api/admin/mods/import", {
+        method: "POST",
+        body: { mods, replace },
+      });
+      toast("已导入魔改方案", "ok");
+      await loadActiveMods(true);
+      await searchModOperators(true);
+    } catch (e) {
+      toast(`导入魔改失败: ${e.message}`, "err");
+    }
+  }
+
+  async function toggleModLoader(enabled) {
+    try {
+      await api("/api/admin/mods/toggle-loader", {
+        method: "POST",
+        body: { enabled: Boolean(enabled) },
+      });
+      toast(`AB .dat Mod 加载器已${enabled ? "开启" : "关闭"}`, "ok");
+      await loadActiveMods(true);
+    } catch (e) {
+      $("opmod-loader-enabled").checked = !enabled;
+      toast(`切换加载器失败: ${e.message}`, "err");
+    }
+  }
+
+  async function loadReplays(silent = false) {
+    const tbody = $("replay-tbody");
+    if (!tbody) return;
+    try {
+      const data = await api(`/api/admin/replays${qp({ player_id: state.playerId })}`);
+      const list = Array.isArray(data) ? data : (data.replays || data.items || data.stages || []);
+      state.replays = list;
+      $("replay-cnt-tag").textContent = `${list.length} 条录像`;
+      if (!list.length) {
+        tbody.innerHTML = '<tr><td colspan="6" class="empty-cell">当前存档暂无战斗录像</td></tr>';
+        return;
+      }
+      tbody.innerHTML = list
+        .map((it) => {
+          const stageId = it.stage_id || it.stageId || "";
+          const code = it.code || "--";
+          const name = it.name || "--";
+          const sizeVal = it.size ?? it.size_bytes;
+          const upd = typeof it.updated_at === "number"
+            ? fmtTime(it.updated_at)
+            : typeof it.mtime === "number"
+              ? fmtTime(it.mtime)
+              : (it.updated_at || it.updated || "--");
+          return `
+          <tr>
+            <td class="mono">${esc(code)}</td>
+            <td>${esc(name)}</td>
+            <td class="mono">${esc(stageId)}</td>
+            <td class="mono">${esc(fmtBytes(sizeVal))}</td>
+            <td class="mono muted">${esc(upd)}</td>
+            <td>
+              <div class="inline-group">
+                <button class="btn btn-cyan btn-sm" data-export-replay="${esc(stageId)}">导出</button>
+                <button class="btn btn-rose btn-sm" data-del-replay="${esc(stageId)}">删除</button>
+              </div>
+            </td>
+          </tr>`;
+        })
+        .join("");
+
+      tbody.querySelectorAll("[data-export-replay]").forEach((btn) => {
+        btn.addEventListener("click", () => exportReplay(btn.dataset.exportReplay));
+      });
+      tbody.querySelectorAll("[data-del-replay]").forEach((btn) => {
+        btn.addEventListener("click", () => deleteReplay(btn.dataset.delReplay));
+      });
+    } catch (e) {
+      $("replay-cnt-tag").textContent = "--";
+      tbody.innerHTML = `<tr><td colspan="6" class="empty-cell">录像接口暂不可用：${esc(e.message)}</td></tr>`;
+      if (!silent) toast(`加载录像列表失败: ${e.message}`, "err");
+    }
+  }
+
+  async function exportReplay(stageId) {
+    if (!stageId) return;
+    try {
+      const data = await api(`/api/admin/replays/${encodeURIComponent(stageId)}${qp({ player_id: state.playerId })}`);
+      $("replay-stage-input").value = stageId;
+      const decoded = data && (data.decoded ?? data.replay ?? data.battle_replay ?? data.battleReplay ?? data);
+      $("replay-json-textarea").value = typeof decoded === "string"
+        ? decoded
+        : JSON.stringify(decoded, null, 2);
+      toast(`已导出录像: ${stageId}`, "ok");
+    } catch (e) {
+      toast(`导出录像失败: ${e.message}`, "err");
+    }
+  }
+
+  async function importReplay() {
+    const stageId = $("replay-stage-input").value.trim();
+    const raw = $("replay-json-textarea").value.trim();
+    if (!stageId) {
+      toast("请填写目标关卡 stage_id", "err");
+      return;
+    }
+    if (!raw) {
+      toast("请粘贴录像 JSON 或编码字符串", "err");
+      return;
+    }
+    let body = { player_id: state.playerId };
+    let parsed = null;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (_) {
+      parsed = null;
+    }
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      if (typeof parsed.battleReplay === "string") {
+        body.battle_replay = parsed.battleReplay;
+      } else if (parsed.decoded && typeof parsed.decoded === "object") {
+        body.replay = parsed.decoded;
+      } else {
+        body.replay = parsed;
+      }
+    } else {
+      body.battle_replay = raw;
+    }
+
+    try {
+      await api(`/api/admin/replays/${encodeURIComponent(stageId)}`, {
+        method: "POST",
+        body,
+      });
+      toast(`已导入代理录像: ${stageId}`, "ok");
+      await loadReplays(true);
+    } catch (e) {
+      toast(`导入录像失败: ${e.message}`, "err");
+    }
+  }
+
+  async function deleteReplay(stageId) {
+    if (!stageId) return;
+    if (!window.confirm(`确定删除关卡 ${stageId} 的代理录像吗？`)) return;
+    try {
+      await api(`/api/admin/replays/${encodeURIComponent(stageId)}${qp({ player_id: state.playerId })}`, {
+        method: "DELETE",
+      });
+      toast(`已删除录像: ${stageId}`, "ok");
+      await loadReplays(true);
+    } catch (e) {
+      toast(`删除录像失败: ${e.message}`, "err");
+    }
+  }
+
+  async function loadTopologyStatus(silent = false) {
+    const tbody = $("topo-tbody");
+    const noteBox = $("topo-note-box");
+    if (!tbody) return;
+    try {
+      const data = await api("/api/admin/rlv2/topology-status");
+      const rawThemes = data.themes || data.items || {};
+      const entries = Array.isArray(rawThemes)
+        ? rawThemes.map((t) => [t.theme || t.id || t.theme_id || "--", t])
+        : Object.entries(rawThemes);
+      $("topo-theme-cnt-tag").textContent = `${entries.length} 个主题`;
+      if (!entries.length) {
+        tbody.innerHTML = '<tr><td colspan="4" class="empty-cell">暂无肉鸽拓扑数据</td></tr>';
+      } else {
+        tbody.innerHTML = entries
+          .map(([tid, info]) => {
+            const obj = info && typeof info === "object" ? info : { zone_count: info };
+            const count = obj.zone_count ?? obj.zones ?? obj.count ?? "--";
+            const src = obj.source || obj.origin || "--";
+            const note = obj.note || obj.desc || "";
+            return `
+            <tr>
+              <td class="mono">${esc(obj.name ? `${obj.name} (${tid})` : tid)}</td>
+              <td class="mono">${esc(count)}</td>
+              <td><span class="tag">${esc(src)}</span></td>
+              <td class="muted">${esc(note || "--")}</td>
+            </tr>`;
+          })
+          .join("");
+      }
+      if (data.note) {
+        noteBox.textContent = data.note;
+        noteBox.classList.remove("hidden");
+      } else {
+        noteBox.classList.add("hidden");
+      }
+    } catch (e) {
+      $("topo-theme-cnt-tag").textContent = "--";
+      tbody.innerHTML = `<tr><td colspan="4" class="empty-cell">拓扑状态接口暂不可用：${esc(e.message)}</td></tr>`;
+      noteBox.classList.add("hidden");
+      if (!silent) toast(`加载拓扑状态失败: ${e.message}`, "err");
+    }
+  }
+
+  async function loadLanInfo(silent = false) {
+    const tag = $("lan-status-tag");
+    const ipList = $("lan-ip-list");
+    if (!tag || !ipList) return;
+    try {
+      const data = await api("/api/admin/network/lan-info");
+      const gameHost = stripScheme(data.game_host || "127.0.0.1");
+      const gamePort = data.game_port ?? "--";
+      const adminHost = stripScheme(data.admin_host || "127.0.0.1");
+      const adminPort = data.admin_port ?? "--";
+
+      $("lan-game-bind").textContent = `${gameHost}:${gamePort}`;
+      $("lan-admin-bind").textContent = `${adminHost}:${adminPort}`;
+
+      const lanEnabled = Boolean(
+        data.lan_enabled ??
+        data.is_lan_exposed ??
+        data.enabled ??
+        (gameHost === "0.0.0.0" || gameHost === "::")
+      );
+      tag.textContent = lanEnabled ? "LAN 已开启" : "仅本机监听";
+      tag.className = lanEnabled ? "tag tag-emerald" : "tag tag-amber";
+      $("lan-mode-val").textContent = lanEnabled ? "允许局域网接入" : "仅限本机访问";
+
+      const rawIps = data.lan_addresses || data.addresses || data.lan_ips || data.detected_ips || data.ips || [];
+      const addrs = (Array.isArray(rawIps) ? rawIps : [])
+        .map((it) => {
+          if (typeof it === "string") {
+            const clean = stripScheme(it);
+            return clean.includes(":") ? clean : `${clean}:${gamePort}`;
+          }
+          if (it && typeof it === "object") {
+            if (it.addr || it.address || it.endpoint) return stripScheme(it.addr || it.address || it.endpoint);
+            const ip = stripScheme(it.ip || it.host || "");
+            const port = it.port ?? gamePort;
+            return ip ? `${ip}:${port}` : "";
+          }
+          return "";
+        })
+        .filter(Boolean);
+
+      if (!addrs.length) {
+        ipList.innerHTML = '<span class="muted small-meta" style="margin:0;">未探测到可用局域网地址</span>';
+      } else {
+        ipList.innerHTML = addrs.map((a) => `<span class="lan-ip-chip">${esc(a)}</span>`).join("");
+      }
+    } catch (e) {
+      tag.textContent = "接口不可用";
+      tag.className = "tag tag-rose";
+      $("lan-game-bind").textContent = "--";
+      $("lan-admin-bind").textContent = "--";
+      $("lan-mode-val").textContent = "--";
+      ipList.innerHTML = `<span class="muted small-meta" style="margin:0;">网络信息接口暂不可用：${esc(e.message)}</span>`;
+      if (!silent) toast(`加载局域网信息失败: ${e.message}`, "err");
+    }
+  }
+
+  function loadModSandboxAll() {
+    Promise.allSettled([
+      loadActiveMods(true),
+      searchModOperators(true),
+      loadReplays(true),
+      loadTopologyStatus(true),
+      loadLanInfo(true),
+    ]);
+  }
+
+  // -------------------------------------------------------------------------
   // Event Binding & Bootstrap
   // -------------------------------------------------------------------------
   async function refreshAll() {
@@ -1831,6 +2624,9 @@
       }
       if ($("tab-slots-illusts").classList.contains("active")) {
         loadSlots();
+      }
+      if ($("tab-mod-sandbox").classList.contains("active")) {
+        loadReplays(true);
       }
       toast(`已切换至存档玩家: ${state.playerId}`, "ok");
     });
@@ -2037,6 +2833,65 @@
         `已绑定 ${targetId} -> ${filename} 并热重载`
       );
     });
+
+    // Tab 9: Operator Mod Sandbox, Battle Replays, Topology & LAN Info
+    $("btn-opmod-refresh").addEventListener("click", () => {
+      loadActiveMods(false);
+      searchModOperators(true);
+    });
+    $("btn-opmod-search").addEventListener("click", () => searchModOperators(false));
+    $("opmod-search-input").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") searchModOperators(false);
+    });
+    let opmodSearchTimer = null;
+    $("opmod-search-input").addEventListener("input", () => {
+      clearTimeout(opmodSearchTimer);
+      opmodSearchTimer = setTimeout(() => searchModOperators(true), 240);
+    });
+
+    [
+      "opmod-hp-mult",
+      "opmod-atk-mult",
+      "opmod-def-mult",
+      "opmod-res-add",
+      "opmod-cost-delta",
+      "opmod-block-add",
+      "opmod-atk-speed-add",
+      "opmod-respawn-mult",
+      "opmod-sp-cost-mult",
+      "opmod-init-sp-add",
+    ].forEach((id) => {
+      $(id).addEventListener("input", renderModPreview);
+    });
+
+    document.querySelectorAll("[data-opmod-preset]").forEach((btn) => {
+      btn.addEventListener("click", () => saveOperatorMod(btn.dataset.opmodPreset));
+    });
+    $("btn-opmod-save").addEventListener("click", () => saveOperatorMod(null));
+    $("btn-opmod-delete").addEventListener("click", () => {
+      if (!state.selectedModOp) {
+        toast("请先选择一名干员", "err");
+        return;
+      }
+      const cid = state.selectedModOp.char_id || state.selectedModOp.charId || state.selectedModOp.id;
+      deleteOperatorMod(cid);
+    });
+    $("btn-opmod-reset-all").addEventListener("click", resetAllMods);
+    $("btn-opmod-export").addEventListener("click", exportModsJson);
+    $("btn-opmod-import").addEventListener("click", importModsJson);
+    $("btn-opmod-clear-json").addEventListener("click", () => {
+      $("opmod-json-textarea").value = "";
+    });
+    $("opmod-loader-enabled").addEventListener("change", (e) => toggleModLoader(e.target.checked));
+
+    $("btn-replay-refresh").addEventListener("click", () => loadReplays(false));
+    $("btn-replay-import").addEventListener("click", importReplay);
+    $("btn-replay-clear").addEventListener("click", () => {
+      $("replay-json-textarea").value = "";
+    });
+
+    $("btn-topo-refresh").addEventListener("click", () => loadTopologyStatus(false));
+    $("btn-lan-refresh").addEventListener("click", () => loadLanInfo(false));
   }
 
   initTabs();

@@ -7,12 +7,12 @@ ArknightsCS/
 ├── ak-server/                         # 自主维护服务端（合并 OpenBachelorS + 六期肉鸽 + B 服兼容 + Admin/GM）
 │   ├── src/openbachelors/
 │   │   ├── bp/                        # 主业务蓝图、六期肉鸽 (bp_rlv2.py + r*.py)、B 服与支付路由
-│   │   ├── admin/                     # 隔离端口 :8444 肉鸽/结局/预设/抽卡模拟/生息演算/存档槽位/立绘工坊/状态同步
+│   │   ├── admin/                     # 隔离端口 :8444 肉鸽/结局/预设/抽卡/生息演算/槽位/立绘/干员魔改/录像/LAN
 │   │   └── admin_app.py               # 独立管理端 FastAPI 应用（严禁挂载到游戏端口 :8443）
-│   ├── web-gm/                        # 100% 离线暗黑工业风 8 页 Web GM 单页控制台（零 CDN）
+│   ├── web-gm/                        # 100% 离线暗黑工业风 9 页 Web GM 单页控制台（零 CDN）
 │   ├── conf/ & data/                  # 服务配置与非版权模板
 │   ├── res/excel/                     # (.gitignore) 版权数据表，通过 scripts/sync-gamedata.py 本地同步
-│   └── tests/                         # 六期肉鸽模拟测试 + 6 套无头 pytest 回归测试
+│   └── tests/                         # 六期肉鸽模拟测试 + 7 套无头 pytest 回归测试
 ├── ak-native/                         # 基于 il2cpp-mod-template 改造的方案 C 改良双 DLL（MIT / 开源 C++20）
 │   ├── src/bootstrap/                 # ak_bootstrap.dll：系统加载器壳、DX11 ImGui 1.91.0、exit_guard、Shadow Copy 热重载
 │   ├── src/mod/                       # ak_mod.dll：非阻塞 WinHTTP :8444 联动、原生立绘兜底/PNG 替换、6 页中文 ImGui、IL2CPP 工具箱
@@ -23,7 +23,9 @@ ArknightsCS/
 ├── docs/
 │   ├── special_operators_audit.md     # 30 名模式限定特殊干员（6★ Touch / 暴躁铁皮 / 暮落等）全量审计
 │   ├── gamedata_sync_and_analysis_methodology.md  # 数据同步、差异分析、官服追平 SOP 与存档导入指南
+│   ├── lan_and_android_guide.md       # MuMu 12 / 安卓局域网联机与 :8444 安全说明
 │   └── ak_native_extension_guide.md   # ak-native 双 DLL 架构、热重载与扩展指南
+├── .github/workflows/ci.yml           # 轻量 CI：离线单测/JS 零外链检查/PS AST + Zig 双 DLL 编译与 PE 校验
 ├── patches/                           # Frida 侧客户端包装与立绘兜底（仅 -Mode Frida 时启用）
 ├── client/                            # submodule -> pfyy/OpenBachelorC（保留作为 PC 本地代理启动基线）
 ├── scripts/
@@ -35,9 +37,10 @@ ArknightsCS/
 │   ├── build-native.ps1               # 一键编译 ak_bootstrap.dll + ak_mod.dll（支持 -Target Mod 增量重编）
 │   ├── start-server.ps1               # 启动游戏服 (:8443) + 隔离 Web GM (:8444)
 │   ├── setup-pc.ps1 / restore-pc.ps1  # 注入/还原 PC 客户端（支持 -Mode Both|Frida|Native 与 -ExePath / -DisableImgui）
-│   ├── launch-pc.ps1 / start-pc.ps1   # 智能一键启动器（自动发现游戏路径/UAC 提权/端口冲突回退/-CheckOnly）
+│   ├── launch-pc.ps1 / start-pc.ps1   # 智能一键启动器（自动发现游戏路径/UAC 提权/端口回退/-CheckOnly/-CheckSymbols）
+│   ├── setup-lan.ps1                  # 局域网联机配置开关（-Status / -Enable / -Disable / -ExposeAdmin）
 │   ├── start-client-pc.ps1            # 仅启动 PC 客户端（支持 -ServerHost / -ServerPort）
-│   ├── test-roguelike.ps1 / test-all.ps1  # 肉鸽回归与 M0-M3 全量自动化验收
+│   ├── test-roguelike.ps1 / test-all.ps1  # 肉鸽回归与全量验收（支持 -NativeSmoke 无头热重载冒烟）
 │   └── generate-placeholder-illust.py # 纯 Python 标准库生成 _placeholder.png
 ├── start-pc.bat / restore-pc.bat      # Windows 一键双击启动 / 还原原版客户端
 └── NOTICE.md                          # 上游作者授权声明与各开源组件许可证归属
@@ -63,12 +66,13 @@ ArknightsCS/
 - **全卡池抽卡模拟器 & 货币/关卡 GM**：覆盖 470 个历史/限定卡池（支持自定义 UP、软保底计数、可选写入仓库），支持一键解锁全关卡三星、无限抽卡与养成货币、可视化切换危机合约/保全派驻赛季。
 - **生息演算 GM & SL (`SANDBOX_V2/V3`)**：修改天数/AP/基地等级/探索模式、全材料建材 9999 + 全区域解锁，并配备独立生息演算 SL 快照保存/回滚。
 - **多存档槽位 & 可视化自定义立绘工坊**：一键保存/切换命名存档槽位（内置「全图鉴满练档」「肉鸽开荒体验档」原型，切换前自动备份）；浏览器直接上传 PNG、预览缩略图、绑定替换干员并自动向 `ak_mod.dll` 下发 `reload_illusts` 热重载。
+- **干员数值/技能魔改沙盒 & 战斗录像管理**：搜索全干员对比精二满级原版与魔改面板、4 套趣味预设（超大杯 3x / 0 费瞬发 / 99 阻挡 / 鬼畜高攻速）、方案 JSON 导入导出、AB `.dat` Mod 加载器开关；支持代理录像导出/导入/删除，并展示肉鸽拓扑状态与局域网 IP。
 - **30 名特殊干员一键入队**：按 `6★ 精英`（6★ Touch / Sharp / Pith / Stormeye / 郁金香 / Mechanist / Raidian / Misery）、`5★ 精英`、`高危 NPC`（暴躁铁皮 / 领主·Sharp / 盟约·辅助干员）、`预备干员` 分组，一键免费精二塞入当前肉鸽队。
 - **肉鸽 SL 存档快照**：随时命名保存/一键回滚 `rlv2.current` 快照，支持开启 `auto_sl` 在 `moveTo` / `moveAndBattleStart` 前自动滚动保留最近 15 份节点存档。
 
 ### 3. 原生 C++ 方案 C 改良双 DLL（`ak-native/`）
 - **`ak_bootstrap.dll` + `ak_mod.dll`**：由系统加载器随 `hgdownloadsdk.dll` 导入表启动（零手动映射限制、零外部 MinGW/GCC 动态运行库依赖），通过 Shadow Copy 副本加载支持游戏内 **`Ctrl+Shift+R` 秒级热重载 `ak_mod.dll`**。
-- **游戏内 6 页中文 ImGui 菜单（`Insert` 开关）**：总览与联动 / 肉鸽构筑 / 藏品与套装 / 特殊干员 & SL / 立绘替换 / 内置 IL2CPP 工具箱（类浏览器、对象检查、方法调用、字段监视、热键、Dumper）——全部通过后台非阻塞 WinHTTP 线程直连 `:8444`，绝不卡顿渲染线程。
+- **游戏内 6 页中文 ImGui 菜单（`Insert` 开关）**：总览与联动（含全关卡三星、无限货币、多存档槽位切换与干员魔改徽标）/ 肉鸽构筑（含隐藏结局一键锁定）/ 藏品与套装（含自定义藏品预设）/ 特殊干员 & SL / 立绘替换 / 内置 IL2CPP 工具箱——全部通过后台非阻塞 WinHTTP 线程直连 `:8444`，绝不卡顿渲染线程。
 - **原生立绘兜底与本地 PNG 替换**：当“暴躁铁皮”（`char_618_acrbot`）等特殊干员在客户端 AB 清单中缺失立绘时，自动回退至 **阿米娅**（`char_002_amiya` 精一/精二）防止换装页 `NullReferenceException` 卡死，并支持在 [assets/custom_illusts/](assets/custom_illusts/) 放入 `<illustId>.png` 或 `<charId>.png` 运行时替换贴图（内置 `1024×1024` 透明底 `_placeholder.png`，默认映射给 `illust_char_618_acrbot_2`）。
 - **Wave 2 纯原生网络重定向（去 Frida，`AK_ABI_VERSION=2`）**：`ak_bootstrap.dll` 内置 `Qt5Network.dll` + `libcurl.dll` 早期 inline detour，`ak_mod.dll` 内置 `UnityWebRequest.InternalSetUrl` 与证书校验旁路钩子；支持 `redirect_asset=0` 自动放行静态资源 CDN、`net_bypass_hosts` 自定义直连域名与 ACE/遥测域名默认豁免，使用 `-Mode Native` 时自动启用 `enable_net_redirect=1` 脱离 Frida。
 - **M4 局内 IL2CPP 战斗训练器**：与 `:8444` `TrainerState` 及游戏内 ImGui 面板双向联动，通过纯反射 IL2CPP detour 提供零费用/无限部署/全地形部署/零再部署冷却/无限技力与弹药/无敌/秒杀/伤害倍率/倍速/全图射程/对空/全图视野/自动开技能及 `kill_all_enemies`、`win_battle` 即时指令；内置战斗结束生命周期清理与局内快捷热键（**`F7`** 总开关 / **`F8`** 倍速轮换 / **`F9`** 清场秒杀 / **`F10`** 直接胜利）。
@@ -103,8 +107,8 @@ cd ArknightsCS
   ```powershell
   .\scripts\launch-pc.ps1
 
-  # 仅做环境/补丁/端口无侵入自检
-  .\scripts\launch-pc.ps1 -CheckOnly
+  # 仅做环境/补丁/端口无侵入自检（可叠加 -CheckSymbols 校验客户端符号）
+  .\scripts\launch-pc.ps1 -CheckOnly -CheckSymbols
 
   # 保持服务端窗口常驻 / 禁用游戏内 DX11 覆盖层
   .\scripts\launch-pc.ps1 -KeepServer -DisableImgui
@@ -142,8 +146,11 @@ ak-server\.venv\Scripts\python.exe scripts\verify-client-symbols.py
 # 仅增量重编 ak_mod.dll（配合游戏内 Ctrl+Shift+R 热重载）
 .\scripts\build-native.ps1 -Target Mod
 
-# 运行全量自动化验收（数据表校验 + 原生双 DLL 编译与 PE 校验 + 全部 6 套 pytest + 肉鸽模拟测试）
-.\scripts\test-all.ps1
+# 运行全量自动化验收（加 -NativeSmoke 附加无头 ABI v2 WinHTTP + 热重载冒烟测试）
+.\scripts\test-all.ps1 -NativeSmoke
+
+# 查看/切换局域网联机配置（供 MuMu 12 / 安卓设备连接）
+.\scripts\setup-lan.ps1 -Status
 ```
 
 ## 端口说明
@@ -153,4 +160,4 @@ ak-server\.venv\Scripts\python.exe scripts\verify-client-symbols.py
 | `ak-server` 游戏服 | `http://127.0.0.1:8443` | 主协议服务与 Swagger (`/docs`)，严格拒绝 `/api/admin/*` |
 | `ak-server` 管理端 / Web GM | `http://127.0.0.1:8444` | 隔离肉鸽构筑器、SL 快照、特殊干员入队、Web GM 与 `ak_mod.dll` 联动 |
 
-更多架构细节、数据同步方法论与扩展开发请查阅 [docs/gamedata_sync_and_analysis_methodology.md](docs/gamedata_sync_and_analysis_methodology.md)、[docs/ak_native_extension_guide.md](docs/ak_native_extension_guide.md) 与 [docs/special_operators_audit.md](docs/special_operators_audit.md)。
+更多架构细节、数据同步方法论、局域网联机与扩展开发请查阅 [docs/gamedata_sync_and_analysis_methodology.md](docs/gamedata_sync_and_analysis_methodology.md)、[docs/lan_and_android_guide.md](docs/lan_and_android_guide.md)、[docs/ak_native_extension_guide.md](docs/ak_native_extension_guide.md) 与 [docs/special_operators_audit.md](docs/special_operators_audit.md)。

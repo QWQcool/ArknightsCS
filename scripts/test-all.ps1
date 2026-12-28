@@ -1,18 +1,20 @@
 param(
     [switch]$AllRoguelike,
-    [switch]$CleanNative
+    [switch]$CleanNative,
+    [switch]$NativeSmoke
 )
 
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
 $ServerDir = Join-Path $Root "ak-server"
 $ServerPy = Join-Path $ServerDir ".venv\Scripts\python.exe"
+$TotalSteps = if ($NativeSmoke) { 5 } else { 4 }
 
-Write-Host "=== [1/4] Checking gamedata tables & versions ===" -ForegroundColor Cyan
+Write-Host "=== [1/$TotalSteps] Checking gamedata tables & versions ===" -ForegroundColor Cyan
 & $ServerPy (Join-Path $Root "scripts\sync-gamedata.py") --check
 if ($LASTEXITCODE -ne 0) { throw "sync-gamedata.py --check failed" }
 
-Write-Host "`n=== [2/4] Building & verifying ak-native Dual-DLL ===" -ForegroundColor Cyan
+Write-Host "`n=== [2/$TotalSteps] Building & verifying ak-native Dual-DLL ===" -ForegroundColor Cyan
 $buildArgs = @{}
 if ($CleanNative) { $buildArgs["Clean"] = $true }
 & (Join-Path $Root "scripts\build-native.ps1") @buildArgs
@@ -41,7 +43,7 @@ for path, required in [
 "@
 if ($LASTEXITCODE -ne 0) { throw "PE verification failed" }
 
-Write-Host "`n=== [3/4] Running all pytest suites (Admin / Save Importer / Gamedata Sync) ===" -ForegroundColor Cyan
+Write-Host "`n=== [3/$TotalSteps] Running all pytest suites (Admin / Save Importer / Gamedata Sync) ===" -ForegroundColor Cyan
 Push-Location $ServerDir
 try {
     & $ServerPy -m pytest tests -v
@@ -50,15 +52,120 @@ try {
     Pop-Location
 }
 
-Write-Host "`n=== [4/4] Running Roguelike simulation regression tests ===" -ForegroundColor Cyan
+Write-Host "`n=== [4/$TotalSteps] Running Roguelike simulation regression tests ===" -ForegroundColor Cyan
 $rlArgs = @{}
 if ($AllRoguelike) { $rlArgs["All"] = $true }
 & (Join-Path $Root "scripts\test-roguelike.ps1") @rlArgs
 if ($LASTEXITCODE -ne 0) { throw "test-roguelike.ps1 failed" }
 
-$lingering = Get-NetTCPConnection -LocalPort 8443,8444,31416 -State Listen -ErrorAction SilentlyContinue
+if ($NativeSmoke) {
+    Write-Host "`n=== [5/$TotalSteps] Native Dual-DLL headless smoke test (ABI v2 + hot reload) ===" -ForegroundColor Cyan
+    $smokePort = 18444
+    $smokeDir = Join-Path $env:TEMP ("akcs_native_smoke_" + [guid]::NewGuid().ToString("N"))
+    $adminProc = $null
+    try {
+        New-Item -ItemType Directory -Path $smokeDir -Force | Out-Null
+        $bootSrc = Join-Path $Root "ak-native\build\ak_bootstrap.dll"
+        $modSrc = Join-Path $Root "ak-native\build\ak_mod.dll"
+        Copy-Item -LiteralPath $bootSrc -Destination (Join-Path $smokeDir "ak_bootstrap.dll") -Force
+        $iniContent = @(
+            "[native]"
+            "enable_imgui=0"
+            "enable_net_redirect=0"
+            "enable_illust_fallback=0"
+            "enable_battle_trainer=1"
+            "admin_url=http://127.0.0.1:$smokePort"
+            "mod_dll_path=$modSrc"
+            "native_delay_ms=100"
+        ) -join "`r`n"
+        [System.IO.File]::WriteAllText((Join-Path $smokeDir "ak_native.ini"), $iniContent + "`r`n", (New-Object System.Text.UTF8Encoding($false)))
+
+        $adminProc = Start-Process -FilePath $ServerPy `
+            -ArgumentList @("-m", "uvicorn", "openbachelors.admin_app:app", "--host", "127.0.0.1", "--port", "$smokePort") `
+            -WorkingDirectory $ServerDir `
+            -PassThru -NoNewWindow
+
+        $ready = $false
+        $deadline = (Get-Date).AddSeconds(15)
+        while ((Get-Date) -lt $deadline) {
+            if ($adminProc.HasExited) {
+                throw "Smoke admin_app exited early (exit=$($adminProc.ExitCode))"
+            }
+            try {
+                $resp = Invoke-WebRequest -Uri "http://127.0.0.1:${smokePort}/api/admin/status" -UseBasicParsing -TimeoutSec 2
+                if ($resp.StatusCode -eq 200) {
+                    $ready = $true
+                    break
+                }
+            } catch {
+                Start-Sleep -Milliseconds 200
+            }
+        }
+        if (-not $ready) {
+            throw "Timed out waiting for smoke admin_app on 127.0.0.1:$smokePort"
+        }
+        Write-Host "[OK] Smoke admin_app ready on http://127.0.0.1:$smokePort" -ForegroundColor Green
+
+        & $ServerPy -c @"
+import ctypes
+import time
+from pathlib import Path
+
+smoke_dir = Path(r'$smokeDir')
+boot_path = smoke_dir / 'ak_bootstrap.dll'
+dll = ctypes.CDLL(str(boot_path))
+dll.AkBoot_GetAbiVersion.restype = ctypes.c_int
+dll._ak_bootstrap_init.restype = ctypes.c_int
+dll.AkBoot_IsLoaded.restype = ctypes.c_int
+dll.AkBoot_RequestReload.restype = None
+
+abi = dll.AkBoot_GetAbiVersion()
+assert abi == 2, f'Expected ABI v2, got {abi}'
+init_rc = dll._ak_bootstrap_init()
+assert init_rc == 2, f'Expected _ak_bootstrap_init() == 2, got {init_rc}'
+
+def wait_loaded(label: str, timeout: float = 5.0) -> None:
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if dll.AkBoot_IsLoaded() == 1:
+            return
+        time.sleep(0.05)
+    raise AssertionError(f'Timed out waiting for AkBoot_IsLoaded() == 1 ({label})')
+
+wait_loaded('initial')
+time.sleep(0.5)  # allow worker thread to finish initial ak_mod.dll load
+dll.AkBoot_RequestReload()
+wait_loaded('after reload')
+time.sleep(0.5)  # allow worker thread to process reload request
+
+log_path = smoke_dir / 'ak_native.log'
+log_text = log_path.read_text(encoding='utf-8', errors='replace') if log_path.exists() else ''
+print(f'[OK] Native smoke passed: abi={abi}, loaded=1, reload requested, log_bytes={len(log_text)}')
+"@
+        if ($LASTEXITCODE -ne 0) {
+            $logPath = Join-Path $smokeDir "ak_native.log"
+            if (Test-Path -LiteralPath $logPath) {
+                Write-Host "--- ak_native.log tail ---" -ForegroundColor DarkYellow
+                Get-Content -LiteralPath $logPath -Tail 30
+            }
+            throw "Native Dual-DLL smoke test failed"
+        }
+    } finally {
+        if ($adminProc -and -not $adminProc.HasExited) {
+            Stop-Process -Id $adminProc.Id -Force -ErrorAction SilentlyContinue
+            Wait-Process -Id $adminProc.Id -Timeout 5 -ErrorAction SilentlyContinue
+        }
+        if (Test-Path -LiteralPath $smokeDir) {
+            Start-Sleep -Milliseconds 200
+            Remove-Item -LiteralPath $smokeDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+$lingering = Get-NetTCPConnection -LocalPort 8443,8444,18444,31416 -State Listen -ErrorAction SilentlyContinue
 if ($lingering) {
-    throw "Lingering listeners found on ports 8443/8444/31416"
+    $ports = ($lingering | Select-Object -ExpandProperty LocalPort | Sort-Object -Unique) -join ","
+    throw "Lingering listeners found on ports $ports"
 }
 
 Write-Host "`n==> ALL AUTOMATED CHECKS PASSED!" -ForegroundColor Green

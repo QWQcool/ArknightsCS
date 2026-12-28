@@ -16,6 +16,7 @@ param(
     [switch]$SelfTestIllust,
     [switch]$KeepServer,
     [switch]$CheckOnly,
+    [switch]$CheckSymbols,
     [switch]$SkipSetupCheck
 )
 
@@ -534,6 +535,19 @@ $GameDir = Split-Path -Parent $DetectedExe
 $ClientType = Get-ClientType $DetectedExe
 Write-Host "[OK] 检测到游戏客户端 ($ClientType): $DetectedExe" -ForegroundColor Green
 Write-Host "     识别来源: $($exeInfo.Source)" -ForegroundColor DarkGray
+
+if ($CheckSymbols) {
+    $VerifySymbolsScript = Join-Path $Root "scripts\verify-client-symbols.py"
+    & $ServerPy $VerifySymbolsScript --exe $DetectedExe --quiet
+    if ($LASTEXITCODE -eq 0) {
+        Write-Host "[OK] 客户端符号哨兵校验通过" -ForegroundColor Green
+    } else {
+        Write-Host "[WARN] 客户端符号哨兵发现不匹配（请运行 python scripts\verify-client-symbols.py 查看详情）" -ForegroundColor Yellow
+        if ($CheckOnly) {
+            exit 1
+        }
+    }
+}
 
 # Step 4: Check PC DLL patch status according to Mode
 $dllNames = Get-FridaAndVictimNames

@@ -107,6 +107,30 @@ struct Rlv2Preset {
     std::vector<std::string> relic_names;
 };
 
+struct Rlv2EndingItem {
+    std::string id;
+    std::string name;
+    std::string desc;
+    int         trigger_relic_count = 0;
+};
+
+struct CustomPresetItem {
+    std::string              id;
+    std::string              name;
+    std::string              theme;
+    std::string              desc;
+    std::vector<std::string> relic_ids;
+};
+
+struct ProfileSlotItem {
+    std::string slot_id;
+    std::string name;
+    std::string kind;
+    std::string note;
+    int         char_count = 0;
+    int64_t     updated_at = 0;
+};
+
 struct RelicCatalogSnapshot {
     std::string                theme = "rogue_5";
     std::string                query;
@@ -171,6 +195,13 @@ void RefreshRlv2State(bool quiet = false);
 void MutateRlv2Property(const ak::json::Value &patch);
 void SearchRelics(const std::string &theme, const std::string &query);
 void RefreshPresets(const std::string &theme);
+void RefreshEndings(const std::string &theme);
+void LockEnding(const std::string &endingId, bool grantTriggerRelics);
+void RefreshCustomPresets(const std::string &theme);
+void SaveCustomPreset(const std::string &name, const std::string &theme,
+                      const std::vector<std::string> &relicIds);
+void ApplyCustomPreset(const std::string &presetId);
+void DeleteCustomPreset(const std::string &presetId);
 void MutateRelics(const ak::json::Value &req);
 void RefreshSpecialOps(bool quiet = false);
 void MutateTroop(const ak::json::Value &req);
@@ -179,19 +210,30 @@ void RefreshSnapshots(bool quiet = false);
 void SaveSnapshot(const std::string &name);
 void RestoreSnapshot(const std::string &snapId);
 void DeleteSnapshot(const std::string &snapId);
+void RefreshProfileSlots(bool quiet = false);
+void SaveProfileSlot(const std::string &name, const std::string &note);
+void ActivateProfileSlot(const std::string &slotId);
+void UnlockAllStages();
+void GrantUnlimitedCurrencies();
+void RefreshModSummary(bool quiet = true);
 void SyncTrainerState(bool quiet = false);
 void PushTrainerState(const ak::json::Value &patch);
 void AckCommands(const std::vector<std::string> &ids);
 
 // Thread-safe snapshot getters for ImGui
-ServerStatus               GetServerStatus();
-Rlv2State                  GetRlv2State();
-RelicCatalogSnapshot       GetRelicCatalog();
-std::vector<Rlv2Preset>    GetPresets();
-std::string                GetPresetsTheme();
-std::vector<SpecialOpItem> GetSpecialOps();
-std::vector<SnapshotItem>  GetSnapshots();
-ToastNotice                GetLastToast();
-void                       ClearToast();
+ServerStatus                  GetServerStatus();
+Rlv2State                     GetRlv2State();
+RelicCatalogSnapshot          GetRelicCatalog();
+std::vector<Rlv2Preset>       GetPresets();
+std::string                   GetPresetsTheme();
+std::vector<Rlv2EndingItem>   GetEndings();
+std::string                   GetEndingsTheme();
+std::vector<CustomPresetItem> GetCustomPresets();
+std::vector<SpecialOpItem>    GetSpecialOps();
+std::vector<SnapshotItem>     GetSnapshots();
+std::vector<ProfileSlotItem>  GetProfileSlots();
+int                           GetActiveModCount();
+ToastNotice                   GetLastToast();
+void                          ClearToast();
 
 } // namespace ak::gm_store

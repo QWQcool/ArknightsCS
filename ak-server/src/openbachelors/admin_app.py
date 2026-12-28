@@ -20,6 +20,7 @@ from fastapi.staticfiles import StaticFiles
 import uvicorn
 
 from .admin.gameplay_router import router as gameplay_router
+from .admin.mod_router import router as mod_router
 from .admin.router import router as admin_router
 from .admin.workshop_router import router as workshop_router
 from .const.filepath import CONFIG_JSON
@@ -61,6 +62,7 @@ app.add_middleware(
 app.include_router(admin_router)
 app.include_router(gameplay_router)
 app.include_router(workshop_router)
+app.include_router(mod_router)
 
 
 def _serve_web_gm_file(filename: str, media_type: str | None = None) -> FileResponse:

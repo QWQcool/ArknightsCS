@@ -789,6 +789,68 @@ html, body {
   cursor: not-allowed;
 }
 
+/* Tab 9: Operator Mod Sandbox, Replays, Topology & LAN */
+.opmod-main-grid { align-items: start; }
+.opmod-op-list { max-height: 580px; }
+.opmod-active-list { max-height: 280px; }
+.opmod-op-row {
+  cursor: pointer;
+  transition: border-color 0.15s, background 0.15s;
+}
+.opmod-op-row:hover { border-color: var(--cyan); background: #1d2a40; }
+.opmod-op-row.selected {
+  border-color: var(--amber);
+  background: var(--amber-dim);
+  box-shadow: inset 3px 0 0 var(--amber);
+}
+.opmod-editor-header {
+  margin-bottom: 10px;
+  padding-bottom: 8px;
+}
+.opmod-block { margin-top: 12px; }
+.opmod-block:first-child { margin-top: 0; }
+.opmod-block-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-dim);
+  margin-bottom: 6px;
+}
+.opmod-table-wrap { max-height: 230px; }
+.opmod-compare-table th, .opmod-compare-table td {
+  padding: 6px 8px;
+  font-size: 12px;
+}
+.opmod-up { color: var(--emerald); font-weight: 700; }
+.opmod-down { color: var(--rose); font-weight: 700; }
+.opmod-same { color: var(--text-dim); }
+.opmod-input-grid {
+  grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
+}
+.opmod-btn-violet {
+  background: #5b21b6;
+  border-color: var(--violet);
+  color: #fff;
+}
+.opmod-btn-violet:hover { background: #4c1d95; }
+.opmod-json-area {
+  resize: vertical;
+  font-size: 12px;
+  line-height: 1.45;
+}
+.opmod-packs-wrap { margin-top: 6px; }
+.opmod-stat-chips { margin-top: 5px; }
+.lan-val { font-size: 15px; word-break: break-all; }
+.lan-ip-list { gap: 8px; }
+.lan-ip-chip {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  padding: 4px 10px;
+  border-radius: 4px;
+  background: var(--bg-deep);
+  border: 1px solid var(--cyan);
+  color: var(--cyan);
+}
+
 @media (max-width: 980px) {
   .custom-preset-bar { grid-template-columns: 1fr; }
 }

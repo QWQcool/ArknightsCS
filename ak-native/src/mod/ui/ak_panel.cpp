@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <string>
 #include <vector>
 
@@ -34,25 +35,28 @@ namespace {
 char g_adminUrlBuf[256]   = {};
 bool g_adminUrlInit       = false;
 
-char g_faketimeBuf[64]    = "-1";
-char g_crisisBuf[64]      = {};
-char g_towerBuf[64]       = {};
-bool g_cfgInputsSynced    = false;
+char g_faketimeBuf[64]     = "-1";
+char g_crisisBuf[64]       = {};
+char g_towerBuf[64]        = {};
+bool g_cfgInputsSynced     = false;
+char g_slotNameBuf[128]    = {};
 
 // Tab 2: Roguelike property editor
-int  g_editGold           = 999;
-int  g_editHope           = 99;
-int  g_editShield         = 99;
-int  g_editHpCur          = 99;
-int  g_editHpMax          = 99;
-int  g_editCapacity       = 16;
-int  g_editGrade          = 15;
-bool g_rlv2EditSynced     = false;
+int  g_editGold            = 999;
+int  g_editHope            = 99;
+int  g_editShield          = 99;
+int  g_editHpCur           = 99;
+int  g_editHpMax           = 99;
+int  g_editCapacity        = 16;
+int  g_editGrade           = 15;
+bool g_rlv2EditSynced      = false;
+bool g_grantTriggerRelics  = true;
+std::string g_tab2LastEndingsTheme;
 
-int  g_ticketProfIdx      = 1; // WARRIOR
-bool g_ticketSp           = true;
-bool g_ticketFree         = true;
-bool g_ticketPushPending  = true;
+int  g_ticketProfIdx       = 1; // WARRIOR
+bool g_ticketSp            = true;
+bool g_ticketFree          = true;
+bool g_ticketPushPending   = true;
 
 // Tab 3: Relic catalog & theme
 const char *const kThemes[] = {
@@ -67,9 +71,11 @@ const char *const kThemeLabels[] = {
     "rogue_6 主题 6"
 };
 constexpr int kThemeCount = (int)(sizeof(kThemes) / sizeof(kThemes[0]));
-int  g_selectedThemeIdx   = 4; // rogue_5
-bool g_themeAutoSynced    = false;
-char g_relicQueryBuf[128] = {};
+int  g_selectedThemeIdx     = 4; // rogue_5
+bool g_themeAutoSynced      = false;
+char g_relicQueryBuf[128]   = {};
+char g_customPresetBuf[128] = {};
+std::string g_tab3LastCustomPresetsTheme;
 
 // Tab 4: Special Ops & SL Snapshots
 int  g_specGroupFilter    = 0; // 0=all, 1=elite_6star, 2=elite_5star, 3=special_npc, 4=reserve
@@ -181,6 +187,13 @@ void DrawOverviewTab()
     ImGui::Text("Admin :%d: %s",
                 srv.admin_port,
                 srv.connected ? "已连接" : (httpSt.busy ? "连接中..." : "离线"));
+    {
+        int modCount = ak::gm_store::GetActiveModCount();
+        ImGui::SameLine(0, 18);
+        ui::Dot(modCount > 0 ? ui::kAccent : ui::kDim);
+        ImGui::SameLine(0, 6);
+        ImGui::TextColored(modCount > 0 ? ui::kAccent : ui::kDim, "干员魔改: %d 项", modCount);
+    }
 
     if (ui::Primary("热重载 ak_mod.dll (Ctrl+Shift+R)"))
     {
@@ -195,6 +208,12 @@ void DrawOverviewTab()
         ak::gm_store::SyncTrainerState(false);
         ak::gm_store::RefreshSpecialOps(false);
     }
+    ImGui::SameLine();
+    if (ui::Secondary("全关卡三星解锁"))
+        ak::gm_store::UnlockAllStages();
+    ImGui::SameLine();
+    if (ui::Secondary("无限抽卡/养成货币"))
+        ak::gm_store::GrantUnlimitedCurrencies();
 
     ImGui::Separator();
 
@@ -338,6 +357,107 @@ void DrawOverviewTab()
                        (unsigned long long)netSt.bypassed_count);
     if (!netSt.last_rewritten_url.empty())
         ImGui::TextDisabled("最近重定向: %s", netSt.last_rewritten_url.c_str());
+
+    ImGui::Separator();
+    {
+        auto slots = ak::gm_store::GetProfileSlots();
+        char slotHdr[96];
+        _snprintf_s(slotHdr, sizeof(slotHdr), _TRUNCATE,
+                    "多存档槽位快速切换 (%d)##profile_slots", (int)slots.size());
+        if (ImGui::CollapsingHeader(slotHdr))
+        {
+            ImGui::SetNextItemWidth(220.0f);
+            ImGui::InputTextWithHint("##slot_name", "新槽位名称（必填）",
+                                     g_slotNameBuf, sizeof(g_slotNameBuf));
+            ImGui::SameLine();
+            if (ui::Primary("保存当前槽位"))
+            {
+                std::string name(g_slotNameBuf);
+                ak::gm_store::SaveProfileSlot(name, "");
+                if (!name.empty())
+                    g_slotNameBuf[0] = '\0';
+            }
+            ImGui::SameLine();
+            if (ui::Secondary("刷新##slots"))
+                ak::gm_store::RefreshProfileSlots(false);
+
+            if (slots.empty())
+            {
+                ImGui::TextDisabled("(暂无存档槽位，可先保存当前槽位)");
+            }
+            else
+            {
+                float tblH = std::min(155.0f, 34.0f + 30.0f * (float)slots.size());
+                if (ImGui::BeginTable("##profile_slots_tbl", 5,
+                                      ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV |
+                                      ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingStretchProp,
+                                      ImVec2(0, tblH)))
+                {
+                    ImGui::TableSetupScrollFreeze(0, 1);
+                    ImGui::TableSetupColumn("名称", ImGuiTableColumnFlags_WidthStretch, 1.8f);
+                    ImGui::TableSetupColumn("类型", ImGuiTableColumnFlags_WidthFixed, 70.0f);
+                    ImGui::TableSetupColumn("干员", ImGuiTableColumnFlags_WidthFixed, 54.0f);
+                    ImGui::TableSetupColumn("更新时间", ImGuiTableColumnFlags_WidthFixed, 124.0f);
+                    ImGui::TableSetupColumn("操作", ImGuiTableColumnFlags_WidthFixed, 126.0f);
+                    ImGui::TableHeadersRow();
+
+                    for (int i = 0; i < (int)slots.size(); ++i)
+                    {
+                        const auto &s = slots[i];
+                        ImGui::TableNextRow();
+                        ImGui::PushID(30000 + i);
+
+                        ImGui::TableSetColumnIndex(0);
+                        ImGui::TextUnformatted(s.name.c_str());
+                        if (ImGui::IsItemHovered())
+                        {
+                            ImGui::BeginTooltip();
+                            ImGui::TextColored(ui::kAccent, "%s", s.name.c_str());
+                            ImGui::TextDisabled("ID: %s", s.slot_id.c_str());
+                            if (!s.note.empty())
+                                ImGui::TextWrapped("%s", s.note.c_str());
+                            ImGui::EndTooltip();
+                        }
+
+                        ImGui::TableSetColumnIndex(1);
+                        ImGui::TextColored(s.kind == "preset" ? ui::kAccent : ui::kDim,
+                                           "%s", s.kind.c_str());
+
+                        ImGui::TableSetColumnIndex(2);
+                        ImGui::Text("%d人", s.char_count);
+
+                        ImGui::TableSetColumnIndex(3);
+                        if (s.updated_at > 0)
+                        {
+                            std::time_t ts = (std::time_t)s.updated_at;
+                            std::tm tmv = {};
+                            if (localtime_s(&tmv, &ts) == 0)
+                            {
+                                char tbuf[32];
+                                std::strftime(tbuf, sizeof(tbuf), "%Y-%m-%d %H:%M", &tmv);
+                                ImGui::TextUnformatted(tbuf);
+                            }
+                            else
+                            {
+                                ImGui::Text("%lld", (long long)s.updated_at);
+                            }
+                        }
+                        else
+                        {
+                            ImGui::TextDisabled("-");
+                        }
+
+                        ImGui::TableSetColumnIndex(4);
+                        if (ui::Primary("切换(自动备份)"))
+                            ak::gm_store::ActivateProfileSlot(s.slot_id);
+
+                        ImGui::PopID();
+                    }
+                    ImGui::EndTable();
+                }
+            }
+        }
+    }
 }
 
 // ============================================================================
@@ -369,6 +489,7 @@ void DrawRlv2BuilderTab()
     if (ui::Secondary("刷新肉鸽状态"))
     {
         g_rlv2EditSynced = false;
+        g_tab2LastEndingsTheme.clear();
         ak::gm_store::RefreshRlv2State(false);
     }
     if (st.active)
@@ -579,6 +700,87 @@ void DrawRlv2BuilderTab()
 
     ImGui::Separator();
 
+    // Hidden Ending Locker (collapsible)
+    if (!st.theme.empty() && st.theme != g_tab2LastEndingsTheme)
+    {
+        g_tab2LastEndingsTheme = st.theme;
+        if (ak::gm_store::GetEndingsTheme() != st.theme || ak::gm_store::GetEndings().empty())
+            ak::gm_store::RefreshEndings(st.theme);
+    }
+    {
+        auto endings = ak::gm_store::GetEndings();
+        char endHdr[96];
+        _snprintf_s(endHdr, sizeof(endHdr), _TRUNCATE,
+                    "隐藏结局一键锁定 (%d)##rlv2_endings", (int)endings.size());
+        if (ImGui::CollapsingHeader(endHdr))
+        {
+            ImGui::Checkbox("同时注入前置藏品", &g_grantTriggerRelics);
+            ImGui::SameLine();
+            if (ui::Secondary("刷新结局##endings"))
+                ak::gm_store::RefreshEndings(st.theme);
+
+            if (endings.empty())
+            {
+                ImGui::TextDisabled("正在加载 %s 结局列表...", st.theme.c_str());
+            }
+            else
+            {
+                float endH = std::min(165.0f, 34.0f + 30.0f * (float)endings.size());
+                if (ImGui::BeginTable("##rlv2_endings_tbl", 4,
+                                      ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV |
+                                      ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingStretchProp,
+                                      ImVec2(0, endH)))
+                {
+                    ImGui::TableSetupScrollFreeze(0, 1);
+                    ImGui::TableSetupColumn("结局", ImGuiTableColumnFlags_WidthStretch, 1.2f);
+                    ImGui::TableSetupColumn("描述", ImGuiTableColumnFlags_WidthStretch, 2.2f);
+                    ImGui::TableSetupColumn("前置藏品", ImGuiTableColumnFlags_WidthFixed, 68.0f);
+                    ImGui::TableSetupColumn("操作", ImGuiTableColumnFlags_WidthFixed, 96.0f);
+                    ImGui::TableHeadersRow();
+
+                    for (int i = 0; i < (int)endings.size(); ++i)
+                    {
+                        const auto &en = endings[i];
+                        ImGui::TableNextRow();
+                        ImGui::PushID(40000 + i);
+
+                        ImGui::TableSetColumnIndex(0);
+                        ImGui::TextUnformatted(en.name.c_str());
+                        if (ImGui::IsItemHovered())
+                        {
+                            ImGui::BeginTooltip();
+                            ImGui::PushTextWrapPos(360.0f);
+                            ImGui::TextColored(ui::kAccent, "%s", en.name.c_str());
+                            ImGui::TextDisabled("ID: %s", en.id.c_str());
+                            if (!en.desc.empty())
+                                ImGui::TextWrapped("%s", en.desc.c_str());
+                            ImGui::PopTextWrapPos();
+                            ImGui::EndTooltip();
+                        }
+
+                        ImGui::TableSetColumnIndex(1);
+                        ImGui::TextUnformatted(en.desc.c_str());
+
+                        ImGui::TableSetColumnIndex(2);
+                        if (en.trigger_relic_count > 0)
+                            ImGui::TextColored(ui::kWarn, "%d 件", en.trigger_relic_count);
+                        else
+                            ImGui::TextDisabled("默认/无");
+
+                        ImGui::TableSetColumnIndex(3);
+                        if (ui::Primary("锁定此结局"))
+                            ak::gm_store::LockEnding(en.id, g_grantTriggerRelics);
+
+                        ImGui::PopID();
+                    }
+                    ImGui::EndTable();
+                }
+            }
+        }
+    }
+
+    ImGui::Separator();
+
     // Current run troop list
     ImGui::Text("当前局内队伍 (%d 人)", (int)st.troop_chars.size());
     if (ImGui::BeginTable("##rlv2_troop", 5,
@@ -648,19 +850,27 @@ void DrawRelicsTab()
     }
 
     const std::string curTheme = kThemes[g_selectedThemeIdx];
+    if (curTheme != g_tab3LastCustomPresetsTheme)
+    {
+        g_tab3LastCustomPresetsTheme = curTheme;
+        ak::gm_store::RefreshCustomPresets(curTheme);
+    }
 
     // Theme selector
     ImGui::SetNextItemWidth(220.0f);
     if (ImGui::Combo("主题目录", &g_selectedThemeIdx, kThemeLabels, kThemeCount))
     {
         std::string th = kThemes[g_selectedThemeIdx];
+        g_tab3LastCustomPresetsTheme = th;
         ak::gm_store::RefreshPresets(th);
+        ak::gm_store::RefreshCustomPresets(th);
         ak::gm_store::SearchRelics(th, g_relicQueryBuf);
     }
     ImGui::SameLine();
     if (ui::Secondary("刷新套装与藏品"))
     {
         ak::gm_store::RefreshPresets(curTheme);
+        ak::gm_store::RefreshCustomPresets(curTheme);
         ak::gm_store::SearchRelics(curTheme, g_relicQueryBuf);
         ak::gm_store::RefreshRlv2State(true);
     }
@@ -705,6 +915,95 @@ void DrawRelicsTab()
                 ImGui::EndTooltip();
             }
             ImGui::PopID();
+        }
+    }
+
+    // Custom relic presets (collapsible)
+    {
+        auto customPresets = ak::gm_store::GetCustomPresets();
+        char cpHdr[96];
+        _snprintf_s(cpHdr, sizeof(cpHdr), _TRUNCATE,
+                    "我的自定义藏品预设 (%d)##custom_presets", (int)customPresets.size());
+        if (ImGui::CollapsingHeader(cpHdr))
+        {
+            ImGui::SetNextItemWidth(230.0f);
+            ImGui::InputTextWithHint("##cp_name", "输入预设名称",
+                                     g_customPresetBuf, sizeof(g_customPresetBuf));
+            ImGui::SameLine();
+            if (ui::Primary("存当前藏品为预设"))
+            {
+                std::vector<std::string> rids;
+                rids.reserve(st.relics.size());
+                for (const auto &rel : st.relics)
+                {
+                    if (!rel.id.empty() &&
+                        std::find(rids.begin(), rids.end(), rel.id) == rids.end())
+                    {
+                        rids.push_back(rel.id);
+                    }
+                }
+                std::string name(g_customPresetBuf);
+                ak::gm_store::SaveCustomPreset(name, curTheme, rids);
+                if (!name.empty() && !rids.empty())
+                    g_customPresetBuf[0] = '\0';
+            }
+            ImGui::SameLine();
+            if (ui::Secondary("刷新##cp"))
+                ak::gm_store::RefreshCustomPresets(curTheme);
+            ImGui::SameLine();
+            ImGui::TextDisabled("当前局藏品: %d 件", (int)st.relics.size());
+
+            if (customPresets.empty())
+            {
+                ImGui::TextDisabled("(暂无 %s 的自定义藏品预设)", curTheme.c_str());
+            }
+            else
+            {
+                float cpH = std::min(150.0f, 34.0f + 30.0f * (float)customPresets.size());
+                if (ImGui::BeginTable("##custom_presets_tbl", 3,
+                                      ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV |
+                                      ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingStretchProp,
+                                      ImVec2(0, cpH)))
+                {
+                    ImGui::TableSetupScrollFreeze(0, 1);
+                    ImGui::TableSetupColumn("预设名称", ImGuiTableColumnFlags_WidthStretch, 2.0f);
+                    ImGui::TableSetupColumn("藏品数", ImGuiTableColumnFlags_WidthFixed, 62.0f);
+                    ImGui::TableSetupColumn("操作", ImGuiTableColumnFlags_WidthFixed, 108.0f);
+                    ImGui::TableHeadersRow();
+
+                    for (int i = 0; i < (int)customPresets.size(); ++i)
+                    {
+                        const auto &cp = customPresets[i];
+                        ImGui::TableNextRow();
+                        ImGui::PushID(50000 + i);
+
+                        ImGui::TableSetColumnIndex(0);
+                        ImGui::TextUnformatted(cp.name.c_str());
+                        if (ImGui::IsItemHovered())
+                        {
+                            ImGui::BeginTooltip();
+                            ImGui::TextColored(ui::kAccent, "%s", cp.name.c_str());
+                            ImGui::TextDisabled("ID: %s | 主题: %s", cp.id.c_str(), cp.theme.c_str());
+                            if (!cp.desc.empty())
+                                ImGui::TextWrapped("%s", cp.desc.c_str());
+                            ImGui::EndTooltip();
+                        }
+
+                        ImGui::TableSetColumnIndex(1);
+                        ImGui::Text("%d 件", (int)cp.relic_ids.size());
+
+                        ImGui::TableSetColumnIndex(2);
+                        if (ui::Primary("应用"))
+                            ak::gm_store::ApplyCustomPreset(cp.id);
+                        ImGui::SameLine();
+                        if (ui::Secondary("删除"))
+                            ak::gm_store::DeleteCustomPreset(cp.id);
+
+                        ImGui::PopID();
+                    }
+                    ImGui::EndTable();
+                }
+            }
         }
     }
 

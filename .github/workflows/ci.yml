@@ -1,0 +1,124 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  offline-checks:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install Python test dependencies
+        run: python -m pip install --upgrade pip pytest lief
+
+      - name: Syntax-check Web GM JavaScript
+        run: node --check ak-server/web-gm/app.js
+
+      - name: Verify Web GM has zero external HTTP(S) URLs
+        shell: pwsh
+        run: |
+          $files = @(
+            "ak-server/web-gm/index.html",
+            "ak-server/web-gm/style.css",
+            "ak-server/web-gm/app.js"
+          )
+          $hits = Select-String -Path $files -Pattern "https?://"
+          if ($hits) {
+            Write-Host "Unexpected external URL(s) found in ak-server/web-gm:" -ForegroundColor Red
+            $hits | ForEach-Object { Write-Host "  $($_.Path):$($_.LineNumber): $($_.Line.Trim())" }
+            exit 1
+          }
+          Write-Host "[OK] Zero https?:// references in ak-server/web-gm"
+
+      - name: Run copyright-table-free unit tests
+        run: pytest ak-server/tests/test_verify_client_symbols.py ak-server/tests/test_sync_gamedata.py -v
+
+      - name: Parse PowerShell AST for scripts and native build
+        shell: pwsh
+        run: |
+          $targets = @(Get-ChildItem -Path "scripts" -Filter "*.ps1" -File | Select-Object -ExpandProperty FullName)
+          $targets += (Resolve-Path "ak-native/build.ps1").Path
+          $failed = 0
+          foreach ($file in $targets) {
+            $tokens = $null
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($file, [ref]$tokens, [ref]$errors)
+            if ($errors -and $errors.Count -gt 0) {
+              $failed++
+              Write-Host "[FAIL] $file" -ForegroundColor Red
+              foreach ($err in $errors) {
+                Write-Host "  Line $($err.Extent.StartLineNumber): $($err.Message)" -ForegroundColor Red
+              }
+            } else {
+              Write-Host "[OK] $file"
+            }
+          }
+          if ($failed -gt 0) { exit 1 }
+
+  native-build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install lief
+        run: python -m pip install --upgrade pip lief
+
+      - name: Cache portable Zig toolchain
+        uses: actions/cache@v4
+        with:
+          path: tools
+          key: zig-toolchain-${{ runner.os }}-${{ hashFiles('scripts/setup-toolchain.ps1') }}
+
+      - name: Ensure portable toolchain
+        shell: pwsh
+        run: .\scripts\setup-toolchain.ps1
+
+      - name: Build ak-native Dual-DLL (clean)
+        shell: pwsh
+        run: .\scripts\build-native.ps1 -Clean
+
+      - name: Verify PE architecture, exports, and runtime imports
+        shell: pwsh
+        run: |
+          python -c @"
+          from pathlib import Path
+          import lief
+
+          boot = Path(r'ak-native\build\ak_bootstrap.dll')
+          mod = Path(r'ak-native\build\ak_mod.dll')
+          for path, required in [
+              (boot, {'_ak_bootstrap_init', 'AkBoot_RequestReload', 'AkBoot_IsLoaded', 'AkBoot_GetAbiVersion'}),
+              (mod, {'AkMod_Init', 'AkMod_Tick', 'AkMod_OnGameThread', 'AkMod_DrawTabs', 'AkMod_Shutdown'}),
+          ]:
+              pe = lief.PE.parse(path)
+              assert pe is not None, f'Failed to parse {path}'
+              assert str(pe.header.machine).endswith('AMD64'), f'Unexpected arch: {pe.header.machine}'
+              exports = {e.name for e in pe.exported_functions}
+              missing = required - exports
+              assert not missing, f'{path.name} missing exports: {missing}'
+              imports = sorted({i.name.lower() for i in pe.imports})
+              bad = [x for x in imports if any(k in x for k in ('libstdc++', 'libgcc', 'winpthread', 'd3dcompiler'))]
+              assert not bad, f'{path.name} has unexpected dynamic runtime deps: {bad}'
+              print(f'[OK] {path.name}: {path.stat().st_size/1024:.1f} KB, exports={sorted(exports)}, imports={imports}')
+          "@

@@ -45,6 +45,7 @@
       <button class="tab" data-tab="trainer">局内战斗修改器 &amp; 存档</button>
       <button class="tab" data-tab="gacha-sandbox">抽卡 &amp; 生息演算</button>
       <button class="tab" data-tab="slots-illusts">存档槽位 &amp; 立绘工坊</button>
+      <button class="tab" data-tab="mod-sandbox">干员魔改 &amp; 录像</button>
     </nav>
 
     <main class="content">
@@ -829,6 +830,315 @@
             <h3 class="sub-title">PNG 图库</h3>
             <div class="illust-gallery" id="illust-gallery-grid">
               <div class="empty-cell" style="grid-column:1 / -1;">暂无自定义立绘文件</div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 9: Operator Mod Sandbox, Battle Replays, Rlv2 Topology & LAN Info -->
+      <section class="tab-panel" id="tab-mod-sandbox">
+        <div class="card">
+          <div class="card-header">
+            <div class="inline-group">
+              <h2>干员数值 / 技能魔改沙盒</h2>
+              <span class="tag tag-amber mono" id="opmod-active-cnt-tag">0 项魔改</span>
+              <span class="tag mono" id="opmod-rev-tag">REV 0</span>
+              <span class="tag" id="opmod-loader-tag">AB 加载器: --</span>
+            </div>
+            <button class="btn btn-ghost btn-sm" id="btn-opmod-refresh">刷新魔改状态</button>
+          </div>
+
+          <div class="grid-2-wide opmod-main-grid">
+            <div class="sub-panel opmod-picker-panel">
+              <h3 class="sub-title">干员检索（最多 40 条）</h3>
+              <div class="search-bar">
+                <input type="text" id="opmod-search-input" class="input" placeholder="输入中文名或 char_id（如 史尔特尔 / char_350_surtr）" />
+                <button class="btn btn-cyan btn-sm" id="btn-opmod-search">搜索</button>
+              </div>
+              <div class="catalog-list opmod-op-list" id="opmod-op-list">
+                <div class="empty-cell">输入关键词或点击搜索浏览干员</div>
+              </div>
+            </div>
+
+            <div class="sub-panel opmod-editor-panel">
+              <div class="card-header opmod-editor-header">
+                <div class="inline-group" id="opmod-selected-head">
+                  <h3 class="sub-title" style="margin:0;">干员面板编辑器</h3>
+                  <span class="muted small-meta" style="margin:0;">未选中干员</span>
+                </div>
+                <span class="tag hidden" id="opmod-selected-badge">已魔改</span>
+              </div>
+
+              <div id="opmod-editor-empty" class="empty-cell">
+                请从左侧选择一名干员，或在下方「已生效魔改」中点击编辑
+              </div>
+
+              <div id="opmod-editor-body" class="hidden">
+                <div class="opmod-block">
+                  <div class="opmod-block-title">原版精二满级面板 vs 魔改后实时面板</div>
+                  <div class="table-wrap opmod-table-wrap">
+                    <table class="data-table opmod-compare-table">
+                      <thead>
+                        <tr>
+                          <th>属性</th>
+                          <th>原版精二满级</th>
+                          <th>魔改后实时</th>
+                          <th>变化</th>
+                        </tr>
+                      </thead>
+                      <tbody id="opmod-stats-tbody">
+                        <tr><td colspan="4" class="empty-cell">暂无面板数据</td></tr>
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+
+                <div class="opmod-block">
+                  <div class="opmod-block-title">技能列表与实时技力预览</div>
+                  <div class="table-wrap opmod-table-wrap">
+                    <table class="data-table opmod-compare-table">
+                      <thead>
+                        <tr>
+                          <th>skillId</th>
+                          <th>名称</th>
+                          <th>消耗技力 (spCost)</th>
+                          <th>初始技力 (initSp)</th>
+                          <th>持续 (s)</th>
+                        </tr>
+                      </thead>
+                      <tbody id="opmod-skills-tbody">
+                        <tr><td colspan="5" class="empty-cell">暂无技能数据</td></tr>
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+
+                <div class="opmod-block">
+                  <div class="opmod-block-title">整活快捷预设（点击立即应用并保存）</div>
+                  <div class="card-actions" style="margin-top:6px;">
+                    <button class="btn btn-amber btn-sm" data-opmod-preset="super_3x">超大杯 3x</button>
+                    <button class="btn btn-cyan btn-sm" data-opmod-preset="zero_cost_fast">0 费瞬发战神</button>
+                    <button class="btn btn-emerald btn-sm" data-opmod-preset="wall_99">99 阻挡叹息之墙</button>
+                    <button class="btn btn-ghost btn-sm opmod-btn-violet" data-opmod-preset="turbo_aspd">鬼畜高攻速</button>
+                  </div>
+                </div>
+
+                <div class="opmod-block">
+                  <div class="opmod-block-title">精细数值与技能参数</div>
+                  <div class="prop-grid opmod-input-grid">
+                    <div class="field-row">
+                      <label for="opmod-hp-mult">生命倍率 (hp_mult)</label>
+                      <input type="number" id="opmod-hp-mult" class="input mono" step="0.1" min="0.05" value="1" />
+                    </div>
+                    <div class="field-row">
+                      <label for="opmod-atk-mult">攻击倍率 (atk_mult)</label>
+                      <input type="number" id="opmod-atk-mult" class="input mono" step="0.1" min="0.05" value="1" />
+                    </div>
+                    <div class="field-row">
+                      <label for="opmod-def-mult">防御倍率 (def_mult)</label>
+                      <input type="number" id="opmod-def-mult" class="input mono" step="0.1" min="0" value="1" />
+                    </div>
+                    <div class="field-row">
+                      <label for="opmod-res-add">法抗增减 (res_add)</label>
+                      <input type="number" id="opmod-res-add" class="input mono" step="1" value="0" />
+                    </div>
+                    <div class="field-row">
+                      <label for="opmod-cost-delta">费用增减 (cost_delta)</label>
+                      <input type="number" id="opmod-cost-delta" class="input mono" step="1" value="0" />
+                    </div>
+                    <div class="field-row">
+                      <label for="opmod-block-add">阻挡增减 (block_add)</label>
+                      <input type="number" id="opmod-block-add" class="input mono" step="1" value="0" />
+                    </div>
+                    <div class="field-row">
+                      <label for="opmod-atk-speed-add">攻速加成 (atk_speed_add)</label>
+                      <input type="number" id="opmod-atk-speed-add" class="input mono" step="5" value="0" />
+                    </div>
+                    <div class="field-row">
+                      <label for="opmod-respawn-mult">再部署倍率 (respawn_mult)</label>
+                      <input type="number" id="opmod-respawn-mult" class="input mono" step="0.05" min="0.05" value="1" />
+                    </div>
+                    <div class="field-row">
+                      <label for="opmod-sp-cost-mult">技力消耗倍率 (sp_cost_mult)</label>
+                      <input type="number" id="opmod-sp-cost-mult" class="input mono" step="0.05" min="0.05" value="1" />
+                    </div>
+                    <div class="field-row">
+                      <label for="opmod-init-sp-add">初始技力加成 (init_sp_add)</label>
+                      <input type="number" id="opmod-init-sp-add" class="input mono" step="1" value="0" />
+                    </div>
+                  </div>
+                  <div class="field-row" style="margin-top:10px;">
+                    <label for="opmod-note">备注说明 (note)</label>
+                    <input type="text" id="opmod-note" class="input" placeholder="例如：高难整活测试 / 单核开荒配置" />
+                  </div>
+                </div>
+
+                <div class="card-actions">
+                  <button class="btn btn-cyan" id="btn-opmod-save">保存干员魔改</button>
+                  <button class="btn btn-amber" id="btn-opmod-delete">还原该干员</button>
+                  <button class="btn btn-rose" id="btn-opmod-reset-all">清空全部魔改</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="grid-2" style="margin-top:16px;">
+            <div class="sub-panel">
+              <div class="inline-group" style="justify-content:space-between;margin-bottom:10px;">
+                <h3 class="sub-title" style="margin:0;">已生效魔改列表 &amp; AB .dat 加载器</h3>
+                <span class="mono muted small-meta" id="opmod-active-summary" style="margin:0;">0 项 · rev 0</span>
+              </div>
+
+              <div class="catalog-list opmod-active-list" id="opmod-active-list">
+                <div class="empty-cell">当前没有已生效的干员魔改</div>
+              </div>
+
+              <div style="margin-top:14px;">
+                <label class="switch-row">
+                  <div>
+                    <div class="switch-title">AB .dat Mod 加载器开关</div>
+                    <div class="switch-desc">启用后允许客户端加载本地 .dat 魔改资源包</div>
+                  </div>
+                  <input type="checkbox" id="opmod-loader-enabled" class="toggle-input" />
+                </label>
+                <div class="opmod-packs-wrap">
+                  <div class="opmod-block-title" style="margin-top:10px;">已检测 .dat 资源包 (ab_packs)</div>
+                  <div class="chip-list" id="opmod-ab-packs">
+                    <span class="muted small-meta" style="margin:0;">暂无 .dat 资源包</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="sub-panel">
+              <div class="inline-group" style="justify-content:space-between;margin-bottom:10px;">
+                <h3 class="sub-title" style="margin:0;">魔改方案 JSON 导入 / 导出</h3>
+                <label class="inline-check-single muted">
+                  <input type="checkbox" id="opmod-import-replace" />
+                  <span>替换全部现有魔改 (replace)</span>
+                </label>
+              </div>
+              <textarea id="opmod-json-textarea" class="textarea mono opmod-json-area" rows="9" placeholder='{"char_350_surtr": {"atk_mult": 3, "hp_mult": 3}}'></textarea>
+              <div class="card-actions">
+                <button class="btn btn-ghost btn-sm" id="btn-opmod-export">导出当前魔改 JSON</button>
+                <button class="btn btn-cyan btn-sm" id="btn-opmod-import">导入魔改 JSON</button>
+                <button class="btn btn-ghost btn-sm" id="btn-opmod-clear-json">清空</button>
+              </div>
+              <div class="note-box">
+                导出数据仅写入当前文本框，导入直接提交至本机后端；全程离线无外部请求。
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div class="inline-group">
+              <h2>战斗录像（Battle Replay）管理</h2>
+              <span class="tag mono" id="replay-cnt-tag">0 条录像</span>
+            </div>
+            <button class="btn btn-ghost btn-sm" id="btn-replay-refresh">刷新录像列表</button>
+          </div>
+
+          <div class="grid-2-wide">
+            <div class="sub-panel">
+              <h3 class="sub-title">当前玩家代理录像列表</h3>
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>关卡代码</th>
+                      <th>名称</th>
+                      <th>stage_id</th>
+                      <th>大小</th>
+                      <th>更新时间</th>
+                      <th>操作</th>
+                    </tr>
+                  </thead>
+                  <tbody id="replay-tbody">
+                    <tr><td colspan="6" class="empty-cell">暂无战斗录像</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <div class="sub-panel">
+              <h3 class="sub-title">导入 / 预览代理录像</h3>
+              <div class="form-stack">
+                <div class="field-row">
+                  <label for="replay-stage-input">目标关卡 ID (stage_id)</label>
+                  <input type="text" id="replay-stage-input" class="input mono" placeholder="例如：main_01-07" />
+                </div>
+                <div class="field-row">
+                  <label for="replay-json-textarea">录像内容（解码后的 JSON 对象或原始编码字符串）</label>
+                  <textarea id="replay-json-textarea" class="textarea mono opmod-json-area" rows="10" placeholder="点击左侧「导出」可预览解码 JSON，或在此粘贴后点击导入"></textarea>
+                </div>
+              </div>
+              <div class="card-actions">
+                <button class="btn btn-emerald" id="btn-replay-import">导入代理录像</button>
+                <button class="btn btn-ghost btn-sm" id="btn-replay-clear">清空文本框</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-header">
+              <div class="inline-group">
+                <h2>肉鸽拓扑状态</h2>
+                <span class="tag mono" id="topo-theme-cnt-tag">0 个主题</span>
+              </div>
+              <button class="btn btn-ghost btn-sm" id="btn-topo-refresh">刷新拓扑</button>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>主题</th>
+                    <th>层数 / Zone 数</th>
+                    <th>数据来源</th>
+                    <th>备注</th>
+                  </tr>
+                </thead>
+                <tbody id="topo-tbody">
+                  <tr><td colspan="4" class="empty-cell">等待加载肉鸽拓扑信息</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <div class="note-box hidden" id="topo-note-box"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div class="inline-group">
+                <h2>局域网联机信息</h2>
+                <span class="tag" id="lan-status-tag">检测中</span>
+              </div>
+              <button class="btn btn-ghost btn-sm" id="btn-lan-refresh">刷新网络状态</button>
+            </div>
+            <div class="sandbox-kpi-grid">
+              <div class="stat-pill">
+                <span class="stat-label">游戏服监听 (GAME)</span>
+                <span class="stat-val mono lan-val" id="lan-game-bind">--</span>
+              </div>
+              <div class="stat-pill">
+                <span class="stat-label">控制台监听 (ADMIN)</span>
+                <span class="stat-val mono lan-val" id="lan-admin-bind">--</span>
+              </div>
+              <div class="stat-pill">
+                <span class="stat-label">局域网访问状态</span>
+                <span class="stat-val lan-val" id="lan-mode-val">--</span>
+              </div>
+            </div>
+            <div class="sub-panel">
+              <h3 class="sub-title">已探测局域网地址（裸 IP:PORT）</h3>
+              <div class="chip-list lan-ip-list" id="lan-ip-list">
+                <span class="muted small-meta" style="margin:0;">暂无可用局域网地址</span>
+              </div>
+            </div>
+            <div class="note-box">
+              如需 Android 真机或 MuMu 12 模拟器通过局域网连接，请以管理员身份运行 <span class="mono">scripts/setup-lan.ps1 -Enable</span> 开启监听与防火墙放行，并在客户端中填写上方裸 <span class="mono">IP:PORT</span>。
             </div>
           </div>
         </div>
