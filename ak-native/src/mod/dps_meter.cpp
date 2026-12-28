@@ -51,11 +51,13 @@ struct OpStats {
 
 struct RankedOp {
     std::string char_id;
+    std::string display_name;
     OpStats     stats;
 };
 
-std::mutex                              g_mu;
-std::unordered_map<std::string, OpStats> g_stats;
+std::mutex                                   g_mu;
+std::unordered_map<std::string, OpStats>     g_stats;
+std::unordered_map<std::string, std::string> g_customCharNames;
 bool                                    g_inBattle = false;
 bool                                    g_lastVictory = true;
 std::string                             g_stageId = "unknown_stage";
@@ -368,6 +370,50 @@ void FormatCompact(double val, char *buf, size_t cap)
         std::snprintf(buf, cap, "%.0f", val);
 }
 
+std::string TruncateUtf8Cols(const std::string &s, size_t maxCols)
+{
+    size_t cols = 0;
+    size_t i = 0;
+    size_t cutBeforeEllipsis = 0;
+    while (i < s.size())
+    {
+        unsigned char c = (unsigned char)s[i];
+        size_t charLen = 1;
+        size_t charCols = 1;
+        if ((c & 0x80u) == 0)
+        {
+            charLen = 1;
+            charCols = 1;
+        }
+        else if ((c & 0xE0u) == 0xC0u)
+        {
+            charLen = 2;
+            charCols = 2;
+        }
+        else if ((c & 0xF0u) == 0xE0u)
+        {
+            charLen = 3;
+            charCols = 2;
+        }
+        else if ((c & 0xF8u) == 0xF0u)
+        {
+            charLen = 4;
+            charCols = 2;
+        }
+        if (i + charLen > s.size())
+            charLen = s.size() - i;
+
+        if (cols + charCols + 2 <= maxCols)
+            cutBeforeEllipsis = i + charLen;
+        if (cols + charCols > maxCols)
+            return s.substr(0, cutBeforeEllipsis) + "..";
+
+        cols += charCols;
+        i += charLen;
+    }
+    return s;
+}
+
 ak::json::Value BuildReportJsonLocked(bool victory)
 {
     std::vector<RankedOp> rows;
@@ -375,7 +421,7 @@ ak::json::Value BuildReportJsonLocked(bool victory)
     for (const auto &[cid, st] : g_stats)
     {
         if (st.HasActivity())
-            rows.push_back(RankedOp{cid, st});
+            rows.push_back(RankedOp{cid, {}, st});
     }
     std::sort(rows.begin(), rows.end(), [](const RankedOp &a, const RankedOp &b) {
         return a.stats.TotalOutput() > b.stats.TotalOutput();
@@ -667,6 +713,12 @@ void UploadNow()
         Log("[dps_meter] UploadNow skipped (no recorded combat activity)");
 }
 
+void UpdateCustomCharNames(const std::unordered_map<std::string, std::string> &names)
+{
+    std::lock_guard<std::mutex> lk(g_mu);
+    g_customCharNames = names;
+}
+
 void DrawOverlay()
 {
     if (!ImGui::GetCurrentContext())
@@ -701,7 +753,13 @@ void DrawOverlay()
         {
             if (!st.HasActivity()) continue;
             totalOut += st.TotalOutput();
-            rows.push_back(RankedOp{cid, st});
+            std::string disp = cid;
+            if (auto it = g_customCharNames.find(cid);
+                it != g_customCharNames.end() && !it->second.empty())
+            {
+                disp = it->second;
+            }
+            rows.push_back(RankedOp{cid, std::move(disp), st});
         }
     }
 
@@ -782,13 +840,14 @@ void DrawOverlay()
                 FormatCompact(st.dmg_taken, takBuf, sizeof(takBuf));
 
                 ImGui::PushID((int)i);
-                std::string label = op.char_id;
-                if (label.size() > 16)
-                    label = label.substr(0, 15) + "..";
+                std::string label = TruncateUtf8Cols(op.display_name, 16);
+                float rowStartX = ImGui::GetCursorPosX();
                 ImGui::AlignTextToFramePadding();
-                ImGui::Text("%-16s", label.c_str());
+                ImGui::TextUnformatted(label.c_str());
+                bool labelHovered = ImGui::IsItemHovered();
 
-                ImGui::SameLine(0, 6);
+                float labelRightX = ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x + ImGui::GetScrollX();
+                ImGui::SameLine(std::max(labelRightX + 6.0f, rowStartX + 124.0f));
                 ImVec2 pos = ImGui::GetCursorScreenPos();
                 pos.y += (ImGui::GetFrameHeight() - kBarHeight) * 0.5f;
                 ImVec2 end(pos.x + kBarWidth, pos.y + kBarHeight);
@@ -815,10 +874,18 @@ void DrawOverlay()
                     seg(st.heal,     colHeal);
                 }
 
-                if (ImGui::IsItemHovered())
+                if (labelHovered || ImGui::IsItemHovered())
                 {
                     ImGui::BeginTooltip();
-                    ImGui::TextColored(ui::kAccent, "%s (hits=%d)", op.char_id.c_str(), st.hits);
+                    if (op.display_name != op.char_id)
+                    {
+                        ImGui::TextColored(ui::kAccent, "%s [%s] (hits=%d)",
+                                           op.display_name.c_str(), op.char_id.c_str(), st.hits);
+                    }
+                    else
+                    {
+                        ImGui::TextColored(ui::kAccent, "%s (hits=%d)", op.char_id.c_str(), st.hits);
+                    }
                     ImGui::Text("物理: %.0f  法术: %.0f  真伤: %.0f", st.phys_dmg, st.arts_dmg, st.true_dmg);
                     ImGui::Text("元素: %.0f  治疗: %.0f  承伤: %.0f", st.elem_dmg, st.heal, st.dmg_taken);
                     ImGui::EndTooltip();
@@ -895,6 +962,7 @@ void Shutdown()
 
     std::lock_guard<std::mutex> lk(g_mu);
     g_stats.clear();
+    g_customCharNames.clear();
     g_inBattle = false;
     g_activeBc = nullptr;
     g_startTickMs = 0;

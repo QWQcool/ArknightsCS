@@ -338,15 +338,23 @@ ak-server/save/studio/
 | 14 | `GET` | `/api/admin/studio/rules` | 读取 `runtime_rules.json` 规则开关 | S2 |
 | 15 | `POST` | `/api/admin/studio/rules` | 更新无尽 / 种子 / 混沌开关 / 激活包设置 | S2 |
 
-### 5.2 S3 & S4 规划接口
+### 5.2 S3 & S4 正式接口（共 17 个，前缀 `/api/admin`）
 
 | Method | Path | 说明 | 阶段 |
 | :--- | :--- | :--- | :--- |
-| `GET/POST/DELETE` | `/api/admin/studio/stories` / `/{id}` | `.akstory.json` 事件剧情包 CRUD | S3 |
-| `GET/POST/DELETE` | `/api/admin/studio/chars` / `/{id}` | `.akchar.json` 自定义干员包 CRUD | S3 |
-| `POST` | `/api/admin/studio/bundle/export` | 导出含战报/剧本/科技树/规则的整合归档 | S4 |
-| `POST` | `/api/admin/studio/bundle/import` | 导入整合包并执行 Schema 与关卡引用校验 | S4 |
-| `GET` | `/api/admin/studio/telemetry/stream` | 实时战斗 DPS 推送流（可选 SSE） | S4 |
+| `GET/POST` | `/api/admin/studio/stories` | 列出 / 新建或更新 `.akstory.json` 事件剧情包 | S3 |
+| `GET/DELETE` | `/api/admin/studio/stories/{story_id}` | 读取 / 删除指定自定义剧情包（内置不可删） | S3 |
+| `POST` | `/api/admin/studio/stories/{story_id}/activate` | 激活 / 取消激活（`__none__`）剧情包并刷新原生热注入文案 | S3 |
+| `POST` | `/api/admin/studio/stories/{story_id}/preview` | 按当前玩家/肉鸽上下文预览 `{{captain}}`/`{{gold}}` 等变量替换 | S3 |
+| `GET` | `/api/admin/studio/skills?q=&limit=50` | 检索 `skill_table.json` 供跨干员技能嫁接 | S3 |
+| `GET/POST` | `/api/admin/studio/chars` | 列出 / 新建或更新 `.akchar.json` 自定义干员原型 | S3 |
+| `GET/DELETE` | `/api/admin/studio/chars/{profile_id}` | 读取 / 删除指定干员原型（内置不可删） | S3 |
+| `POST` | `/api/admin/studio/chars/{profile_id}/apply` | 联动同步魔改面板、绑定立绘热重载、写入仓库/肉鸽队 | S3 |
+| `GET` | `/api/admin/studio/runtime` | `ak_mod.dll` 统一热注入载荷（`scene_overrides`/`choice_overrides`/`char_names`） | S3/S4 |
+| `GET` | `/api/admin/studio/summary` | 工坊总览计数摘要 | S4 |
+| `POST` | `/api/admin/studio/bundle/export` | 导出含 SHA256 的 `.akbundle.json` 整合包 | S4 |
+| `POST` | `/api/admin/studio/bundle/validate` | 整合包 Schema、SHA256、ID 冲突与缺失引用只读审计 | S4 |
+| `POST` | `/api/admin/studio/bundle/import` | 执行整合包导入（`merge` / `overwrite`，支持 `dry_run` 与热重载） | S4 |
 
 ---
 
@@ -396,7 +404,7 @@ ak-server/save/studio/
 
 ## 7. `v2.8.01`（`global-metadata.dat` v29 `ext_92`）IL2CPP 符号矩阵
 
-所有必需符号已纳入 `scripts/verify-client-symbols.py` 离线哨兵进行静态校验（S1 归属 `studio_s1`，复用项归属 `battle_trainer`，S3 探测项归属可选组 `studio_s3_preview`）。
+所有必需符号已纳入 `scripts/verify-client-symbols.py` 离线哨兵进行静态校验（S1 归属 `studio_s1`，复用项归属 `battle_trainer`，S3 归属必需组 `studio_s3`，UI 渲染探测项归属可选组 `studio_s4_preview`）。
 
 ### 7.1 S1 核心与复用符号
 
@@ -425,15 +433,18 @@ ak-server/save/studio/
 | `battle_trainer`（复用） | `Torappu.Battle.Deck+Card` | `get_cost` 等 7 项 | 0 | `hook` | 是 |
 | `battle_trainer`（复用） | `Torappu.Battle.BasicSkill` | `get_spEnough`、`get_canCastWithNoSp`、`get_spCostZero`、`ReduceSp`、`IsAutoSkillTriggerable` | 0/1 | `helper+hook` | 是 |
 
-### 7.2 S3 预览与待扩展符号
+### 7.2 S3 核心与 S4 可选预览符号
 
-| 哨兵组 | 类名 | 用途 | 必需 |
-| :--- | :--- | :--- | :---: |
-| `studio_s3_preview` | `Torappu.RoguelikeChoiceSceneData` | 肉鸽事件选项场景数据结构 | 否 |
-| `studio_s3_preview` | `Torappu.RoguelikeChoiceData` | 肉鸽事件单选项数据结构 | 否 |
-| `studio_s3_preview` | `Torappu.UI.Roguelike.RoguelikeChoiceScene` | 肉鸽事件选择 UI 控制器 | 否 |
-| （规划引用） | `Torappu.RoguelikeTopicDetail` | 肉鸽主题详情元数据结构 | 待纳入 |
-| （规划引用） | `Torappu.CharacterData` | 干员静态定义结构（S3/S4 自定义干员） | 待纳入 |
+| 哨兵组 | 类名 | 方法 / 类型 | 参数数 | 角色 | 必需 |
+| :--- | :--- | :--- | ---: | :--- | :---: |
+| `studio_s3` | `Torappu.UI.Roguelike.RoguelikeChoiceScene` | `get_sceneId` / `get_dialogTitle` / `get_dialogContent` / `get_choiceCount` / `GetChoice` | 0 / 0 / 0 / 0 / 1 | `hook` | 是 |
+| `studio_s3` | `Torappu.UI.Roguelike.RoguelikeDefaultChoiceModel` | `get_choiceData` / `get_choiceTitle` / `get_choiceContent` / `get_choiceHint` | 0 | `hook` | 是 |
+| `studio_s3` | `Torappu.RoguelikeChoiceSceneData` | （类存在性） | — | `class` | 是 |
+| `studio_s3` | `Torappu.RoguelikeChoiceData` | （类存在性，反射读取 `id` 字段） | — | `class` | 是 |
+| `studio_s3` | `Torappu.RoguelikeTopicDetail` | （类存在性） | — | `class` | 是 |
+| `studio_s3` | `Torappu.CharacterData` | （类存在性） | — | `class` | 是 |
+| `studio_s4_preview` | `Torappu.UI.Roguelike.RoguelikeChoiceView` | `Render` | 2 | `helper` | 否 |
+| `studio_s4_preview` | `Torappu.UI.Roguelike.RoguelikeChoiceItemView` | `Setup` | 4 | `helper` | 否 |
 
 ---
 
@@ -454,14 +465,16 @@ ak-server/save/studio/
 - [x] Web GM Tab 10 肉鸽工坊支持纯离线 SVG 拖拽节点地图/路线编辑、连线模式、开局奖励配置与一键注入当前对局
 - [x] 局外科技树（4 分支 × 5 节点 = 20 节点）与无尽/种子/混沌开关端到端单测通过（全量 pytest `47/47 passed`）
 
-### S3：自定义事件剧情与干员原型（规划中）
+### S3：自定义事件剧情与干员原型（已完成离线/编译/单测验收，待实机游玩验证）
 
-- [ ] `.akstory.json` 与 `.akchar.json` Schema 定稿及校验器落地
-- [ ] `Torappu.RoguelikeChoiceSceneData` / `RoguelikeChoiceData` / `RoguelikeChoiceScene` / `RoguelikeTopicDetail` 运行时字段逆向确认
-- [ ] 自定义干员立绘与 `illust_fallback` 无缝衔接
+- [x] `.akstory.json` 与 `.akchar.json` Schema 定稿、校验器与 2+2 套内置启动包落地（`studio_stories.py`、`studio_chars.py`）
+- [x] `studio_s3`（13 项必需）与 `studio_s4_preview`（2 项可选）纳入 `scripts/verify-client-symbols.py`，真实客户端 `v2.8.01` `125/125` 命中（`required_missed=0`）
+- [x] `ak_mod.dll` 新增 `story_injector.{h,cpp}`（5 个 `RoguelikeChoiceScene` / `RoguelikeDefaultChoiceModel` 纯反射 detour），异步拉取 `/api/admin/studio/runtime` 并将自定义干员名映射至 `F6` DPS 浮窗
+- [x] `bp_rlv2.py` 接入 `rlv2_moveTo` / `rlv2_selectChoice` 边界挂钩（未激活时严格 no-op），支持变量模板、分支条件与 8 类效果结算
+- [x] Web GM Tab 10 新增「剧情事件工坊」与「自定义干员工坊」，支持实时变量预览与跨干员技能嫁接
 
-### S4：整合包导入导出与实时遥测（规划中）
+### S4：整合包导入导出、冲突审计与离线 CI 护城河（已完成离线/单测验收）
 
-- [ ] 支持 Studio 整合包一键导入/导出与版本迁移
-- [ ] 实时 DPS 曲线推送（SSE / ImGui 悬浮小窗双端联动）
-- [ ] CI 持续验证 `verify-client-symbols.py` 与 Studio 端到端回归测试
+- [x] `.akbundle.json`（`akbundle/v1` + 规范化 SHA256 校验）导出、只读冲突审计与 `merge`/`overwrite`/`dry_run` 导入落地（`studio_bundle.py`）
+- [x] Web GM Tab 10 新增顶部摘要条与「整合包 & 审计」子视图（5 子视图切换，100% 离线零 `https?://` / 零 `xmlns`）
+- [x] 新增无版权表离线契约单测 `test_studio_offline_contracts.py` 并接入 `.github/workflows/ci.yml`（同步校验零 `xmlns`）

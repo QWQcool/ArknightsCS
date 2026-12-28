@@ -340,13 +340,17 @@ def test_verify_game_dir_full_il2cpp_synthetic(tmp_path: Path, monkeypatch):
     assert report["groups"]["battle_trainer"]["required_missed"] == 0
     assert report["groups"]["studio_s1"]["required_missed"] == 0
     assert report["groups"]["studio_s1"]["passed"] == len(sentinel.IL2CPP_SPECS["studio_s1"])
-    assert report["groups"]["studio_s3_preview"]["required_missed"] == 0
-    assert report["groups"]["studio_s3_preview"]["passed"] == len(sentinel.IL2CPP_SPECS["studio_s3_preview"])
+    assert len(sentinel.IL2CPP_SPECS["studio_s3"]) == 13
+    assert report["groups"]["studio_s3"]["required_missed"] == 0
+    assert report["groups"]["studio_s3"]["passed"] == len(sentinel.IL2CPP_SPECS["studio_s3"])
+    assert len(sentinel.IL2CPP_SPECS["studio_s4_preview"]) == 2
+    assert report["groups"]["studio_s4_preview"]["required_missed"] == 0
+    assert report["groups"]["studio_s4_preview"]["passed"] == len(sentinel.IL2CPP_SPECS["studio_s4_preview"])
 
 
 def test_studio_optional_vs_required_missing(tmp_path: Path, monkeypatch):
-    # Only include studio_s1 symbols; omit studio_s3_preview to confirm optional misses keep ok=True
-    s1_classes = [
+    # Include studio_s1 and studio_s3 required symbols; omit studio_s4_preview to confirm optional misses keep req_miss=0
+    studio_classes = [
         {
             "name": "Attributes",
             "namespace": "Torappu.Battle",
@@ -394,8 +398,35 @@ def test_studio_optional_vs_required_missing(tmp_path: Path, monkeypatch):
         },
         {"name": "AttributeType", "namespace": "Torappu", "byval": 2006, "methods": []},
         {"name": "DamageType", "namespace": "Torappu.Battle", "byval": 2007, "methods": []},
+        {
+            "name": "RoguelikeChoiceScene",
+            "namespace": "Torappu.UI.Roguelike",
+            "byval": 2008,
+            "methods": [
+                ("get_sceneId", 0),
+                ("get_dialogTitle", 0),
+                ("get_dialogContent", 0),
+                ("get_choiceCount", 0),
+                ("GetChoice", 1),
+            ],
+        },
+        {
+            "name": "RoguelikeDefaultChoiceModel",
+            "namespace": "Torappu.UI.Roguelike",
+            "byval": 2009,
+            "methods": [
+                ("get_choiceData", 0),
+                ("get_choiceTitle", 0),
+                ("get_choiceContent", 0),
+                ("get_choiceHint", 0),
+            ],
+        },
+        {"name": "RoguelikeChoiceSceneData", "namespace": "Torappu", "byval": 2010, "methods": []},
+        {"name": "RoguelikeChoiceData", "namespace": "Torappu", "byval": 2011, "methods": []},
+        {"name": "RoguelikeTopicDetail", "namespace": "Torappu", "byval": 2012, "methods": []},
+        {"name": "CharacterData", "namespace": "Torappu", "byval": 2013, "methods": []},
     ]
-    meta_bytes = _build_synthetic_v29_metadata(s1_classes, extended_92=True)
+    meta_bytes = _build_synthetic_v29_metadata(studio_classes, extended_92=True)
     meta_path = tmp_path / "Arknights_Data" / "il2cpp_data" / "Metadata" / "global-metadata.dat"
     meta_path.parent.mkdir(parents=True)
     meta_path.write_bytes(meta_bytes)
@@ -405,13 +436,18 @@ def test_studio_optional_vs_required_missing(tmp_path: Path, monkeypatch):
 
     assert report["groups"]["studio_s1"]["passed"] == len(sentinel.IL2CPP_SPECS["studio_s1"])
     assert report["groups"]["studio_s1"]["required_missed"] == 0
-    assert report["groups"]["studio_s3_preview"]["missed"] == len(sentinel.IL2CPP_SPECS["studio_s3_preview"])
-    assert report["groups"]["studio_s3_preview"]["required_missed"] == 0
-    # Other groups are intentionally absent here, so overall report fails only due to required misses outside studio_s3_preview
+    assert report["groups"]["studio_s3"]["total"] == 13
+    assert report["groups"]["studio_s3"]["passed"] == 13
+    assert report["groups"]["studio_s3"]["required_missed"] == 0
+    assert report["groups"]["studio_s4_preview"]["total"] == 2
+    assert report["groups"]["studio_s4_preview"]["missed"] == 2
+    assert report["groups"]["studio_s4_preview"]["required_missed"] == 0
+    # Other groups are intentionally absent here, so overall report fails only due to required misses outside studio_s4_preview
     assert report["ok"] is False
     expected_req_missed = sum(
-        g["required_missed"] for name, g in report["groups"].items() if name != "studio_s3_preview"
+        g["required_missed"] for name, g in report["groups"].items() if name != "studio_s4_preview"
     )
     assert report["summary"]["required_missed"] == expected_req_missed
     txt = sentinel.format_text(report, quiet=True)
-    assert "[OPT-MISS] studio_s3_preview: Torappu.RoguelikeChoiceSceneData" in txt
+    assert "[OPT-MISS] studio_s4_preview: Torappu.UI.Roguelike.RoguelikeChoiceView::Render(2)" in txt
+    assert "[OPT-MISS] studio_s4_preview: Torappu.UI.Roguelike.RoguelikeChoiceItemView::Setup(4)" in txt

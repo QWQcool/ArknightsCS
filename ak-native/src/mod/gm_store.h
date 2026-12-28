@@ -216,6 +216,7 @@ void ActivateProfileSlot(const std::string &slotId);
 void UnlockAllStages();
 void GrantUnlimitedCurrencies();
 void RefreshModSummary(bool quiet = true);
+void RefreshStudioRuntime(bool quiet = true);
 void PostBattleReport(const ak::json::Value &report);
 void SyncTrainerState(bool quiet = false);
 void PushTrainerState(const ak::json::Value &patch);

@@ -5567,6 +5567,35 @@ def _invoke_studio_hook(hook_name: str, *args):
         pass
 
 
+def _invoke_story_hook(hook_name: str, *args):
+    try:
+        from ..admin import studio_stories
+
+        if not studio_stories.is_story_hook_active():
+            return
+        fn = getattr(studio_stories, hook_name, None)
+        if fn is not None:
+            fn(*args)
+    except Exception:
+        pass
+
+
+def _try_story_select_choice(player_data, request_json, rlv2_manager) -> bool:
+    try:
+        from ..admin import studio_stories
+
+        choice_id = request_json.get("choice")
+        if not choice_id:
+            return False
+        return bool(
+            studio_stories.on_rlv2_select_choice_story(
+                player_data, str(choice_id), rlv2_manager
+            )
+        )
+    except Exception:
+        return False
+
+
 def _resolve_studio_custom_node_kind(player_data, zone_idx, node_idx):
     try:
         zones = player_data["rlv2"]["current"]["map"]["zones"]
@@ -5649,6 +5678,7 @@ async def rlv2_moveTo(player_data, request: Request):
 
     rlv2_manager.rlv2_moveTo()
     _invoke_studio_hook("on_rlv2_move_to", player_data)
+    _invoke_story_hook("on_rlv2_move_to_story", player_data)
 
     return response
 
@@ -6174,6 +6204,9 @@ async def rlv2_selectChoice(player_data, request: Request):
     response = {}
 
     rlv2_manager = get_rlv2_manager(player_data, request_json, response)
+
+    if _try_story_select_choice(player_data, request_json, rlv2_manager):
+        return response
 
     rlv2_manager.rlv2_selectChoice()
 

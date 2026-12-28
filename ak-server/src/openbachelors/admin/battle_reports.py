@@ -106,6 +106,14 @@ def _resolve_char_meta(char_id: str) -> tuple[str, str]:
     if not cid:
         return ("unknown_char", "UNKNOWN")
 
+    custom_name = ""
+    try:
+        from .studio_chars import get_custom_char_name_map
+
+        custom_name = str(get_custom_char_name_map().get(cid) or "").strip()
+    except Exception:
+        pass
+
     try:
         char_table = const_json_loader[CHARACTER_TABLE]
         if cid in char_table:
@@ -114,11 +122,11 @@ def _resolve_char_meta(char_id: str) -> tuple[str, str]:
             profession = str(
                 obj["profession"] if "profession" in obj and obj["profession"] else "UNKNOWN"
             )
-            return (name, profession)
+            return (custom_name or name, profession)
     except Exception:
         pass
 
-    return (cid, "UNKNOWN")
+    return (custom_name or cid, "UNKNOWN")
 
 
 def _summarize_report(report: dict[str, Any]) -> dict[str, Any]:

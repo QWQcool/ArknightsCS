@@ -8,6 +8,8 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
+#include <unordered_map>
 
 #include "il2cpp/il2cpp_types.h"
 
@@ -21,6 +23,7 @@ void OnBattleEnd(bool victory);
 void DrawOverlay();
 void Reset();
 void UploadNow();
+void UpdateCustomCharNames(const std::unordered_map<std::string, std::string> &names);
 
 void SetVisible(bool visible);
 bool IsVisible();

@@ -25,6 +25,7 @@
 #include "mod_state.h"
 #include "net_redirect.h"
 #include "operator_mod_runtime.h"
+#include "story_injector.h"
 #include "toolbox_bridge.h"
 #include "core/log.h"
 #include "core/uikit.h"
@@ -1595,6 +1596,40 @@ void DrawTrainerSyncSubTab()
         ImGui::SameLine(0, 12);
         if (ui::Secondary("刷新魔改规则"))
             ak::gm_store::RefreshModSummary(false);
+    }
+
+    {
+        auto ss = ak::story_injector::GetSummary();
+        const bool hasAny = (ss.scene_override_count > 0 || ss.choice_override_count > 0 || ss.char_name_count > 0);
+        ui::Dot(ss.il2cpp_ready ? (hasAny ? ui::kOk : ui::kAccent) : ui::kWarn);
+        ImGui::SameLine(0, 6);
+        ImGui::Text("工坊热注入 (S3): 剧情包=%s | 场景=%d / 选项=%d | Hook=%d/%d (命中 %llu/%llu) | 自定义干员名=%d",
+                    ss.active_story_id.empty() ? "无" : ss.active_story_id.c_str(),
+                    ss.scene_override_count,
+                    ss.choice_override_count,
+                    ss.active_hooks,
+                    ss.total_hooks,
+                    (unsigned long long)ss.scene_hits,
+                    (unsigned long long)ss.choice_hits,
+                    ss.char_name_count);
+        if (ImGui::IsItemHovered())
+        {
+            ImGui::BeginTooltip();
+            ImGui::TextColored(ui::kAccent, "S3 肉鸽剧情/文案热注入 (rev=#%d)", ss.revision);
+            ImGui::Text("IL2CPP 就绪: %s | Hook 安装: %s",
+                        ss.il2cpp_ready ? "是" : "否",
+                        ss.hooks_installed ? "已尝试" : "未执行");
+            ImGui::Text("激活剧情包: %s",
+                        ss.active_story_id.empty() ? "(无)" : ss.active_story_id.c_str());
+            ImGui::Text("场景覆盖: %d (命中 %llu) | 选项覆盖: %d (命中 %llu)",
+                        ss.scene_override_count, (unsigned long long)ss.scene_hits,
+                        ss.choice_override_count, (unsigned long long)ss.choice_hits);
+            ImGui::Text("自定义干员显示名: %d", ss.char_name_count);
+            ImGui::EndTooltip();
+        }
+        ImGui::SameLine(0, 12);
+        if (ui::Secondary("刷新工坊热注入"))
+            ak::gm_store::RefreshStudioRuntime(false);
     }
 
     if (!st.recent_commands.empty())

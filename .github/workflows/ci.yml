@@ -29,7 +29,7 @@ jobs:
       - name: Syntax-check Web GM JavaScript
         run: node --check ak-server/web-gm/app.js
 
-      - name: Verify Web GM has zero external HTTP(S) URLs
+      - name: Verify Web GM has zero external HTTP(S) URLs and xmlns references
         shell: pwsh
         run: |
           $files = @(
@@ -37,16 +37,19 @@ jobs:
             "ak-server/web-gm/style.css",
             "ak-server/web-gm/app.js"
           )
-          $hits = Select-String -Path $files -Pattern "https?://"
+          $hits = Select-String -Path $files -Pattern "https?://|xmlns"
           if ($hits) {
-            Write-Host "Unexpected external URL(s) found in ak-server/web-gm:" -ForegroundColor Red
+            Write-Host "Unexpected external URL(s) or xmlns reference(s) found in ak-server/web-gm:" -ForegroundColor Red
             $hits | ForEach-Object { Write-Host "  $($_.Path):$($_.LineNumber): $($_.Line.Trim())" }
             exit 1
           }
-          Write-Host "[OK] Zero https?:// references in ak-server/web-gm"
+          Write-Host "[OK] Zero https?:// or xmlns references in ak-server/web-gm"
 
       - name: Run copyright-table-free unit tests
-        run: pytest ak-server/tests/test_verify_client_symbols.py ak-server/tests/test_sync_gamedata.py -v
+        working-directory: ak-server
+        env:
+          PYTHONPATH: src
+        run: pytest tests/test_verify_client_symbols.py tests/test_sync_gamedata.py tests/test_studio_offline_contracts.py -v
 
       - name: Parse PowerShell AST for scripts and native build
         shell: pwsh

@@ -379,11 +379,26 @@ IL2CPP_SPECS: dict[str, list[dict[str, Any]]] = {
         {"class": "Torappu.AttributeType", "method": None, "argc": None, "role": "class", "required": True},
         {"class": "Torappu.Battle.DamageType", "method": None, "argc": None, "role": "class", "required": True},
     ],
-    "studio_s3_preview": [
-        # Optional probe for upcoming Studio S3 custom story/choice scenes
-        {"class": "Torappu.RoguelikeChoiceSceneData", "method": None, "argc": None, "role": "class", "required": False},
-        {"class": "Torappu.RoguelikeChoiceData", "method": None, "argc": None, "role": "class", "required": False},
-        {"class": "Torappu.UI.Roguelike.RoguelikeChoiceScene", "method": None, "argc": None, "role": "class", "required": False},
+    "studio_s3": [
+        # Custom roguelike choice/story scene hooks & data (ArknightsCS Studio S3, v2.8.01 verified)
+        {"class": "Torappu.UI.Roguelike.RoguelikeChoiceScene", "method": "get_sceneId", "argc": 0, "role": "hook", "required": True},
+        {"class": "Torappu.UI.Roguelike.RoguelikeChoiceScene", "method": "get_dialogTitle", "argc": 0, "role": "hook", "required": True},
+        {"class": "Torappu.UI.Roguelike.RoguelikeChoiceScene", "method": "get_dialogContent", "argc": 0, "role": "hook", "required": True},
+        {"class": "Torappu.UI.Roguelike.RoguelikeChoiceScene", "method": "get_choiceCount", "argc": 0, "role": "hook", "required": True},
+        {"class": "Torappu.UI.Roguelike.RoguelikeChoiceScene", "method": "GetChoice", "argc": 1, "role": "hook", "required": True},
+        {"class": "Torappu.UI.Roguelike.RoguelikeDefaultChoiceModel", "method": "get_choiceData", "argc": 0, "role": "hook", "required": True},
+        {"class": "Torappu.UI.Roguelike.RoguelikeDefaultChoiceModel", "method": "get_choiceTitle", "argc": 0, "role": "hook", "required": True},
+        {"class": "Torappu.UI.Roguelike.RoguelikeDefaultChoiceModel", "method": "get_choiceContent", "argc": 0, "role": "hook", "required": True},
+        {"class": "Torappu.UI.Roguelike.RoguelikeDefaultChoiceModel", "method": "get_choiceHint", "argc": 0, "role": "hook", "required": True},
+        {"class": "Torappu.RoguelikeChoiceSceneData", "method": None, "argc": None, "role": "class", "required": True},
+        {"class": "Torappu.RoguelikeChoiceData", "method": None, "argc": None, "role": "class", "required": True},
+        {"class": "Torappu.RoguelikeTopicDetail", "method": None, "argc": None, "role": "class", "required": True},
+        {"class": "Torappu.CharacterData", "method": None, "argc": None, "role": "class", "required": True},
+    ],
+    "studio_s4_preview": [
+        # Optional probe for upcoming Studio S4 choice view rendering helpers
+        {"class": "Torappu.UI.Roguelike.RoguelikeChoiceView", "method": "Render", "argc": 2, "role": "helper", "required": False},
+        {"class": "Torappu.UI.Roguelike.RoguelikeChoiceItemView", "method": "Setup", "argc": 4, "role": "helper", "required": False},
     ],
 }
 

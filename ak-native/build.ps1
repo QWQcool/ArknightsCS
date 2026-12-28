@@ -246,6 +246,7 @@ if ($Target -eq "All" -or $Target -eq "Mod") {
         "battle_trainer"        = @{ lang = "cpp"; src = "src/mod/battle_trainer.cpp" }
         "operator_mod_runtime"  = @{ lang = "cpp"; src = "src/mod/operator_mod_runtime.cpp" }
         "dps_meter"             = @{ lang = "cpp"; src = "src/mod/dps_meter.cpp" }
+        "story_injector"        = @{ lang = "cpp"; src = "src/mod/story_injector.cpp" }
         "admin_client"          = @{ lang = "cpp"; src = "src/mod/admin_client.cpp" }
         "gm_store"              = @{ lang = "cpp"; src = "src/mod/gm_store.cpp" }
         "toolbox_bridge"        = @{ lang = "cpp"; src = "src/mod/toolbox_bridge.cpp" }

@@ -1147,6 +1147,50 @@
 
       <!-- TAB 10: Roguelike Maker Studio, Rules, Tech Tree & Battle DPS Reports -->
       <section class="tab-panel" id="tab-studio">
+        <!-- Studio Summary Strip -->
+        <div class="studio-summary-strip" id="studio-summary-strip">
+          <div class="studio-sum-item">
+            <span class="studio-sum-label">剧本包</span>
+            <span class="studio-sum-val mono" id="studio-sum-packs">--</span>
+          </div>
+          <div class="studio-sum-item">
+            <span class="studio-sum-label">剧情包</span>
+            <span class="studio-sum-val mono" id="studio-sum-stories">--</span>
+          </div>
+          <div class="studio-sum-item studio-sum-wide">
+            <span class="studio-sum-label">当前激活剧情</span>
+            <span class="studio-sum-val mono accent-amber" id="studio-sum-active-story">无</span>
+          </div>
+          <div class="studio-sum-item">
+            <span class="studio-sum-label">自定义干员</span>
+            <span class="studio-sum-val mono accent-cyan" id="studio-sum-chars">--</span>
+          </div>
+          <div class="studio-sum-item">
+            <span class="studio-sum-label">战报数</span>
+            <span class="studio-sum-val mono" id="studio-sum-reports">--</span>
+          </div>
+          <div class="studio-sum-item">
+            <span class="studio-sum-label">科技树</span>
+            <span class="studio-sum-val mono accent-emerald" id="studio-sum-tech">0/20</span>
+          </div>
+          <div class="studio-sum-item">
+            <span class="studio-sum-label">魔改数</span>
+            <span class="studio-sum-val mono accent-violet" id="studio-sum-mods">--</span>
+          </div>
+          <button type="button" class="btn btn-ghost btn-sm studio-sum-refresh" id="btn-studio-sum-refresh" title="刷新工坊概览">刷新</button>
+        </div>
+
+        <!-- 5-Button Studio Sub-Nav Bar -->
+        <div class="studio-subnav" role="tablist" aria-label="工坊子视图切换">
+          <button type="button" class="studio-subnav-btn active" data-studio-view="map" role="tab" aria-selected="true">地图与规则</button>
+          <button type="button" class="studio-subnav-btn" data-studio-view="story" role="tab" aria-selected="false">剧情事件工坊 (S3)</button>
+          <button type="button" class="studio-subnav-btn" data-studio-view="char" role="tab" aria-selected="false">自定义干员工坊 (S3)</button>
+          <button type="button" class="studio-subnav-btn" data-studio-view="bundle" role="tab" aria-selected="false">整合包 &amp; 审计 (S4)</button>
+          <button type="button" class="studio-subnav-btn" data-studio-view="reports" role="tab" aria-selected="false">战斗 DPS 战报</button>
+        </div>
+
+        <!-- Sub-view 1: Map Editor, Rules & 20-Node Tech Tree (existing S2 DOM preserved verbatim) -->
+        <div class="studio-subview active" id="studio-view-map">
         <!-- Sub-section A: Visual SVG Roguelike Map & Route Editor -->
         <div class="card">
           <div class="card-header">
@@ -1395,7 +1439,359 @@
             <div class="empty-cell" style="grid-column:1 / -1;">等待加载 20 节点科技树...</div>
           </div>
         </div>
+        </div>
 
+        <!-- Sub-view 2: Custom Story & Event Workshop (S3) -->
+        <div class="studio-subview" id="studio-view-story">
+          <div class="card">
+            <div class="card-header">
+              <div class="inline-group">
+                <h2>剧情事件工坊 (S3 · .akstory.json)</h2>
+                <span class="tag tag-cyan" id="studio-story-mode-tag">未加载</span>
+                <span class="tag tag-amber mono" id="studio-story-active-badge">激活: 无</span>
+              </div>
+              <button type="button" class="btn btn-ghost btn-sm" id="btn-studio-story-refresh">刷新剧情列表</button>
+            </div>
+
+            <div class="studio-toolbar">
+              <select id="studio-story-select" class="input studio-pack-select" aria-label="选择剧情事件包">
+                <option value="">(加载中...)</option>
+              </select>
+              <button type="button" class="btn btn-emerald btn-sm" id="btn-studio-story-activate">激活到肉鸽</button>
+              <button type="button" class="btn btn-ghost btn-sm" id="btn-studio-story-deactivate">取消激活</button>
+              <button type="button" class="btn btn-ghost btn-sm" id="btn-studio-story-new">新建剧情</button>
+              <button type="button" class="btn btn-cyan btn-sm" id="btn-studio-story-save">保存剧情</button>
+              <button type="button" class="btn btn-rose btn-sm" id="btn-studio-story-delete">删除剧情</button>
+              <button type="button" class="btn btn-ghost btn-sm" id="btn-studio-story-export">导出 .akstory.json</button>
+              <label class="btn btn-ghost btn-sm file-btn">
+                导入 .akstory.json
+                <input type="file" id="studio-story-import-file" accept=".json,application/json" hidden />
+              </label>
+              <button type="button" class="btn btn-amber btn-sm studio-apply-btn" id="btn-studio-story-preview">实时变量预览</button>
+            </div>
+
+            <div class="studio-meta-panel">
+              <div class="studio-story-meta-grid">
+                <div class="field-row">
+                  <label for="studio-story-id">剧情 ID (id)</label>
+                  <input type="text" id="studio-story-id" class="input mono" placeholder="story_custom_01" />
+                </div>
+                <div class="field-row">
+                  <label for="studio-story-name">剧情名称 (name)</label>
+                  <input type="text" id="studio-story-name" class="input" placeholder="雨夜旧档" />
+                </div>
+                <div class="field-row">
+                  <label for="studio-story-theme">主题 (theme)</label>
+                  <select id="studio-story-theme" class="input mono">
+                    <option value="rogue_1">rogue_1 傀影与猩红孤钻</option>
+                    <option value="rogue_2">rogue_2 水月与深蓝之树</option>
+                    <option value="rogue_3">rogue_3 探索者的银凇止境</option>
+                    <option value="rogue_4">rogue_4 萨卡兹的无终奇语</option>
+                    <option value="rogue_5" selected>rogue_5 岁的界园志异</option>
+                    <option value="rogue_6">rogue_6 沉沦者的黑流树海</option>
+                  </select>
+                </div>
+                <div class="field-row">
+                  <label for="studio-story-entry">入口场景 (entry_scene_id)</label>
+                  <select id="studio-story-entry" class="input mono">
+                    <option value="">(无场景)</option>
+                  </select>
+                </div>
+              </div>
+              <div class="field-row">
+                <label for="studio-story-desc">剧情说明 (desc)</label>
+                <input type="text" id="studio-story-desc" class="input" placeholder="事件触发背景、分支特色或适用主题说明" />
+              </div>
+            </div>
+
+            <div class="studio-story-editor-grid">
+              <div class="sub-panel studio-scene-list-panel">
+                <div class="card-header studio-inspector-header">
+                  <h3 class="sub-title" style="margin:0;">场景列表</h3>
+                  <div class="inline-group">
+                    <button type="button" class="btn btn-emerald btn-sm" id="btn-studio-scene-add">+ 新增场景</button>
+                    <button type="button" class="btn btn-rose btn-sm" id="btn-studio-scene-del">- 删除场景</button>
+                  </div>
+                </div>
+                <div class="studio-scene-list" id="studio-scene-list">
+                  <div class="empty-cell">暂无场景，点击「+ 新增场景」</div>
+                </div>
+              </div>
+
+              <div class="sub-panel studio-scene-editor-panel">
+                <div class="card-header studio-inspector-header">
+                  <h3 class="sub-title" style="margin:0;">场景与选项编辑器</h3>
+                  <span class="tag mono" id="studio-scene-cur-badge">未选中</span>
+                </div>
+
+                <div id="studio-scene-editor-empty" class="empty-cell">
+                  请从左侧选择或新增一个场景以编辑文本、模板变量、条件与选项效果。
+                </div>
+
+                <div id="studio-scene-editor-body" class="form-stack hidden">
+                  <div class="studio-scene-fields-grid">
+                    <div class="field-row">
+                      <label for="studio-scene-id">场景 ID (scene_id)</label>
+                      <input type="text" id="studio-scene-id" class="input mono" placeholder="scene_start" />
+                    </div>
+                    <div class="field-row">
+                      <label for="studio-scene-carrier">载体场景 ID (carrier_scene_id，可选)</label>
+                      <input type="text" id="studio-scene-carrier" class="input mono" placeholder="留空自动分配或填原生场景ID" />
+                    </div>
+                  </div>
+                  <div class="field-row">
+                    <label for="studio-scene-title">场景标题 (title)</label>
+                    <input type="text" id="studio-scene-title" class="input" placeholder="例如：密封的档案袋" />
+                  </div>
+                  <div class="field-row">
+                    <div class="studio-label-row">
+                      <label for="studio-scene-body">场景正文 (body)</label>
+                      <span class="muted small-meta" style="margin:0;">点击下方变量标签一键插入：</span>
+                    </div>
+                    <div class="studio-chip-bar" id="studio-story-var-chips">
+                      <button type="button" class="studio-var-chip mono" data-insert-var="{{captain}}">{{captain}}</button>
+                      <button type="button" class="studio-var-chip mono" data-insert-var="{{gold}}">{{gold}}</button>
+                      <button type="button" class="studio-var-chip mono" data-insert-var="{{hope}}">{{hope}}</button>
+                      <button type="button" class="studio-var-chip mono" data-insert-var="{{hp}}">{{hp}}</button>
+                      <button type="button" class="studio-var-chip mono" data-insert-var="{{shield}}">{{shield}}</button>
+                      <button type="button" class="studio-var-chip mono" data-insert-var="{{zone}}">{{zone}}</button>
+                      <button type="button" class="studio-var-chip mono" data-insert-var="{{theme}}">{{theme}}</button>
+                    </div>
+                    <textarea id="studio-scene-body" class="textarea" rows="4" placeholder="在这里编写事件正文，支持 {{captain}} 等实时变量..."></textarea>
+                  </div>
+
+                  <div class="studio-choices-section">
+                    <div class="card-header studio-inspector-header" style="margin-bottom:8px;">
+                      <h4 class="sub-title" style="margin:0;">分支选项 (choices)</h4>
+                      <button type="button" class="btn btn-cyan btn-sm" id="btn-studio-choice-add">+ 添加选项</button>
+                    </div>
+                    <div class="studio-choices-list" id="studio-choices-list">
+                      <div class="empty-cell">暂无选项，点击「+ 添加选项」</div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Sub-view 3: Custom Operator Prototype Workshop (S3) -->
+        <div class="studio-subview" id="studio-view-char">
+          <div class="card">
+            <div class="card-header">
+              <div class="inline-group">
+                <h2>自定义干员工坊 (S3 · .akchar.json)</h2>
+                <span class="tag tag-cyan" id="studio-char-mode-tag">未加载</span>
+              </div>
+              <button type="button" class="btn btn-ghost btn-sm" id="btn-studio-char-refresh">刷新干员原型</button>
+            </div>
+
+            <div class="studio-toolbar">
+              <select id="studio-char-select" class="input studio-pack-select" aria-label="选择自定义干员原型">
+                <option value="">(加载中...)</option>
+              </select>
+              <button type="button" class="btn btn-ghost btn-sm" id="btn-studio-char-new">新建原型</button>
+              <button type="button" class="btn btn-cyan btn-sm" id="btn-studio-char-save">保存原型</button>
+              <button type="button" class="btn btn-rose btn-sm" id="btn-studio-char-delete">删除原型</button>
+              <button type="button" class="btn btn-ghost btn-sm" id="btn-studio-char-export">导出 .akchar.json</button>
+              <label class="btn btn-ghost btn-sm file-btn">
+                导入 .akchar.json
+                <input type="file" id="studio-char-import-file" accept=".json,application/json" hidden />
+              </label>
+            </div>
+
+            <div class="grid-2 studio-char-grid">
+              <div class="sub-panel">
+                <h3 class="sub-title">身份与载体设定 (Identity &amp; Carrier)</h3>
+                <div class="form-stack">
+                  <div class="field-row-2">
+                    <div class="field-row">
+                      <label for="studio-char-id">原型 ID (id)</label>
+                      <input type="text" id="studio-char-id" class="input mono" placeholder="custom_amiya_alt" />
+                    </div>
+                    <div class="field-row">
+                      <label for="studio-char-name">自定义名称 (custom_name)</label>
+                      <input type="text" id="studio-char-name" class="input" placeholder="如：实验型阿米娅" />
+                    </div>
+                  </div>
+                  <div class="field-row-2">
+                    <div class="field-row">
+                      <label for="studio-char-title">称号 (title)</label>
+                      <input type="text" id="studio-char-title" class="input" placeholder="如：战术验证机" />
+                    </div>
+                    <div class="field-row">
+                      <label for="studio-char-illust">立绘 PNG (illust_png)</label>
+                      <div class="inline-group" style="flex-wrap:nowrap;">
+                        <select id="studio-char-illust" class="input mono">
+                          <option value="">(不绑定立绘)</option>
+                        </select>
+                        <button type="button" class="btn btn-ghost btn-sm" id="btn-studio-char-illust-refresh" title="刷新立绘列表">刷新</button>
+                      </div>
+                    </div>
+                  </div>
+                  <div class="field-row">
+                    <label for="studio-char-desc">设定说明 (desc)</label>
+                    <input type="text" id="studio-char-desc" class="input" placeholder="简介、玩法定位或实验说明" />
+                  </div>
+                  <div class="field-row">
+                    <label for="studio-char-base-id">载体干员 ID (base_char_id)</label>
+                    <input type="text" id="studio-char-base-id" class="input mono" placeholder="如：char_002_amiya" />
+                  </div>
+                  <div class="studio-stage-picker">
+                    <div class="search-bar studio-stage-search">
+                      <input type="text" id="studio-char-base-search" class="input input-sm" placeholder="搜索干员名/ID 填充 base_char_id..." />
+                      <button type="button" class="btn btn-cyan btn-sm" id="btn-studio-char-base-search">查干员</button>
+                    </div>
+                    <div class="studio-stage-results" id="studio-char-base-results">
+                      <div class="muted small-meta studio-stage-empty">输入干员名或 ID 搜索载体干员</div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="sub-panel">
+                <div class="card-header studio-inspector-header">
+                  <h3 class="sub-title" style="margin:0;">属性覆盖参数 (Stats Override)</h3>
+                  <button type="button" class="btn btn-ghost btn-sm" id="btn-studio-char-reset-stats">恢复默认</button>
+                </div>
+                <div class="prop-grid opmod-input-grid">
+                  <div class="field-row">
+                    <label for="studio-char-hp-mult">生命倍率 (hp_mult)</label>
+                    <input type="number" id="studio-char-hp-mult" class="input mono" step="0.1" min="0.05" value="1" />
+                  </div>
+                  <div class="field-row">
+                    <label for="studio-char-atk-mult">攻击倍率 (atk_mult)</label>
+                    <input type="number" id="studio-char-atk-mult" class="input mono" step="0.1" min="0.05" value="1" />
+                  </div>
+                  <div class="field-row">
+                    <label for="studio-char-def-mult">防御倍率 (def_mult)</label>
+                    <input type="number" id="studio-char-def-mult" class="input mono" step="0.1" min="0" value="1" />
+                  </div>
+                  <div class="field-row">
+                    <label for="studio-char-res-add">法抗增减 (res_add)</label>
+                    <input type="number" id="studio-char-res-add" class="input mono" step="1" value="0" />
+                  </div>
+                  <div class="field-row">
+                    <label for="studio-char-cost-delta">费用增减 (cost_delta)</label>
+                    <input type="number" id="studio-char-cost-delta" class="input mono" step="1" value="0" />
+                  </div>
+                  <div class="field-row">
+                    <label for="studio-char-block-add">阻挡增减 (block_add)</label>
+                    <input type="number" id="studio-char-block-add" class="input mono" step="1" value="0" />
+                  </div>
+                  <div class="field-row">
+                    <label for="studio-char-atk-speed-add">攻速加成 (atk_speed_add)</label>
+                    <input type="number" id="studio-char-atk-speed-add" class="input mono" step="5" value="0" />
+                  </div>
+                  <div class="field-row">
+                    <label for="studio-char-respawn-mult">再部署倍率 (respawn_mult)</label>
+                    <input type="number" id="studio-char-respawn-mult" class="input mono" step="0.05" min="0.05" value="1" />
+                  </div>
+                  <div class="field-row">
+                    <label for="studio-char-sp-cost-mult">技力消耗倍率 (sp_cost_mult)</label>
+                    <input type="number" id="studio-char-sp-cost-mult" class="input mono" step="0.05" min="0.05" value="1" />
+                  </div>
+                  <div class="field-row">
+                    <label for="studio-char-init-sp-add">初始技力加成 (init_sp_add)</label>
+                    <input type="number" id="studio-char-init-sp-add" class="input mono" step="1" value="0" />
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="sub-panel" style="margin-top:14px;">
+              <div class="card-header studio-inspector-header">
+                <div class="inline-group">
+                  <h3 class="sub-title" style="margin:0;">跨干员技能嫁接 (Cross-Operator Skill Grafting)</h3>
+                  <span class="tag tag-violet mono" id="studio-char-skills-count">0 / 3</span>
+                </div>
+                <span class="muted small-meta" style="margin:0;">最多选择 3 个嫁接技能</span>
+              </div>
+              <div class="studio-graft-chips" id="studio-char-grafted-chips">
+                <span class="muted small-meta" style="margin:0;">尚未选择嫁接技能</span>
+              </div>
+              <div class="studio-stage-picker" style="margin-top:10px;">
+                <div class="search-bar studio-stage-search">
+                  <input type="text" id="studio-char-skill-search" class="input input-sm" placeholder="搜索技能名 / 技能 ID / 干员名..." />
+                  <button type="button" class="btn btn-cyan btn-sm" id="btn-studio-char-skill-search">查技能</button>
+                </div>
+                <div class="studio-stage-results studio-skill-results" id="studio-char-skill-results">
+                  <div class="muted small-meta studio-stage-empty">输入关键词或点击「查技能」检索可嫁接技能</div>
+                </div>
+              </div>
+            </div>
+
+            <div class="studio-char-apply-bar">
+              <div class="inline-checks" style="margin-top:0;">
+                <label><input type="checkbox" id="studio-char-opt-sync-mods" checked /> 同步数值魔改 (sync_mods)</label>
+                <label><input type="checkbox" id="studio-char-opt-bind-illust" checked /> 绑定立绘并热重载 (bind_illust)</label>
+                <label><input type="checkbox" id="studio-char-opt-inject-box" checked /> 写入仓库干员 (inject_box)</label>
+                <label><input type="checkbox" id="studio-char-opt-inject-rlv2" checked /> 空降当前肉鸽队 (inject_rlv2)</label>
+              </div>
+              <button type="button" class="btn btn-amber studio-apply-btn" id="btn-studio-char-apply">一键应用干员原型</button>
+            </div>
+            <div id="studio-char-apply-result" class="note-box hidden"></div>
+          </div>
+        </div>
+
+        <!-- Sub-view 4: Studio Bundle Export, Import & Conflict Audit (S4) -->
+        <div class="studio-subview" id="studio-view-bundle">
+          <div class="card">
+            <div class="card-header">
+              <div class="inline-group">
+                <h2>整合包导出 (S4 · .akbundle.json)</h2>
+                <span class="tag tag-cyan">EXPORT BUNDLE</span>
+              </div>
+            </div>
+            <div class="studio-bundle-export-row">
+              <div class="field-row" style="flex:1 1 260px;">
+                <label for="studio-bundle-name">整合包名称 (bundle_name)</label>
+                <input type="text" id="studio-bundle-name" class="input mono" placeholder="rhodes_studio_bundle" value="rhodes_studio_bundle" />
+              </div>
+              <button type="button" class="btn btn-cyan" id="btn-studio-bundle-export">导出 .akbundle.json</button>
+            </div>
+            <div class="inline-checks">
+              <label><input type="checkbox" id="studio-bundle-inc-builtin" /> 包含内置模板 (include_builtin)</label>
+              <label><input type="checkbox" id="studio-bundle-inc-mods" checked /> 包含干员魔改 (include_mods)</label>
+              <label><input type="checkbox" id="studio-bundle-inc-tech" checked /> 包含科技树 (include_tech)</label>
+              <label><input type="checkbox" id="studio-bundle-inc-rules" checked /> 包含规则开关 (include_rules)</label>
+            </div>
+            <div id="studio-bundle-export-meta" class="note-box hidden"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div class="inline-group">
+                <h2>整合包导入与冲突审计 (S4 · VALIDATE &amp; IMPORT)</h2>
+                <span class="tag tag-amber">AUDIT GATE</span>
+              </div>
+              <div class="inline-group">
+                <label class="btn btn-ghost btn-sm file-btn">
+                  读取 .akbundle.json
+                  <input type="file" id="studio-bundle-import-file" accept=".json,application/json" hidden />
+                </label>
+                <button type="button" class="btn btn-ghost btn-sm" id="btn-studio-bundle-clear">清空</button>
+              </div>
+            </div>
+            <textarea id="studio-bundle-textarea" class="textarea mono" rows="10" placeholder="粘贴 .akbundle.json 内容，或点击右上角「读取 .akbundle.json」..."></textarea>
+            <div class="studio-bundle-import-bar">
+              <button type="button" class="btn btn-cyan" id="btn-studio-bundle-validate">校验与冲突审计</button>
+              <div class="inline-group">
+                <label for="studio-bundle-mode" class="muted small-meta" style="margin:0;">导入模式:</label>
+                <select id="studio-bundle-mode" class="input input-sm mono">
+                  <option value="merge">merge · 合并</option>
+                  <option value="overwrite">overwrite · 覆盖</option>
+                </select>
+                <label class="studio-inline-check"><input type="checkbox" id="studio-bundle-reload" checked /> 触发热重载 (trigger_reload)</label>
+                <button type="button" class="btn btn-amber" id="btn-studio-bundle-import">执行导入</button>
+              </div>
+            </div>
+            <div id="studio-bundle-audit" class="studio-bundle-audit hidden"></div>
+          </div>
+        </div>
+
+        <!-- Sub-view 5: Battle DPS Reports Wall (existing S1 DOM preserved verbatim) -->
+        <div class="studio-subview" id="studio-view-reports">
         <!-- Sub-section C: Battle DPS Reports Wall -->
         <div class="card">
           <div class="card-header">
@@ -1422,8 +1818,26 @@
             </div>
           </div>
         </div>
+        </div>
       </section>
     </main>
+  </div>
+
+  <!-- Live Story Variable Preview Modal -->
+  <div class="studio-modal hidden" id="studio-story-preview-modal" role="dialog" aria-modal="true" aria-labelledby="studio-preview-modal-title">
+    <div class="studio-modal-backdrop" id="studio-story-preview-backdrop"></div>
+    <div class="studio-modal-dialog">
+      <div class="card-header">
+        <div class="inline-group">
+          <h3 class="sub-title" id="studio-preview-modal-title" style="margin:0;">剧情实时变量预览</h3>
+          <span class="tag tag-amber mono" id="studio-preview-story-id">--</span>
+        </div>
+        <button type="button" class="btn btn-ghost btn-sm" id="btn-studio-preview-close">关闭</button>
+      </div>
+      <div class="studio-modal-body" id="studio-story-preview-body">
+        <div class="empty-cell">等待预览结果...</div>
+      </div>
+    </div>
   </div>
 
   <div class="toast-container" id="toast-container"></div>

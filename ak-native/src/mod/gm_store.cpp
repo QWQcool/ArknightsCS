@@ -3,6 +3,7 @@
 #include "admin_client.h"
 #include "battle_trainer.h"
 #include "operator_mod_runtime.h"
+#include "story_injector.h"
 #include "core/log.h"
 
 #include <algorithm>
@@ -19,6 +20,8 @@ std::atomic<bool>          g_statusPollInFlight{false};
 std::atomic<bool>          g_trainerPollInFlight{false};
 std::atomic<bool>          g_modsPollInFlight{false};
 std::atomic<bool>          g_modsEndpointMissing{false};
+std::atomic<bool>          g_studioPollInFlight{false};
+std::atomic<bool>          g_studioEndpointMissing{false};
 int                        g_tickCounter = 0;
 
 ServerStatus                  g_status;
@@ -296,6 +299,8 @@ void Init()
     g_trainerPollInFlight.store(false);
     g_modsPollInFlight.store(false);
     g_modsEndpointMissing.store(false);
+    g_studioPollInFlight.store(false);
+    g_studioEndpointMissing.store(false);
     g_active.store(true);
 
     Log("[gm_store] initialized — kicking off initial :8444 bootstrap fetches");
@@ -307,6 +312,7 @@ void Init()
     RefreshCustomPresets("rogue_5");
     RefreshProfileSlots(true);
     RefreshModSummary(true);
+    RefreshStudioRuntime(true);
     SearchRelics("rogue_5", "");
 }
 
@@ -325,8 +331,8 @@ void OnWorkerTick()
     {
         RefreshStatusAndConfig(true);
     }
-    // Every 30.0s (300 ticks x 100ms): refresh active operator mod count if available
-    if (g_tickCounter % 300 == 0 && !g_modsEndpointMissing.load())
+    // Every 30.0s (300 ticks x 100ms): refresh active operator mod count & studio runtime if available
+    if (g_tickCounter % 300 == 0)
     {
         bool connected = false;
         {
@@ -334,7 +340,12 @@ void OnWorkerTick()
             connected = g_status.connected;
         }
         if (connected)
-            RefreshModSummary(true);
+        {
+            if (!g_modsEndpointMissing.load())
+                RefreshModSummary(true);
+            if (!g_studioEndpointMissing.load())
+                RefreshStudioRuntime(true);
+        }
     }
 }
 
@@ -344,6 +355,7 @@ void Shutdown()
     g_statusPollInFlight.store(false);
     g_trainerPollInFlight.store(false);
     g_modsPollInFlight.store(false);
+    g_studioPollInFlight.store(false);
     Log("[gm_store] shutdown");
 }
 
@@ -455,9 +467,14 @@ void RefreshStatusAndConfig(bool quiet)
             RefreshSnapshots(quiet);
             RefreshProfileSlots(true);
             if (!quiet)
+            {
                 g_modsEndpointMissing.store(false);
+                g_studioEndpointMissing.store(false);
+            }
             if (!g_modsEndpointMissing.load())
                 RefreshModSummary(true);
+            if (!g_studioEndpointMissing.load())
+                RefreshStudioRuntime(true);
         }
     });
 }
@@ -1263,6 +1280,48 @@ void RefreshModSummary(bool quiet)
         }
         std::lock_guard<std::mutex> lk(g_mu);
         g_activeModCount = std::max(0, count);
+    });
+}
+
+void RefreshStudioRuntime(bool quiet)
+{
+    if (!g_active.load()) return;
+    if (quiet && g_studioPollInFlight.exchange(true)) return;
+    if (!quiet) g_studioPollInFlight.store(true);
+
+    ak::admin_client::GetAsync("/api/admin/studio/runtime", [quiet](const ak::admin_client::HttpResponse &r) {
+        g_studioPollInFlight.store(false);
+        if (!g_active.load()) return;
+        if (!r.ok)
+        {
+            if (r.status_code == 404)
+            {
+                g_studioEndpointMissing.store(true);
+                if (!quiet)
+                    SetToast(false, "服务端未提供 /api/admin/studio/runtime (404)");
+                return;
+            }
+            if (!quiet)
+                SetToast(false, "读取工坊热注入状态失败: " + ExtractErrorDetail(r));
+            return;
+        }
+        g_studioEndpointMissing.store(false);
+        ak::json::Value v;
+        if (!ak::json::Parse(r.body, v) || !v.IsObject())
+        {
+            if (!quiet)
+                SetToast(false, "工坊热注入 JSON 解析失败");
+            return;
+        }
+        ak::story_injector::UpdateFromRuntimeJson(v);
+        if (!quiet)
+        {
+            auto ss = ak::story_injector::GetSummary();
+            SetToast(true, "已刷新工坊热注入 (rev=#" + std::to_string(ss.revision) +
+                           ", 场景=" + std::to_string(ss.scene_override_count) +
+                           ", 选项=" + std::to_string(ss.choice_override_count) +
+                           ", 干员名=" + std::to_string(ss.char_name_count) + ")");
+        }
     });
 }
 

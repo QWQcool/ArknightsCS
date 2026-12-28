@@ -15,6 +15,21 @@ from .battle_reports import (
     save_battle_report,
 )
 from .rlv2_gm import load_player_data
+from .studio_bundle import (
+    export_studio_bundle,
+    get_studio_runtime_payload,
+    get_studio_summary,
+    import_studio_bundle,
+    validate_studio_bundle,
+)
+from .studio_chars import (
+    apply_custom_char,
+    delete_custom_char,
+    get_custom_char,
+    list_custom_chars,
+    save_custom_char,
+    search_studio_skills,
+)
 from .studio_roguelike import (
     apply_pack_to_player_data,
     delete_pack,
@@ -27,6 +42,14 @@ from .studio_roguelike import (
     search_studio_stages,
     update_studio_rules,
     update_tech_tree,
+)
+from .studio_stories import (
+    activate_story,
+    delete_story,
+    get_story,
+    list_stories,
+    preview_story,
+    save_story,
 )
 
 router = APIRouter(prefix="/api/admin", tags=["admin-studio"])
@@ -85,6 +108,33 @@ class StudioRulesUpdateReq(BaseModel):
     chaos_locked_squad: bool | None = None
     chaos_gacha_recruit: bool | None = None
     active_pack_id: str | None = None
+
+
+class StudioStoryPreviewReq(BaseModel):
+    player_id: str | None = None
+
+
+class StudioCharApplyReq(BaseModel):
+    player_id: str | None = None
+    sync_mods: bool = True
+    bind_illust: bool = True
+    inject_box: bool = True
+    inject_rlv2: bool = False
+
+
+class StudioBundleExportReq(BaseModel):
+    name: str = "ArknightsCS Studio Bundle"
+    include_builtin: bool = False
+    include_mods: bool = True
+    include_tech: bool = True
+    include_rules: bool = True
+
+
+class StudioBundleImportReq(BaseModel):
+    bundle: dict[str, Any]
+    mode: str = "merge"
+    dry_run: bool = False
+    trigger_reload: bool = True
 
 
 # ---------------------------------------------------------------------------
@@ -238,5 +288,195 @@ async def studio_update_rules(req: StudioRulesUpdateReq):
             "rules": rules,
             "hooks_active": is_studio_hooks_active(),
         }
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+# ---------------------------------------------------------------------------
+# S3: Custom Story Packs (/api/admin/studio/stories*)
+# ---------------------------------------------------------------------------
+
+
+@router.get("/studio/stories")
+async def studio_list_stories():
+    return list_stories()
+
+
+@router.get("/studio/stories/{story_id}")
+async def studio_get_story(story_id: str):
+    try:
+        return {"ok": True, "story": get_story(story_id)}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except KeyError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+
+
+@router.post("/studio/stories")
+async def studio_save_story(req: dict[str, Any]):
+    try:
+        return {"ok": True, "story": save_story(req)}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.delete("/studio/stories/{story_id}")
+async def studio_delete_story(story_id: str):
+    try:
+        return delete_story(story_id)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except KeyError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+
+
+@router.post("/studio/stories/{story_id}/activate")
+async def studio_activate_story(story_id: str):
+    try:
+        return activate_story(story_id)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except KeyError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+
+
+@router.post("/studio/stories/{story_id}/preview")
+async def studio_preview_story(
+    story_id: str,
+    req: StudioStoryPreviewReq | None = None,
+):
+    pd = None
+    if req is not None and req.player_id:
+        _, pd = await load_player_data(req.player_id)
+    try:
+        return preview_story(story_id, player_data=pd)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except KeyError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+
+
+# ---------------------------------------------------------------------------
+# S3: Skills & Custom Operator Profiles (/api/admin/studio/skills, /chars*)
+# ---------------------------------------------------------------------------
+
+
+@router.get("/studio/skills")
+async def studio_search_skills(
+    q: str = Query(default=""),
+    limit: int = Query(default=50, ge=1, le=200),
+):
+    return search_studio_skills(q=q, limit=limit)
+
+
+@router.get("/studio/chars")
+async def studio_list_chars():
+    return list_custom_chars()
+
+
+@router.get("/studio/chars/{profile_id}")
+async def studio_get_char(profile_id: str):
+    try:
+        return {"ok": True, "char": get_custom_char(profile_id)}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except KeyError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+
+
+@router.post("/studio/chars")
+async def studio_save_char(req: dict[str, Any]):
+    try:
+        return {"ok": True, "char": save_custom_char(req)}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.delete("/studio/chars/{profile_id}")
+async def studio_delete_char(profile_id: str):
+    try:
+        return delete_custom_char(profile_id)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except KeyError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+
+
+@router.post("/studio/chars/{profile_id}/apply")
+async def studio_apply_char(
+    profile_id: str,
+    req: StudioCharApplyReq | None = None,
+):
+    body = req or StudioCharApplyReq()
+    pid = None
+    pd = None
+    if body.inject_box or body.inject_rlv2:
+        pid, pd = await load_player_data(body.player_id)
+    try:
+        result = apply_custom_char(
+            profile_id,
+            player_data=pd,
+            sync_mods=body.sync_mods,
+            bind_illust=body.bind_illust,
+            inject_box=body.inject_box,
+            inject_rlv2=body.inject_rlv2,
+        )
+        if pd is not None and (result.get("box_injected") or result.get("rlv2_injected")):
+            await pd.save()
+        if pid is not None:
+            result["player_id"] = pid
+        return result
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except KeyError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+
+
+# ---------------------------------------------------------------------------
+# S4: Runtime Payload, Summary & Bundle Export/Validate/Import
+# ---------------------------------------------------------------------------
+
+
+@router.get("/studio/runtime")
+async def studio_get_runtime():
+    return get_studio_runtime_payload()
+
+
+@router.get("/studio/summary")
+async def studio_get_summary():
+    return get_studio_summary()
+
+
+@router.post("/studio/bundle/export")
+async def studio_export_bundle(req: StudioBundleExportReq | None = None):
+    body = req or StudioBundleExportReq()
+    return export_studio_bundle(
+        name=body.name,
+        include_builtin=body.include_builtin,
+        include_mods=body.include_mods,
+        include_tech=body.include_tech,
+        include_rules=body.include_rules,
+    )
+
+
+@router.post("/studio/bundle/validate")
+async def studio_validate_bundle(req: dict[str, Any]):
+    bundle = (
+        req["bundle"]
+        if isinstance(req.get("bundle"), dict) and "schema" not in req
+        else req
+    )
+    return validate_studio_bundle(bundle)
+
+
+@router.post("/studio/bundle/import")
+async def studio_import_bundle(req: StudioBundleImportReq):
+    try:
+        return import_studio_bundle(
+            req.bundle,
+            mode=req.mode,
+            dry_run=req.dry_run,
+            trigger_reload=req.trigger_reload,
+        )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))

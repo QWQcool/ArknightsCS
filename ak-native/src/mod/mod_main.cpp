@@ -25,6 +25,7 @@
 #include "gm_store.h"
 #include "illust_fallback.h"
 #include "net_redirect.h"
+#include "story_injector.h"
 #include "toolbox_bridge.h"
 #include "ui/ak_panel.h"
 
@@ -232,6 +233,7 @@ DWORD WINAPI ModWorkerThread(LPVOID)
     ak::net_redirect::Init(&g_cfg);
     ak::illust_fallback::InstallHooks();
     ak::battle_trainer::OnIl2CppReady();
+    ak::story_injector::OnIl2CppReady();
 
     SetStatusText("ready");
     InterlockedExchange(&g_il2cppReady, 1);
@@ -449,6 +451,7 @@ void AkMod_Shutdown(void)
 
     // Reverse-order module shutdown
     ak::gm_store::Shutdown();
+    ak::story_injector::Shutdown();
     ak::battle_trainer::Shutdown();
     ak::illust_fallback::Shutdown();
     ak::net_redirect::Shutdown();
