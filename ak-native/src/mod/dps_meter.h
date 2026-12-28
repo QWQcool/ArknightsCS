@@ -17,6 +17,8 @@ namespace ak::dps_meter {
 
 void OnIl2CppReady(int64_t fpOneRaw, int32_t modValueSize);
 void OnBattleTick(Il2CppObject *bc);
+void OnUnitBorn(Il2CppObject *unit);
+void OnUnitFinished(Il2CppObject *unit);
 void OnModifierApplied(Il2CppObject *target, Il2CppObject *mod);
 void OnBattleEnd(bool victory);
 
@@ -29,6 +31,8 @@ void SetVisible(bool visible);
 bool IsVisible();
 void SetAutoUpload(bool enabled);
 bool IsAutoUpload();
+void SetOfflineMode(bool offline);
+bool IsOfflineMode();
 
 void Shutdown();
 

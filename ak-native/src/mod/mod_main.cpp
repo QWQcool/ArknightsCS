@@ -181,6 +181,7 @@ DWORD WINAPI ModWorkerThread(LPVOID)
         Log("[mod] standalone/offline client mode active: skipping :8444 admin_client, gm_store & director_store polling");
     ak::battle_trainer::Init(&g_cfg);
     ak::illust_fallback::InitConfig(&g_cfg);
+    ak::dps_meter::SetOfflineMode(!adminSyncEnabled);
     if (!adminSyncEnabled)
         ak::dps_meter::SetAutoUpload(false);
     if (InterlockedCompareExchange(&g_stop, 0, 0))

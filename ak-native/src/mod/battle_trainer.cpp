@@ -125,6 +125,7 @@ using BcFixedUpdateFn     = void (*)(Il2CppObject *self, const MethodInfo *metho
 using BcUpdateFn          = void (*)(Il2CppObject *self, const MethodInfo *method);
 using BcDoFinishGameFn    = void (*)(Il2CppObject *self, int32_t result, uint8_t silent, const MethodInfo *method);
 using BcOnUnitBornFn      = void (*)(Il2CppObject *self, Il2CppObject *unit, const MethodInfo *method);
+using BcOnCharFinishedFn  = void (*)(Il2CppObject *self, Il2CppObject *ch, int32_t reason, const MethodInfo *method);
 using BcGetAvailCntFn     = int32_t (*)(Il2CppObject *self, int32_t side, const MethodInfo *method);
 using BcSetTimeScaleFn    = void (*)(Il2CppObject *self, float scale, const MethodInfo *method);
 using BcBool0Fn           = bool (*)(Il2CppObject *self, const MethodInfo *method);
@@ -145,6 +146,7 @@ void *g_origBcFixedUpdateRaw       = nullptr;
 void *g_origBcUpdateRaw            = nullptr;
 void *g_origBcDoFinishRaw          = nullptr;
 void *g_origBcOnUnitBornRaw        = nullptr;
+void *g_origBcOnCharFinishedRaw    = nullptr;
 void *g_origBcGetAvailCntRaw       = nullptr;
 void *g_origBcSetTimeScaleRaw      = nullptr;
 void *g_origBcDisableDragRaw       = nullptr;
@@ -723,6 +725,7 @@ void DetourBcUpdate(Il2CppObject *self, const MethodInfo *method)
     }
 
     g_battleCtrl.store(self, std::memory_order_release);
+    ak::dps_meter::OnBattleTick(self);
     if (orig) orig(self, method);
     if (g_fast.enabled.load(std::memory_order_relaxed) && self &&
         (g_pendingKillAll.load(std::memory_order_relaxed) ||
@@ -737,7 +740,7 @@ void DetourBcDoFinishGame(Il2CppObject *self, int32_t result, uint8_t silent, co
     DetourScope scope(g_inFlightDetours);
     if (g_battleCtrl.load(std::memory_order_relaxed) == self)
     {
-        ak::dps_meter::OnBattleEnd(true);
+        ak::dps_meter::OnBattleEnd(result == 1);
         ak::op_mods::OnBattleEnd();
         g_battleCtrl.store(nullptr, std::memory_order_release);
         g_pendingKillAll.store(false, std::memory_order_release);
@@ -752,7 +755,16 @@ void DetourBcOnUnitBorn(Il2CppObject *self, Il2CppObject *unit, const MethodInfo
     DetourScope scope(g_inFlightDetours);
     if (auto orig = LoadTramp<BcOnUnitBornFn>(g_origBcOnUnitBornRaw))
         orig(self, unit, method);
+    ak::dps_meter::OnUnitBorn(unit);
     ak::op_mods::OnUnitBorn(unit);
+}
+
+void DetourBcOnCharFinished(Il2CppObject *self, Il2CppObject *ch, int32_t reason, const MethodInfo *method)
+{
+    DetourScope scope(g_inFlightDetours);
+    ak::dps_meter::OnUnitFinished(ch);
+    if (auto orig = LoadTramp<BcOnCharFinishedFn>(g_origBcOnCharFinishedRaw))
+        orig(self, ch, reason, method);
 }
 
 int32_t DetourBcGetAvailCnt(Il2CppObject *self, int32_t side, const MethodInfo *method)
@@ -1394,6 +1406,7 @@ void InstallBattleHooks()
     TryHook(g_clsBattleCtrl, "Update", 0, (void *)DetourBcUpdate, g_origBcUpdateRaw, active, total);
     TryHook(g_clsBattleCtrl, "_DoFinishGame", 2, (void *)DetourBcDoFinishGame, g_origBcDoFinishRaw, active, total);
     TryHook(g_clsBattleCtrl, "OnUnitBorn", 1, (void *)DetourBcOnUnitBorn, g_origBcOnUnitBornRaw, active, total);
+    TryHook(g_clsBattleCtrl, "OnCharacterFinished", 2, (void *)DetourBcOnCharFinished, g_origBcOnCharFinishedRaw, active, total);
     TryHook(g_clsBattleCtrl, "GetRemainingAvailableCharacterCnt", 1, (void *)DetourBcGetAvailCnt, g_origBcGetAvailCntRaw, active, total);
     TryHook(g_clsBattleCtrl, "set_timeScale", 1, (void *)DetourBcSetTimeScale, g_origBcSetTimeScaleRaw, active, total);
     TryHook(g_clsBattleCtrl, "get_disableDragCard", 0, (void *)DetourBcDisableDrag, g_origBcDisableDragRaw, active, total);
@@ -1661,6 +1674,7 @@ void Shutdown()
     ClearTramp(g_origBcUpdateRaw);
     ClearTramp(g_origBcDoFinishRaw);
     ClearTramp(g_origBcOnUnitBornRaw);
+    ClearTramp(g_origBcOnCharFinishedRaw);
     ClearTramp(g_origBcGetAvailCntRaw);
     ClearTramp(g_origBcSetTimeScaleRaw);
     ClearTramp(g_origBcDisableDragRaw);
