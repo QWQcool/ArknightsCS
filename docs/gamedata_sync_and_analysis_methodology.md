@@ -39,7 +39,7 @@
 
 > ⚠️ **避坑提醒（实测踩坑）**：`yuanyan3060/ArknightsGameResource` 将 C# 枚举序列化为**整数**（如 `"rarity": 5`、`"type": 1`、`"modeId": 0`），直接导入会导致 `ak-server` `/rlv2/createGame` 返回 `404` 及特殊干员分组全空。`sync-gamedata.py --check` 已内置字符串枚举校验守卫，严禁直接覆盖使用整型枚举表。
 
-版权数据表严格保存在 `.gitignore` 忽略的 `ak-server/res/excel/` 中，不入 Git 仓库。
+离线数据表快照随仓存放在 `ak-server/res/excel/`（开箱即用）；后续追平官服热更时仍通过 `scripts/sync-gamedata.py` 原地更新并用 `--analyze` 生成差异报告。
 
 ### L3：上游私服参考（协议/赛季变更对照）
 当 L1 显示 `clientVersion` 或 `funcVer` 变更、或肉鸽/危机合约新赛季结构变化时，比对：

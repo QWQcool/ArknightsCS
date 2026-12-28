@@ -1,6 +1,6 @@
 # 致谢与授权声明（NOTICE）
 
-`ArknightsCS` 是一个面向个人学习、本地单机机制研究与集成战略（肉鸽）体验增强的自主维护项目。本项目**不包含、不分发**任何鹰角网络（Hypergryph）的游戏客户端本体、美术资源或版权数据表（`ak-server/res/excel/` 已加入 `.gitignore`，需用户在本机通过 `scripts/sync-gamedata.py` 自行同步）。
+`ArknightsCS` 是一个面向个人学习、本地单机机制研究与集成战略（肉鸽）体验增强的自主维护项目。本项目**不包含、不分发**任何鹰角网络（Hypergryph）的游戏客户端本体或美术资源；为便于个人离线学习与开箱直玩，仓库随附了 `ak-server/res/excel/` 离线 JSON 数据表快照（仍可通过 `scripts/sync-gamedata.py` 在本机自行更新），其全部版权归鹰角网络（Hypergryph）所有。
 
 ## 上游项目致谢与授权说明
 

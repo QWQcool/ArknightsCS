@@ -15,7 +15,7 @@
 
 </div>
 
-> 本仓库**不包含、不分发**任何游戏客户端本体、编译产物 `.dll` 或鹰角网络版权数据表（`ak-server/res/excel/` 已 `.gitignore`，由 `scripts/sync-gamedata.py` 在本机自行同步）。各上游授权与协议详见 [NOTICE.md](NOTICE.md)。
+> 本仓库**不包含、不分发**任何游戏客户端本体（`Arknights.exe`）；为方便免编译开箱直玩，随仓内置了预编译原生双 DLL（`ak-native/build/ak_bootstrap.dll`、`ak-native/build/ak_mod.dll`）与离线数据表快照（`ak-server/res/excel/`，仍可随时通过 `scripts/sync-gamedata.py` 追平最新官服）。游戏数据与角色等版权归鹰角网络（Hypergryph）所有，各上游授权与协议详见 [NOTICE.md](NOTICE.md)。
 
 ---
 
@@ -87,7 +87,7 @@ flowchart LR
   end
 
   subgraph Storage["本地数据与外部联动"]
-    Excel["res/excel/ (.gitignore 版权表)"]
+    Excel["res/excel/ (随仓离线数据表)"]
     Save["multi_sav/ 与 save/ (SL 快照 / 工坊产物)"]
     Sim["外部浏览器模拟器 (arksim-v2 JSON 互导)"]
   end
@@ -116,13 +116,14 @@ ArknightsCS/
 │   │   └── admin_app.py               # 独立管理端 FastAPI 应用（严禁挂载到游戏端口 :8443）
 │   ├── web-gm/                        # 100% 离线暗黑工业风 10 页 Web GM 控制台（原生 ES Modules: js/*.js，零 CDN/零构建）
 │   ├── conf/ & data/                  # 服务配置与非版权模板
-│   ├── res/excel/                     # (.gitignore) 版权数据表，通过 scripts/sync-gamedata.py 本地同步
+│   ├── res/excel/                     # 随仓内置离线数据表快照（可用 scripts/sync-gamedata.py 追平最新官服）
 │   └── tests/                         # 六期肉鸽模拟测试 + 11 套无头 pytest 回归测试（含无版权表 CI 契约测试）
 ├── ak-native/                         # 基于 il2cpp-mod-template 改造的方案 C 改良双 DLL（MIT / 开源 C++20）
 │   ├── src/bootstrap/                 # ak_bootstrap.dll：系统加载器壳、DX11 ImGui 1.91.0、exit_guard、Shadow Copy 热重载
 │   ├── src/mod/                       # ak_mod.dll：非阻塞 WinHTTP :8444 联动、原生立绘兜底/PNG 替换、6 页中文 ImGui、IL2CPP 工具箱
 │   ├── il2cpp_core/                   # 纯导出 IL2CPP 反射层（零硬编码偏移）
 │   ├── third_party/imgui/             # Dear ImGui 1.91.0（DX11 + 完整中文字体支持）
+│   ├── build/                         # 随仓预编译 ak_bootstrap.dll & ak_mod.dll（免编译开箱直玩）
 │   └── build.ps1                      # 增量构建 ak_bootstrap.dll 与 ak_mod.dll（自动调用便携 Zig 0.17.0 或 MinGW-w64）
 ├── assets/custom_illusts/             # 本地自定义立绘 .png 目录（内置 1024×1024 透明底 _placeholder.png 与 illust_fallback.json）
 ├── docs/
@@ -136,7 +137,7 @@ ArknightsCS/
 ├── patches/                           # Frida 侧客户端包装与立绘兜底（仅 -Mode Frida 时启用）
 ├── client/                            # submodule -> pfyy/OpenBachelorC（保留作为 PC 本地代理启动基线）
 ├── scripts/
-│   ├── setup.ps1                      # 一键安装 ak-server/.venv、同步数据表、编译 ak-native、初始化 client
+│   ├── setup.ps1                      # 一键安装 ak-server/.venv、复用/校验预编译双 DLL 与数据表（缺失时自动同步/编译）、初始化 client
 │   ├── sync-gamedata.py               # 独立拉取最新官服 res/excel 数据表、版本检查(--check-live)与变更分析(--analyze)
 │   ├── verify-client-symbols.py       # 大版本离线符号哨兵（扫描 Qt5/libcurl 与 IL2CPP global-metadata.dat v29）
 │   ├── import-save.py                 # 离线智能存档导入/预览/备份回滚 CLI（支持 B服/官服/森空岛/MAA）
@@ -200,7 +201,7 @@ git clone --recursive https://github.com/QWQcool/ArknightsCS.git
 cd ArknightsCS
 .\scripts\setup.ps1
 ```
-`setup.ps1` 会自动创建 `ak-server/.venv`、同步官服数据表（如缺失）、自动检测或下载便携 Zig 0.17.0 工具链并编译 `ak_bootstrap.dll` + `ak_mod.dll`，同时准备 `client/.venv`。
+`setup.ps1` 会自动创建 `ak-server/.venv` 与 `client/.venv`，并直接复用随仓内置的 `ak-server/res/excel/` 与预编译 `ak_bootstrap.dll` + `ak_mod.dll`（免编译器开箱直玩）；仅在缺失或传入 `-RebuildNative` 时才会自动同步数据表或下载便携 Zig 0.17.0 重新编译。
 
 ### 2. 为官服 / B 服 PC 客户端打补丁（可逆，自动备份 `.bak`）
 ```powershell

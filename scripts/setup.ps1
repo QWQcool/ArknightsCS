@@ -2,7 +2,8 @@ param(
     [switch]$SkipServer,
     [switch]$SkipGamedata,
     [switch]$SkipNative,
-    [switch]$SkipClient
+    [switch]$SkipClient,
+    [switch]$RebuildNative
 )
 
 $ErrorActionPreference = "Stop"
@@ -49,11 +50,18 @@ if (-not $SkipGamedata) {
     }
 }
 
-# 3. Build native C++ Dual-DLL (ak_bootstrap.dll + ak_mod.dll)
+# 3. Native C++ Dual-DLL (ak_bootstrap.dll + ak_mod.dll)
 if (-not $SkipNative) {
-    Write-Host "==> Building ak-native Dual-DLL (ak_bootstrap.dll + ak_mod.dll)..." -ForegroundColor Cyan
-    & (Join-Path $Root "scripts\build-native.ps1")
-    if ($LASTEXITCODE -ne 0) { throw "build-native.ps1 failed" }
+    $NativeBuildDir = Join-Path $Root "ak-native\build"
+    $BootDll = Join-Path $NativeBuildDir "ak_bootstrap.dll"
+    $ModDll = Join-Path $NativeBuildDir "ak_mod.dll"
+    if ((-not $RebuildNative) -and (Test-Path -LiteralPath $BootDll -PathType Leaf) -and (Test-Path -LiteralPath $ModDll -PathType Leaf)) {
+        Write-Host "==> Reusing prebuilt ak-native Dual-DLL (ak_bootstrap.dll & ak_mod.dll; pass -RebuildNative to recompile)" -ForegroundColor DarkGray
+    } else {
+        Write-Host "==> Building ak-native Dual-DLL (ak_bootstrap.dll + ak_mod.dll)..." -ForegroundColor Cyan
+        & (Join-Path $Root "scripts\build-native.ps1")
+        if ($LASTEXITCODE -ne 0) { throw "build-native.ps1 failed" }
+    }
 }
 
 # 4. Optional OpenBachelorC client submodule (for local proxy launch)

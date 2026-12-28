@@ -18,8 +18,7 @@ Thumbs.db
 tmp/
 ak_exe_filepath.txt
 
-# Copyrighted official game data tables (synced locally via scripts/sync-gamedata.py)
-ak-server/res/excel/
+# Optional alternate-region / archive game data directories (main ak-server/res/excel/ is bundled in-repo)
 ak-server/res_en/
 ak-server/res_2461/
 
@@ -31,8 +30,8 @@ ak-server/mod/
 ak-server/mod_windows/
 ak-server/tmp/
 
-# Native C++ build outputs & portable toolchains
-ak-native/build/
+# Native C++ build outputs & portable toolchains (prebuilt Dual-DLLs are tracked for out-of-the-box play)
+ak-native/build/*
 tools/
 *.dll
 *.o
@@ -40,3 +39,5 @@ tools/
 *.pdb
 *.lib
 *.exp
+!ak-native/build/ak_bootstrap.dll
+!ak-native/build/ak_mod.dll

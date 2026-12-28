@@ -1,4 +1,6 @@
-build/
+build/*
+!build/ak_bootstrap.dll
+!build/ak_mod.dll
 ak_native.ini
 *.log
 ak_tools.ini
