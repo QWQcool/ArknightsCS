@@ -244,6 +244,8 @@ if ($Target -eq "All" -or $Target -eq "Mod") {
         "net_redirect"          = @{ lang = "cpp"; src = "src/mod/net_redirect.cpp" }
         "illust_fallback"       = @{ lang = "cpp"; src = "src/mod/illust_fallback.cpp" }
         "battle_trainer"        = @{ lang = "cpp"; src = "src/mod/battle_trainer.cpp" }
+        "operator_mod_runtime"  = @{ lang = "cpp"; src = "src/mod/operator_mod_runtime.cpp" }
+        "dps_meter"             = @{ lang = "cpp"; src = "src/mod/dps_meter.cpp" }
         "admin_client"          = @{ lang = "cpp"; src = "src/mod/admin_client.cpp" }
         "gm_store"              = @{ lang = "cpp"; src = "src/mod/gm_store.cpp" }
         "toolbox_bridge"        = @{ lang = "cpp"; src = "src/mod/toolbox_bridge.cpp" }

@@ -18,11 +18,13 @@
 
 #include "admin_client.h"
 #include "battle_trainer.h"
+#include "dps_meter.h"
 #include "gm_store.h"
 #include "illust_fallback.h"
 #include "mini_json.h"
 #include "mod_state.h"
 #include "net_redirect.h"
+#include "operator_mod_runtime.h"
 #include "toolbox_bridge.h"
 #include "core/log.h"
 #include "core/uikit.h"
@@ -1559,6 +1561,41 @@ void DrawTrainerSyncSubTab()
     ImGui::TextColored(st.enabled ? ui::kOk : ui::kWarn,
                        "[%s | %.2fx]", st.enabled ? "已启用" : "已暂停", st.speed_mult);
     ImGui::TextDisabled("  F7 开关修改器 | F8 倍速循环 (1x->2x->4x->1x) | F9 秒杀全敌 | F10 直接胜利 (仅战斗中且 ImGui 未捕获键盘时生效)");
+
+    ImGui::Separator();
+    ImGui::TextColored(ui::kAccent, "实时 DPS 浮窗 & 干员魔改注入");
+    bool dpsVis = ak::dps_meter::IsVisible();
+    if (ImGui::Checkbox("显示实时 DPS 浮窗 (F6)", &dpsVis))
+        ak::dps_meter::SetVisible(dpsVis);
+    ImGui::SameLine(0, 18);
+    bool autoUp = ak::dps_meter::IsAutoUpload();
+    if (ImGui::Checkbox("战后自动上报战报至 :8444", &autoUp))
+        ak::dps_meter::SetAutoUpload(autoUp);
+    ImGui::SameLine(0, 14);
+    if (ui::Primary("立即上报战报"))
+        ak::dps_meter::UploadNow();
+    ImGui::SameLine();
+    if (ui::Secondary("清空 DPS 统计"))
+        ak::dps_meter::Reset();
+
+    {
+        auto ms = ak::op_mods::GetSummary();
+        ui::Dot(ms.il2cpp_ready ? (ms.rule_count > 0 ? ui::kOk : ui::kAccent) : ui::kWarn);
+        ImGui::SameLine(0, 6);
+        ImGui::Text("干员魔改注入状态: 规则=%d | rev=#%d | 本局注入=%d | 已解析属性=%d",
+                    ms.rule_count, ms.revision, ms.injected_unit_count, ms.resolved_attr_types);
+        if (ImGui::IsItemHovered() && !ms.active_char_ids.empty())
+        {
+            ImGui::BeginTooltip();
+            ImGui::TextColored(ui::kAccent, "已启用魔改干员 (%d):", (int)ms.active_char_ids.size());
+            for (const auto &cid : ms.active_char_ids)
+                ImGui::BulletText("%s", cid.c_str());
+            ImGui::EndTooltip();
+        }
+        ImGui::SameLine(0, 12);
+        if (ui::Secondary("刷新魔改规则"))
+            ak::gm_store::RefreshModSummary(false);
+    }
 
     if (!st.recent_commands.empty())
     {

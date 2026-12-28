@@ -2,6 +2,7 @@
 #include "gm_store.h"
 #include "admin_client.h"
 #include "battle_trainer.h"
+#include "operator_mod_runtime.h"
 #include "core/log.h"
 
 #include <algorithm>
@@ -1238,7 +1239,10 @@ void RefreshModSummary(bool quiet)
         int count = 0;
         if (v.IsObject())
         {
-            if (v.Has("active_count"))
+            int runtimeCount = ak::op_mods::UpdateFromActiveModsJson(v);
+            if (v.GetObj("mods"))
+                count = runtimeCount;
+            else if (v.Has("active_count"))
                 count = v.GetInt("active_count", 0);
             else if (v.Has("count"))
                 count = v.GetInt("count", 0);
@@ -1248,8 +1252,6 @@ void RefreshModSummary(bool quiet)
                 count = (int)a->size();
             else if (const auto *a = v.GetArray("items"))
                 count = (int)a->size();
-            else if (const auto *o = v.GetObj("mods"))
-                count = (int)o->size();
             else if (const auto *o = v.GetObj("active"))
                 count = (int)o->size();
             else if (v.Has("total"))
@@ -1262,6 +1264,24 @@ void RefreshModSummary(bool quiet)
         std::lock_guard<std::mutex> lk(g_mu);
         g_activeModCount = std::max(0, count);
     });
+}
+
+void PostBattleReport(const ak::json::Value &report)
+{
+    if (!g_active.load()) return;
+    ak::admin_client::PostJsonAsync("/api/admin/reports", ak::json::Dump(report),
+        [](const ak::admin_client::HttpResponse &r) {
+            if (!g_active.load()) return;
+            if (!r.ok)
+            {
+                std::string err = ExtractErrorDetail(r);
+                SetToast(false, "战报上报失败: " + err);
+                Log("[gm_store] WARN: POST /api/admin/reports -> %s", err.c_str());
+                return;
+            }
+            SetToast(true, "战报已上报至 :8444");
+            Log("[gm_store] POST /api/admin/reports -> HTTP %d OK", r.status_code);
+        });
 }
 
 void SyncTrainerState(bool quiet)

@@ -46,6 +46,7 @@
       <button class="tab" data-tab="gacha-sandbox">抽卡 &amp; 生息演算</button>
       <button class="tab" data-tab="slots-illusts">存档槽位 &amp; 立绘工坊</button>
       <button class="tab" data-tab="mod-sandbox">干员魔改 &amp; 录像</button>
+      <button class="tab" data-tab="studio">肉鸽工坊 &amp; 战报</button>
     </nav>
 
     <main class="content">
@@ -1139,6 +1140,285 @@
             </div>
             <div class="note-box">
               如需 Android 真机或 MuMu 12 模拟器通过局域网连接，请以管理员身份运行 <span class="mono">scripts/setup-lan.ps1 -Enable</span> 开启监听与防火墙放行，并在客户端中填写上方裸 <span class="mono">IP:PORT</span>。
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 10: Roguelike Maker Studio, Rules, Tech Tree & Battle DPS Reports -->
+      <section class="tab-panel" id="tab-studio">
+        <!-- Sub-section A: Visual SVG Roguelike Map & Route Editor -->
+        <div class="card">
+          <div class="card-header">
+            <div class="inline-group">
+              <h2>肉鸽工坊可视化地图编辑器</h2>
+              <span class="tag tag-cyan" id="studio-pack-mode-tag">未加载</span>
+              <span class="tag mono" id="studio-pack-stats-tag">0 层 · 0 节点</span>
+            </div>
+            <button class="btn btn-ghost btn-sm" id="btn-studio-refresh-packs">刷新包列表</button>
+          </div>
+
+          <div class="studio-toolbar">
+            <select id="studio-pack-select" class="input studio-pack-select" aria-label="选择肉鸽地图包">
+              <option value="">(加载中...)</option>
+            </select>
+            <button class="btn btn-ghost btn-sm" id="btn-studio-new-pack">新建自制包</button>
+            <button class="btn btn-cyan btn-sm" id="btn-studio-save-pack">保存自制包</button>
+            <button class="btn btn-rose btn-sm" id="btn-studio-delete-pack">删除包</button>
+            <button class="btn btn-ghost btn-sm" id="btn-studio-export-pack">导出 .akrogue.json</button>
+            <label class="btn btn-ghost btn-sm file-btn">
+              导入 .akrogue.json
+              <input type="file" id="studio-import-file" accept=".json,application/json" hidden />
+            </label>
+            <button class="btn btn-amber btn-sm studio-apply-btn" id="btn-studio-apply-pack">注入当前肉鸽对局</button>
+          </div>
+
+          <div class="studio-meta-panel">
+            <div class="studio-meta-grid">
+              <div class="field-row">
+                <label for="studio-pack-id">包 ID (pack.id)</label>
+                <input type="text" id="studio-pack-id" class="input mono" placeholder="custom_pack_01" />
+              </div>
+              <div class="field-row">
+                <label for="studio-pack-name">包名称 (pack.name)</label>
+                <input type="text" id="studio-pack-name" class="input" placeholder="自定义肉鸽路线" />
+              </div>
+              <div class="field-row">
+                <label for="studio-pack-theme">主题 (pack.theme)</label>
+                <select id="studio-pack-theme" class="input mono">
+                  <option value="rogue_1">rogue_1 傀影与猩红孤钻</option>
+                  <option value="rogue_2">rogue_2 水月与深蓝之树</option>
+                  <option value="rogue_3">rogue_3 探索者的银凇止境</option>
+                  <option value="rogue_4">rogue_4 萨卡兹的无终奇语</option>
+                  <option value="rogue_5" selected>rogue_5 岁的界园志异</option>
+                  <option value="rogue_6">rogue_6 沉沦者的黑流树海</option>
+                </select>
+              </div>
+              <div class="field-row studio-meta-desc">
+                <label for="studio-pack-desc">说明 (pack.desc)</label>
+                <input type="text" id="studio-pack-desc" class="input" placeholder="路线特色、BOSS 编排或开局说明" />
+              </div>
+            </div>
+            <div class="studio-bonus-grid">
+              <div class="studio-bonus-label mono">START BONUS</div>
+              <div class="field-row">
+                <label for="studio-bonus-gold">初始源石锭 (gold)</label>
+                <input type="number" id="studio-bonus-gold" class="input mono" value="0" min="0" />
+              </div>
+              <div class="field-row">
+                <label for="studio-bonus-hope">初始希望 (hope)</label>
+                <input type="number" id="studio-bonus-hope" class="input mono" value="0" min="0" />
+              </div>
+              <div class="field-row">
+                <label for="studio-bonus-hp">初始生命 (hp)</label>
+                <input type="number" id="studio-bonus-hp" class="input mono" value="0" min="0" />
+              </div>
+              <div class="field-row">
+                <label for="studio-bonus-shield">初始护盾 (shield)</label>
+                <input type="number" id="studio-bonus-shield" class="input mono" value="0" min="0" />
+              </div>
+            </div>
+          </div>
+
+          <div class="studio-zone-bar">
+            <div class="studio-zone-tabs" id="studio-zone-tabs"></div>
+            <div class="inline-group">
+              <button class="btn btn-emerald btn-sm" id="btn-studio-add-zone">+ 新增层</button>
+              <button class="btn btn-rose btn-sm" id="btn-studio-del-zone">- 删除当前层</button>
+            </div>
+          </div>
+
+          <div class="studio-editor-grid">
+            <div class="sub-panel studio-canvas-panel">
+              <div class="studio-canvas-toolbar">
+                <div class="inline-group">
+                  <button class="btn btn-cyan btn-sm" id="btn-studio-add-node">+ 添加节点</button>
+                  <button class="btn btn-ghost btn-sm studio-link-btn" id="btn-studio-link-mode">连线模式</button>
+                  <button class="btn btn-rose btn-sm" id="btn-studio-del-node">删除选中节点</button>
+                  <button class="btn btn-ghost btn-sm" id="btn-studio-auto-layout">自动排版</button>
+                </div>
+                <span class="muted small-meta studio-canvas-hint" id="studio-canvas-hint">拖拽节点可吸附网格 (0..7 × 0..4)</span>
+              </div>
+
+              <div class="studio-svg-wrap">
+                <svg id="studio-map-svg" viewBox="0 0 880 420" role="img" aria-label="肉鸽分层地图编辑器"></svg>
+              </div>
+
+              <div class="studio-legend" id="studio-node-legend"></div>
+            </div>
+
+            <div class="sub-panel studio-inspector-panel">
+              <div class="card-header studio-inspector-header">
+                <h3 class="sub-title" style="margin:0;">节点检查器 (Inspector)</h3>
+                <span class="tag mono" id="studio-node-id-badge">未选中</span>
+              </div>
+
+              <div id="studio-inspector-empty" class="empty-cell">
+                点击左侧画布中的节点以编辑类型、关卡、终点标记与连线。
+              </div>
+
+              <div id="studio-inspector-body" class="form-stack hidden">
+                <div class="studio-coord-bar">
+                  <span class="mono">ID: <strong id="studio-ins-id">--</strong></span>
+                  <span class="mono">坐标: <strong id="studio-ins-coord">(0, 0)</strong></span>
+                </div>
+
+                <div class="field-row">
+                  <label for="studio-ins-type">节点类型 (type)</label>
+                  <select id="studio-ins-type" class="input">
+                    <option value="BATTLE">BATTLE · 战斗 (作战)</option>
+                    <option value="ELITE">ELITE · 紧急 (紧急作战)</option>
+                    <option value="BOSS">BOSS · 首领 (险路恶敌)</option>
+                    <option value="SHOP">SHOP · 商店 (诡意行商)</option>
+                    <option value="REST">REST · 休整 (安全屋)</option>
+                    <option value="ENCOUNTER">ENCOUNTER · 事件 (不期而遇)</option>
+                    <option value="TREASURE">TREASURE · 宝藏 (失落财宝)</option>
+                    <option value="WISH">WISH · 祈愿 (得偿所愿)</option>
+                    <option value="SACRIFICE">SACRIFICE · 献祭 (幕间/献祭)</option>
+                    <option value="BATTLE_SHOP">BATTLE_SHOP · 战商 (先战后商)</option>
+                    <option value="PORTAL">PORTAL · 传送 (兴致盎然/传送)</option>
+                  </select>
+                </div>
+
+                <label class="switch-row studio-switch-compact">
+                  <div>
+                    <div class="switch-title">层终点标记 (zone_end)</div>
+                    <div class="switch-desc">勾选后显示金色星标并视为本层出口</div>
+                  </div>
+                  <input type="checkbox" id="studio-ins-zone-end" class="toggle-input" />
+                </label>
+
+                <div class="field-row">
+                  <label for="studio-ins-stage">关卡 ID (stage_id)</label>
+                  <input type="text" id="studio-ins-stage" class="input mono" placeholder="如 ro5_n_1_2 或留空随机" />
+                </div>
+
+                <div class="studio-stage-picker">
+                  <div class="search-bar studio-stage-search">
+                    <input type="text" id="studio-stage-query" class="input input-sm" placeholder="搜索当前主题关卡名/ID..." />
+                    <button class="btn btn-cyan btn-sm" id="btn-studio-stage-search">查关</button>
+                  </div>
+                  <div class="studio-stage-results" id="studio-stage-results">
+                    <div class="muted small-meta studio-stage-empty">输入关键词或点击「查关」一键填入 stage_id</div>
+                  </div>
+                </div>
+
+                <div class="field-row">
+                  <label>出边列表 (Outgoing Edges · next)</label>
+                  <div class="studio-edges-list" id="studio-ins-edges">
+                    <span class="muted small-meta">无出边</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Sub-section B: Endless / Seed / Chaos Rules & 20-Node Tech Tree -->
+        <div class="card">
+          <div class="card-header">
+            <div class="inline-group">
+              <h2>无尽深渊 / 种子局 / 混沌规则</h2>
+              <span class="tag tag-amber">STUDIO RULES</span>
+            </div>
+            <div class="inline-group">
+              <button class="btn btn-ghost btn-sm" id="btn-studio-refresh-rules">刷新规则</button>
+              <button class="btn btn-cyan btn-sm" id="btn-studio-save-rules">保存规则</button>
+            </div>
+          </div>
+
+          <div class="studio-rules-grid">
+            <label class="switch-row">
+              <div>
+                <div class="switch-title">无尽深渊模式 (endless_mode)</div>
+                <div class="switch-desc">通关第 5/6 层后循环进阶并提升敌方数值</div>
+              </div>
+              <input type="checkbox" id="studio-rule-endless" class="toggle-input" />
+            </label>
+
+            <label class="switch-row">
+              <div>
+                <div class="switch-title">盲盒 1 锭商店 (chaos_blind_shop)</div>
+                <div class="switch-desc">商店商品全部 1 源石锭随机盲盒抽选</div>
+              </div>
+              <input type="checkbox" id="studio-rule-blind-shop" class="toggle-input" />
+            </label>
+
+            <label class="switch-row">
+              <div>
+                <div class="switch-title">锁定阵容挑战 (chaos_locked_squad)</div>
+                <div class="switch-desc">开局锁定初始阵容，考验精简构筑通关</div>
+              </div>
+              <input type="checkbox" id="studio-rule-locked-squad" class="toggle-input" />
+            </label>
+
+            <label class="switch-row">
+              <div>
+                <div class="switch-title">赌狗随机招募 (chaos_gacha_recruit)</div>
+                <div class="switch-desc">招募券结果改为全池随机干员盲抽</div>
+              </div>
+              <input type="checkbox" id="studio-rule-gacha-recruit" class="toggle-input" />
+            </label>
+
+            <div class="sub-panel studio-rule-input-card">
+              <div class="field-row">
+                <label for="studio-rule-seed">固定种子 (custom_seed)</label>
+                <input type="text" id="studio-rule-seed" class="input mono" placeholder="留空随机，例如 RHODES-2026" />
+              </div>
+            </div>
+
+            <div class="sub-panel studio-rule-input-card">
+              <div class="field-row">
+                <label for="studio-rule-active-pack">开局自动注入的自制包 (active_pack_id)</label>
+                <select id="studio-rule-active-pack" class="input mono">
+                  <option value="">(无 - 使用原版地图)</option>
+                </select>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div class="inline-group">
+              <h2>20 节点自制科技树</h2>
+              <span class="tag tag-emerald mono" id="studio-tech-badge">已激活 0 / 20</span>
+            </div>
+            <div class="inline-group">
+              <button class="btn btn-emerald btn-sm" id="btn-studio-tech-all-on">全部解锁</button>
+              <button class="btn btn-ghost btn-sm" id="btn-studio-tech-all-off">全部关闭</button>
+              <button class="btn btn-ghost btn-sm" id="btn-studio-tech-refresh">刷新</button>
+            </div>
+          </div>
+
+          <div class="studio-tech-grid" id="studio-tech-grid">
+            <div class="empty-cell" style="grid-column:1 / -1;">等待加载 20 节点科技树...</div>
+          </div>
+        </div>
+
+        <!-- Sub-section C: Battle DPS Reports Wall -->
+        <div class="card">
+          <div class="card-header">
+            <div class="inline-group">
+              <h2>实时战斗 DPS 战报墙</h2>
+              <span class="tag mono" id="studio-reports-cnt-tag">0 份战报</span>
+            </div>
+            <div class="inline-group">
+              <button class="btn btn-cyan btn-sm" id="btn-reports-refresh">刷新战报</button>
+              <button class="btn btn-rose btn-sm" id="btn-reports-clear">清空战报</button>
+            </div>
+          </div>
+
+          <div class="studio-reports-grid">
+            <div class="sub-panel studio-reports-list-panel">
+              <h3 class="sub-title">战报列表</h3>
+              <div class="studio-reports-list" id="studio-reports-list">
+                <div class="empty-cell">暂无战斗战报</div>
+              </div>
+            </div>
+
+            <div class="sub-panel studio-report-detail-panel" id="studio-report-detail">
+              <div class="empty-cell">请从左侧选择一份战报查看干员 DPS 构成与治疗/承伤明细。</div>
             </div>
           </div>
         </div>

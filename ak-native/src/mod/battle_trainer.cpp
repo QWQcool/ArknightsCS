@@ -1,6 +1,8 @@
 // battle_trainer.cpp — M4 IL2CPP in-battle trainer hooks & :8444 TrainerState sync
 #include "battle_trainer.h"
+#include "dps_meter.h"
 #include "illust_fallback.h"
+#include "operator_mod_runtime.h"
 #include "core/log.h"
 #include "hook/il2cpp_hook.h"
 #include "il2cpp/il2cpp_runtime.h"
@@ -97,6 +99,7 @@ MethodInfo *g_miTsGetOwner = nullptr;
 // Original detour trampolines (all carry trailing const MethodInfo*)
 using BcFixedUpdateFn     = void (*)(Il2CppObject *self, const MethodInfo *method);
 using BcDoFinishGameFn    = void (*)(Il2CppObject *self, uintptr_t a1, uintptr_t a2, const MethodInfo *method);
+using BcOnUnitBornFn      = void (*)(Il2CppObject *self, Il2CppObject *unit, const MethodInfo *method);
 using BcGetAvailCntFn     = int32_t (*)(Il2CppObject *self, uintptr_t side, const MethodInfo *method);
 using BcSetTimeScaleFn    = void (*)(Il2CppObject *self, float scale, const MethodInfo *method);
 using BcBool0Fn           = bool (*)(Il2CppObject *self, const MethodInfo *method);
@@ -114,6 +117,7 @@ using FogMarkNotInViewFn  = void (*)(Il2CppObject *self, uintptr_t a1, const Met
 
 BcFixedUpdateFn    g_origBcFixedUpdate = nullptr;
 BcDoFinishGameFn   g_origBcDoFinish = nullptr;
+BcOnUnitBornFn     g_origBcOnUnitBorn = nullptr;
 BcGetAvailCntFn    g_origBcGetAvailCnt = nullptr;
 BcSetTimeScaleFn   g_origBcSetTimeScale = nullptr;
 BcBool0Fn          g_origBcDisableDrag = nullptr;
@@ -410,6 +414,8 @@ void DetourBcFixedUpdate(Il2CppObject *self, const MethodInfo *method)
     {
         if (g_battleCtrl.load(std::memory_order_relaxed) == self)
         {
+            ak::dps_meter::OnBattleEnd(false);
+            ak::op_mods::OnBattleEnd();
             g_battleCtrl.store(nullptr, std::memory_order_release);
             g_pendingKillAll.store(false, std::memory_order_release);
             g_pendingWinBattle.store(false, std::memory_order_release);
@@ -419,6 +425,7 @@ void DetourBcFixedUpdate(Il2CppObject *self, const MethodInfo *method)
     }
 
     g_battleCtrl.store(self, std::memory_order_release);
+    ak::dps_meter::OnBattleTick(self);
     if (g_fast.enabled.load(std::memory_order_relaxed) && self)
     {
         ExecutePendingCommandsOnBattleThread(self);
@@ -443,11 +450,19 @@ void DetourBcDoFinishGame(Il2CppObject *self, uintptr_t a1, uintptr_t a2, const 
 {
     if (g_battleCtrl.load(std::memory_order_relaxed) == self)
     {
+        ak::dps_meter::OnBattleEnd(true);
+        ak::op_mods::OnBattleEnd();
         g_battleCtrl.store(nullptr, std::memory_order_release);
         g_pendingKillAll.store(false, std::memory_order_release);
         g_pendingWinBattle.store(false, std::memory_order_release);
     }
     g_origBcDoFinish(self, a1, a2, method);
+}
+
+void DetourBcOnUnitBorn(Il2CppObject *self, Il2CppObject *unit, const MethodInfo *method)
+{
+    g_origBcOnUnitBorn(self, unit, method);
+    ak::op_mods::OnUnitBorn(unit);
 }
 
 int32_t DetourBcGetAvailCnt(Il2CppObject *self, uintptr_t side, const MethodInfo *method)
@@ -493,7 +508,7 @@ int32_t DetourCardGetCost(Il2CppObject *self, const MethodInfo *method)
 {
     if (g_fast.enabled.load(std::memory_order_relaxed) && g_fast.zero_cost.load(std::memory_order_relaxed))
         return 0;
-    return g_origCardGetCost(self, method);
+    return ak::op_mods::AdjustCardCost(self, g_origCardGetCost(self, method));
 }
 
 bool DetourCardDontOccupy(Il2CppObject *self, const MethodInfo *method)
@@ -704,6 +719,7 @@ void DetourEntApplyMod(Il2CppObject *self, Il2CppObject *mod, uintptr_t a2, cons
         }
     }
     g_origEntApplyMod(self, mod, a2, method);
+    ak::dps_meter::OnModifierApplied(self, mod);
 }
 
 bool DetourEntIsHealFree(Il2CppObject *self, const MethodInfo *method)
@@ -857,6 +873,7 @@ void InstallBattleHooks()
     int active = 0, total = 0;
     TryHook(g_clsBattleCtrl, "FixedUpdate", 0, (void *)DetourBcFixedUpdate, g_origBcFixedUpdate, active, total);
     TryHook(g_clsBattleCtrl, "_DoFinishGame", 2, (void *)DetourBcDoFinishGame, g_origBcDoFinish, active, total);
+    TryHook(g_clsBattleCtrl, "OnUnitBorn", 1, (void *)DetourBcOnUnitBorn, g_origBcOnUnitBorn, active, total);
     TryHook(g_clsBattleCtrl, "GetRemainingAvailableCharacterCnt", 1, (void *)DetourBcGetAvailCnt, g_origBcGetAvailCnt, active, total);
     TryHook(g_clsBattleCtrl, "set_timeScale", 1, (void *)DetourBcSetTimeScale, g_origBcSetTimeScale, active, total);
     TryHook(g_clsBattleCtrl, "get_disableDragCard", 0, (void *)DetourBcDisableDrag, g_origBcDisableDrag, active, total);
@@ -898,6 +915,9 @@ void InstallBattleHooks()
     TryHook(g_clsTargetSelector, "get_forceIgnoreCamouflage", 0, (void *)DetourTsIgnoreCamo, g_origTsIgnoreCamo, active, total);
 
     TryHook(clsFog, "MarkNotInView", 1, (void *)DetourFogMarkNotInView, g_origFogMarkNotInView, active, total);
+
+    ak::op_mods::OnIl2CppReady(g_fpOneRaw);
+    ak::dps_meter::OnIl2CppReady(g_fpOneRaw, g_modValueSize);
 
     std::lock_guard<std::mutex> lk(g_mu);
     g_state.hooks_installed = (active > 0);
@@ -1099,6 +1119,9 @@ void Shutdown()
     g_pendingWinBattle.store(false, std::memory_order_release);
     g_battleCtrl.store(nullptr, std::memory_order_release);
     g_hooksInstalled.store(false, std::memory_order_release);
+
+    ak::dps_meter::Shutdown();
+    ak::op_mods::Shutdown();
 
     std::lock_guard<std::mutex> lk(g_mu);
     g_state.enabled = false;

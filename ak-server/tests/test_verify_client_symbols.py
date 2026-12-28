@@ -338,3 +338,80 @@ def test_verify_game_dir_full_il2cpp_synthetic(tmp_path: Path, monkeypatch):
     assert report["groups"]["net_redirect"]["required_missed"] == 0
     assert report["groups"]["illust_fallback"]["required_missed"] == 0
     assert report["groups"]["battle_trainer"]["required_missed"] == 0
+    assert report["groups"]["studio_s1"]["required_missed"] == 0
+    assert report["groups"]["studio_s1"]["passed"] == len(sentinel.IL2CPP_SPECS["studio_s1"])
+    assert report["groups"]["studio_s3_preview"]["required_missed"] == 0
+    assert report["groups"]["studio_s3_preview"]["passed"] == len(sentinel.IL2CPP_SPECS["studio_s3_preview"])
+
+
+def test_studio_optional_vs_required_missing(tmp_path: Path, monkeypatch):
+    # Only include studio_s1 symbols; omit studio_s3_preview to confirm optional misses keep ok=True
+    s1_classes = [
+        {
+            "name": "Attributes",
+            "namespace": "Torappu.Battle",
+            "byval": 2001,
+            "methods": [
+                ("GetRawValue", 1),
+                ("GetValue", 1),
+                ("OverwriteRawData", 3),
+                ("AddModifierToSingleAttribute", 2),
+                ("MarkAttributeDirty", 1),
+            ],
+        },
+        {
+            "name": "Modifier",
+            "namespace": "Torappu.Battle",
+            "byval": 2002,
+            "methods": [
+                ("get_source", 0),
+                ("get_originalSource", 0),
+                ("get_target", 0),
+                ("get_finalDelta", 0),
+                ("get_isCancelled", 0),
+                ("get_isHeal", 0),
+                ("get_isElementHeal", 0),
+                ("get_damageType", 0),
+            ],
+        },
+        {
+            "name": "Character",
+            "namespace": "Torappu.Battle",
+            "byval": 2003,
+            "methods": [("get_characterId", 0), ("get_isPlayerCharacter", 0)],
+        },
+        {
+            "name": "Entity",
+            "namespace": "Torappu.Battle",
+            "byval": 2004,
+            "methods": [("get_id", 0), ("get_attributes", 0)],
+        },
+        {
+            "name": "BattleController",
+            "namespace": "Torappu.Battle",
+            "byval": 2005,
+            "methods": [("OnUnitBorn", 1)],
+        },
+        {"name": "AttributeType", "namespace": "Torappu", "byval": 2006, "methods": []},
+        {"name": "DamageType", "namespace": "Torappu.Battle", "byval": 2007, "methods": []},
+    ]
+    meta_bytes = _build_synthetic_v29_metadata(s1_classes, extended_92=True)
+    meta_path = tmp_path / "Arknights_Data" / "il2cpp_data" / "Metadata" / "global-metadata.dat"
+    meta_path.parent.mkdir(parents=True)
+    meta_path.write_bytes(meta_bytes)
+
+    monkeypatch.setattr(sentinel, "inspect_patch_dll", lambda p: {"path": str(p), "exists": False, "imports": [], "highlighted_imports": []})
+    report = sentinel.verify_game_dir(tmp_path)
+
+    assert report["groups"]["studio_s1"]["passed"] == len(sentinel.IL2CPP_SPECS["studio_s1"])
+    assert report["groups"]["studio_s1"]["required_missed"] == 0
+    assert report["groups"]["studio_s3_preview"]["missed"] == len(sentinel.IL2CPP_SPECS["studio_s3_preview"])
+    assert report["groups"]["studio_s3_preview"]["required_missed"] == 0
+    # Other groups are intentionally absent here, so overall report fails only due to required misses outside studio_s3_preview
+    assert report["ok"] is False
+    expected_req_missed = sum(
+        g["required_missed"] for name, g in report["groups"].items() if name != "studio_s3_preview"
+    )
+    assert report["summary"]["required_missed"] == expected_req_missed
+    txt = sentinel.format_text(report, quiet=True)
+    assert "[OPT-MISS] studio_s3_preview: Torappu.RoguelikeChoiceSceneData" in txt

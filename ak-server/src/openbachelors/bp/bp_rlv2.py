@@ -2500,6 +2500,11 @@ class Rlv2GridTemplateMixin:
         cursor = self.player_data["rlv2"]["current"]["player"]["cursor"]
         zone_idx = cursor["zone"]
         node_idx = self.get_node_idx(cursor["position"]["x"], cursor["position"]["y"])
+        is_studio_custom, studio_kind = _resolve_studio_custom_node_kind(
+            self.player_data, zone_idx, node_idx
+        )
+        if is_studio_custom:
+            return studio_kind
         zone_num = zone_idx - 1000
         template = self.get_template_for_zone(zone_num)
         for entry in template:
@@ -4069,6 +4074,11 @@ class Rlv2Theme5BasicManager(Rlv2BasicManager):
         cursor = self.player_data["rlv2"]["current"]["player"]["cursor"]
         zone_idx = cursor["zone"]
         node_idx = self.get_node_idx(cursor["position"]["x"], cursor["position"]["y"])
+        is_studio_custom, studio_kind = _resolve_studio_custom_node_kind(
+            self.player_data, zone_idx, node_idx
+        )
+        if is_studio_custom:
+            return studio_kind
         zone_num = zone_idx - 1000
         template = self.get_template_for_zone(zone_num)
         for entry in template:
@@ -5471,6 +5481,7 @@ async def rlv2_createGame(player_data, request: Request):
     rlv2_manager = get_rlv2_manager(player_data, request_json, response)
 
     rlv2_manager.rlv2_createGame()
+    _invoke_studio_hook("on_rlv2_create_game", player_data, theme_id)
 
     return response
 
@@ -5527,6 +5538,7 @@ async def rlv2_finishEvent(player_data, request: Request):
     rlv2_manager = get_rlv2_manager(player_data, request_json, response)
 
     rlv2_manager.rlv2_finishEvent()
+    _invoke_studio_hook("on_rlv2_finish_event", player_data)
 
     return response
 
@@ -5540,6 +5552,70 @@ def _maybe_auto_sl(player_data, reason: str):
         maybe_auto_snapshot(player_data, reason)
     except Exception:
         pass
+
+
+def _invoke_studio_hook(hook_name: str, *args):
+    try:
+        from ..admin import studio_roguelike
+
+        if not studio_roguelike.is_studio_hooks_active():
+            return
+        fn = getattr(studio_roguelike, hook_name, None)
+        if fn is not None:
+            fn(*args)
+    except Exception:
+        pass
+
+
+def _resolve_studio_custom_node_kind(player_data, zone_idx, node_idx):
+    try:
+        zones = player_data["rlv2"]["current"]["map"]["zones"]
+        zone_key = str(zone_idx)
+        if zone_key not in zones:
+            return False, None
+        raw_zone = zones[zone_key]
+        zone_obj = raw_zone.copy() if hasattr(raw_zone, "copy") else raw_zone
+        if not isinstance(zone_obj, dict) or not zone_obj.get("_studio_custom"):
+            return False, None
+        nodes = zone_obj.get("nodes") or {}
+        node_obj = nodes.get(str(node_idx))
+        if not isinstance(node_obj, dict):
+            return True, None
+        node_type = node_obj.get("type")
+        if node_type in (32, 512, 1024, 16):
+            return True, "SCENE"
+        if node_type in (8, 4096):
+            return True, "SHOP"
+        if node_type == 64:
+            return True, "TREASURE"
+        if node_type == 8192:
+            return True, "PORTAL"
+        return True, None
+    except Exception:
+        return False, None
+
+
+def _infer_battle_is_win(player_data, request_json) -> bool:
+    try:
+        raw_data = request_json.get("data")
+        if isinstance(raw_data, dict):
+            if raw_data.get("isFail"):
+                return False
+            if "completeState" in raw_data:
+                return int(raw_data["completeState"]) >= 2
+            return True
+        if isinstance(raw_data, str) and raw_data:
+            from ..util.helper import decode_battle_log
+
+            decoded = decode_battle_log(player_data, raw_data)
+            if isinstance(decoded, dict):
+                if decoded.get("isFail"):
+                    return False
+                if "completeState" in decoded:
+                    return int(decoded["completeState"]) >= 2
+    except Exception:
+        pass
+    return True
 
 
 def build_special_rlv2_char_obj(player_data, char_id: str, inst_id: str, free: bool = True) -> dict:
@@ -5572,6 +5648,7 @@ async def rlv2_moveTo(player_data, request: Request):
     rlv2_manager = get_rlv2_manager(player_data, request_json, response)
 
     rlv2_manager.rlv2_moveTo()
+    _invoke_studio_hook("on_rlv2_move_to", player_data)
 
     return response
 
@@ -6041,6 +6118,11 @@ async def rlv2_battleFinish(player_data, request: Request):
     rlv2_manager = get_rlv2_manager(player_data, request_json, response)
 
     rlv2_manager.rlv2_battleFinish()
+    _invoke_studio_hook(
+        "on_rlv2_battle_finish",
+        player_data,
+        _infer_battle_is_win(player_data, request_json),
+    )
 
     return response
 
@@ -6054,6 +6136,7 @@ async def rlv2_finishBattleReward(player_data, request: Request):
     rlv2_manager = get_rlv2_manager(player_data, request_json, response)
 
     rlv2_manager.rlv2_finishBattleReward()
+    _invoke_studio_hook("on_rlv2_finish_battle_reward", player_data, rlv2_manager)
 
     return response
 

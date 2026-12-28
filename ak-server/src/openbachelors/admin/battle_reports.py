@@ -1,0 +1,303 @@
+"""Studio S1: Battle DPS/damage report persistence and enrichment."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import re
+import time
+from typing import Any
+from uuid import uuid4
+
+from ..const.filepath import CHARACTER_TABLE, ROGUELIKE_TOPIC_TABLE, STAGE_TABLE
+from ..util.const_json_loader import const_json_loader
+from .snapshots import _atomic_write_json
+
+BATTLE_REPORTS_DIR = Path("save/studio/battle_reports")
+MAX_BATTLE_REPORTS = 50
+
+_SAFE_ID_RE = re.compile(r"[^A-Za-z0-9._-]")
+_INDEX_FILENAME = "index.json"
+
+
+def _sanitize_report_id(raw_id: str) -> str:
+    cleaned = _SAFE_ID_RE.sub("", (raw_id or "").strip())
+    if not cleaned or cleaned in (".", "..") or cleaned != (raw_id or "").strip():
+        raise ValueError(f"Invalid report_id: {raw_id!r}")
+    return cleaned[:96]
+
+
+def _index_path() -> Path:
+    return BATTLE_REPORTS_DIR / _INDEX_FILENAME
+
+
+def _report_path(report_id: str) -> Path:
+    safe_id = _sanitize_report_id(report_id)
+    return BATTLE_REPORTS_DIR / f"{safe_id}.json"
+
+
+def _read_index() -> list[dict[str, Any]]:
+    path = _index_path()
+    if not path.is_file():
+        return []
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        reports = data.get("reports")
+        if isinstance(reports, list):
+            return [r for r in reports if isinstance(r, dict) and r.get("id")]
+    except Exception:
+        pass
+    return []
+
+
+def _write_index(entries: list[dict[str, Any]]) -> None:
+    _atomic_write_json(_index_path(), {"reports": entries})
+
+
+def _to_number(value: Any) -> float:
+    try:
+        num = float(value or 0.0)
+        return num if num >= 0.0 else 0.0
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _to_int(value: Any) -> int:
+    try:
+        num = int(value or 0)
+        return num if num >= 0 else 0
+    except (TypeError, ValueError):
+        return 0
+
+
+def _resolve_stage_meta(stage_id: str) -> tuple[str, str]:
+    sid = (stage_id or "").strip()
+    if not sid:
+        return ("unknown_stage", "unknown_stage")
+
+    try:
+        stages = const_json_loader[STAGE_TABLE]["stages"]
+        if sid in stages:
+            obj = stages[sid]
+            code = str(obj["code"] if "code" in obj and obj["code"] else sid)
+            name = str(obj["name"] if "name" in obj and obj["name"] else sid)
+            return (code, name)
+    except Exception:
+        pass
+
+    try:
+        details = const_json_loader[ROGUELIKE_TOPIC_TABLE]["details"]
+        for _, detail_obj in details:
+            ro_stages = detail_obj["stages"]
+            if sid in ro_stages:
+                obj = ro_stages[sid]
+                code = str(obj["code"] if "code" in obj and obj["code"] else sid)
+                name = str(obj["name"] if "name" in obj and obj["name"] else sid)
+                return (code, name)
+    except Exception:
+        pass
+
+    return (sid, sid)
+
+
+def _resolve_char_meta(char_id: str) -> tuple[str, str]:
+    cid = (char_id or "").strip()
+    if not cid:
+        return ("unknown_char", "UNKNOWN")
+
+    try:
+        char_table = const_json_loader[CHARACTER_TABLE]
+        if cid in char_table:
+            obj = char_table[cid]
+            name = str(obj["name"] if "name" in obj and obj["name"] else cid)
+            profession = str(
+                obj["profession"] if "profession" in obj and obj["profession"] else "UNKNOWN"
+            )
+            return (name, profession)
+    except Exception:
+        pass
+
+    return (cid, "UNKNOWN")
+
+
+def _summarize_report(report: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": report["id"],
+        "created_at": report["created_at"],
+        "stage_id": report["stage_id"],
+        "stage_code": report["stage_code"],
+        "stage_name": report["stage_name"],
+        "mode": report["mode"],
+        "duration_sec": report["duration_sec"],
+        "victory": report["victory"],
+        "source": report["source"],
+        "note": report["note"],
+        "operator_count": len(report.get("operators") or []),
+        "total_damage": report["total_damage"],
+        "total_heal": report["total_heal"],
+        "total_taken": report["total_taken"],
+        "total_dps": report["total_dps"],
+    }
+
+
+def save_battle_report(payload: dict[str, Any]) -> dict[str, Any]:
+    """Enrich and persist a battle report, enforcing the rolling cap."""
+    if not isinstance(payload, dict):
+        raise ValueError("Report payload must be a JSON object")
+
+    stage_id = str(payload.get("stage_id") or "").strip() or "unknown_stage"
+    mode = str(payload.get("mode") or "NORMAL").strip() or "NORMAL"
+    duration_sec = round(_to_number(payload.get("duration_sec")), 2)
+    victory = bool(payload.get("victory", True))
+    source = str(payload.get("source") or "manual").strip() or "manual"
+    note = str(payload.get("note") or "").strip()
+    raw_ops = payload.get("operators") or []
+    if not isinstance(raw_ops, list):
+        raise ValueError("operators must be a list")
+
+    now_ms = int(time.time() * 1000)
+    created_at = int(now_ms // 1000)
+    report_id = _sanitize_report_id(f"br_{now_ms}_{uuid4().hex[:6]}")
+    stage_code, stage_name = _resolve_stage_meta(stage_id)
+
+    denom = max(duration_sec, 0.1)
+    operators: list[dict[str, Any]] = []
+    total_damage = 0.0
+    total_heal = 0.0
+    total_taken = 0.0
+
+    for item in raw_ops:
+        if not isinstance(item, dict):
+            continue
+        char_id = str(item.get("char_id") or "").strip()
+        if not char_id:
+            continue
+        phys_dmg = round(_to_number(item.get("phys_dmg")), 1)
+        arts_dmg = round(_to_number(item.get("arts_dmg")), 1)
+        true_dmg = round(_to_number(item.get("true_dmg")), 1)
+        elem_dmg = round(_to_number(item.get("elem_dmg")), 1)
+        heal = round(_to_number(item.get("heal")), 1)
+        dmg_taken = round(_to_number(item.get("dmg_taken")), 1)
+        hits = _to_int(item.get("hits"))
+
+        total_dmg = round(phys_dmg + arts_dmg + true_dmg + elem_dmg, 1)
+        dps = round(total_dmg / denom, 1)
+        char_name, profession = _resolve_char_meta(char_id)
+
+        total_damage += total_dmg
+        total_heal += heal
+        total_taken += dmg_taken
+
+        operators.append(
+            {
+                "char_id": char_id,
+                "name": char_name,
+                "profession": profession,
+                "phys_dmg": phys_dmg,
+                "arts_dmg": arts_dmg,
+                "true_dmg": true_dmg,
+                "elem_dmg": elem_dmg,
+                "total_dmg": total_dmg,
+                "dps": dps,
+                "heal": heal,
+                "dmg_taken": dmg_taken,
+                "hits": hits,
+            }
+        )
+
+    operators.sort(key=lambda op: (op["total_dmg"] + op["heal"]), reverse=True)
+
+    total_damage = round(total_damage, 1)
+    total_heal = round(total_heal, 1)
+    total_taken = round(total_taken, 1)
+    total_dps = round(total_damage / denom, 1)
+
+    report: dict[str, Any] = {
+        "id": report_id,
+        "created_at": created_at,
+        "stage_id": stage_id,
+        "stage_code": stage_code,
+        "stage_name": stage_name,
+        "mode": mode,
+        "duration_sec": duration_sec,
+        "victory": victory,
+        "source": source,
+        "note": note,
+        "operators": operators,
+        "total_damage": total_damage,
+        "total_heal": total_heal,
+        "total_taken": total_taken,
+        "total_dps": total_dps,
+    }
+
+    _atomic_write_json(_report_path(report_id), report)
+
+    entries = [_summarize_report(report)] + [
+        e for e in _read_index() if e.get("id") != report_id
+    ]
+    pruned = entries[MAX_BATTLE_REPORTS:]
+    kept = entries[:MAX_BATTLE_REPORTS]
+
+    for old in pruned:
+        old_id = str(old.get("id") or "")
+        if not old_id:
+            continue
+        try:
+            _report_path(old_id).unlink(missing_ok=True)
+        except Exception:
+            pass
+
+    _write_index(kept)
+    return report
+
+
+def list_battle_reports(limit: int = 50) -> dict[str, Any]:
+    """List saved battle report summaries newest-first."""
+    safe_limit = max(1, int(limit or 50))
+    entries = _read_index()
+    return {
+        "ok": True,
+        "total": len(entries),
+        "reports": entries[:safe_limit],
+    }
+
+
+def get_battle_report(report_id: str) -> dict[str, Any]:
+    """Load a full battle report by ID."""
+    path = _report_path(report_id)
+    if not path.is_file():
+        raise KeyError(f"Battle report not found: {report_id}")
+    with open(path, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def delete_battle_report(report_id: str) -> dict[str, Any]:
+    """Delete a battle report and update index.json."""
+    safe_id = _sanitize_report_id(report_id)
+    path = _report_path(safe_id)
+    entries = _read_index()
+    new_entries = [e for e in entries if e.get("id") != safe_id]
+    existed = path.is_file() or (len(new_entries) != len(entries))
+    if not existed:
+        raise KeyError(f"Battle report not found: {safe_id}")
+
+    path.unlink(missing_ok=True)
+    _write_index(new_entries)
+    return {"ok": True, "deleted": safe_id}
+
+
+def clear_battle_reports() -> dict[str, Any]:
+    """Delete all stored battle reports and reset index.json."""
+    removed = 0
+    if BATTLE_REPORTS_DIR.is_dir():
+        for p in BATTLE_REPORTS_DIR.glob("*.json"):
+            if p.name == _INDEX_FILENAME:
+                continue
+            try:
+                p.unlink(missing_ok=True)
+                removed += 1
+            except Exception:
+                pass
+    _write_index([])
+    return {"ok": True, "cleared": removed}

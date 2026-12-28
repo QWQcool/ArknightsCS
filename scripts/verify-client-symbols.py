@@ -356,6 +356,35 @@ IL2CPP_SPECS: dict[str, list[dict[str, Any]]] = {
         {"class": "Torappu.Battle.TargetSelector", "method": "get_forceIgnoreCamouflage", "argc": 0, "role": "hook", "required": True},
         {"class": "Torappu.Battle.ViewRangeFogManager", "method": "MarkNotInView", "argc": 1, "role": "hook", "required": True},
     ],
+    "studio_s1": [
+        # Live stat injection & battle report telemetry (ArknightsCS Studio S1)
+        {"class": "Torappu.Battle.Attributes", "method": "GetRawValue", "argc": 1, "role": "helper", "required": True},
+        {"class": "Torappu.Battle.Attributes", "method": "GetValue", "argc": 1, "role": "helper", "required": True},
+        {"class": "Torappu.Battle.Attributes", "method": "OverwriteRawData", "argc": 3, "role": "helper", "required": True},
+        {"class": "Torappu.Battle.Attributes", "method": "AddModifierToSingleAttribute", "argc": 2, "role": "helper", "required": True},
+        {"class": "Torappu.Battle.Attributes", "method": "MarkAttributeDirty", "argc": 1, "role": "helper", "required": True},
+        {"class": "Torappu.Battle.Modifier", "method": "get_source", "argc": 0, "role": "helper", "required": True},
+        {"class": "Torappu.Battle.Modifier", "method": "get_originalSource", "argc": 0, "role": "helper", "required": True},
+        {"class": "Torappu.Battle.Modifier", "method": "get_target", "argc": 0, "role": "helper", "required": True},
+        {"class": "Torappu.Battle.Modifier", "method": "get_finalDelta", "argc": 0, "role": "helper", "required": True},
+        {"class": "Torappu.Battle.Modifier", "method": "get_isCancelled", "argc": 0, "role": "helper", "required": True},
+        {"class": "Torappu.Battle.Modifier", "method": "get_isHeal", "argc": 0, "role": "helper", "required": True},
+        {"class": "Torappu.Battle.Modifier", "method": "get_isElementHeal", "argc": 0, "role": "helper", "required": True},
+        {"class": "Torappu.Battle.Modifier", "method": "get_damageType", "argc": 0, "role": "helper", "required": True},
+        {"class": "Torappu.Battle.Character", "method": "get_characterId", "argc": 0, "role": "helper", "required": True},
+        {"class": "Torappu.Battle.Character", "method": "get_isPlayerCharacter", "argc": 0, "role": "helper", "required": True},
+        {"class": "Torappu.Battle.Entity", "method": "get_id", "argc": 0, "role": "helper", "required": True},
+        {"class": "Torappu.Battle.Entity", "method": "get_attributes", "argc": 0, "role": "helper", "required": True},
+        {"class": "Torappu.Battle.BattleController", "method": "OnUnitBorn", "argc": 1, "role": "hook", "required": True},
+        {"class": "Torappu.AttributeType", "method": None, "argc": None, "role": "class", "required": True},
+        {"class": "Torappu.Battle.DamageType", "method": None, "argc": None, "role": "class", "required": True},
+    ],
+    "studio_s3_preview": [
+        # Optional probe for upcoming Studio S3 custom story/choice scenes
+        {"class": "Torappu.RoguelikeChoiceSceneData", "method": None, "argc": None, "role": "class", "required": False},
+        {"class": "Torappu.RoguelikeChoiceData", "method": None, "argc": None, "role": "class", "required": False},
+        {"class": "Torappu.UI.Roguelike.RoguelikeChoiceScene", "method": None, "argc": None, "role": "class", "required": False},
+    ],
 }
 
 
@@ -849,7 +878,7 @@ def verify_game_dir(game_dir: Path) -> dict[str, Any]:
             results.append(CheckResult(group, target, spec["role"], spec["required"], ok, detail))
 
     groups: dict[str, dict[str, Any]] = {}
-    for gname in ("Qt5/libcurl", "net_redirect", "illust_fallback", "battle_trainer"):
+    for gname in ("Qt5/libcurl", *IL2CPP_SPECS.keys()):
         g_items = [r for r in results if r.group == gname]
         req_items = [r for r in g_items if r.required]
         groups[gname] = {

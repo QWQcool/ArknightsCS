@@ -21,6 +21,7 @@
 #include "mod_state.h"
 #include "admin_client.h"
 #include "battle_trainer.h"
+#include "dps_meter.h"
 #include "gm_store.h"
 #include "illust_fallback.h"
 #include "net_redirect.h"
@@ -415,7 +416,8 @@ void AkMod_OnFrame(void)
 {
     if (InterlockedCompareExchange(&g_stop, 0, 0))
         return;
-    SyncImGuiFromBootstrap();
+    if (SyncImGuiFromBootstrap())
+        ak::dps_meter::DrawOverlay();
     ToolboxBridge_OnFrame();
 }
 

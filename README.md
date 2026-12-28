@@ -9,10 +9,10 @@ ArknightsCS/
 │   │   ├── bp/                        # 主业务蓝图、六期肉鸽 (bp_rlv2.py + r*.py)、B 服与支付路由
 │   │   ├── admin/                     # 隔离端口 :8444 肉鸽/结局/预设/抽卡/生息演算/槽位/立绘/干员魔改/录像/LAN
 │   │   └── admin_app.py               # 独立管理端 FastAPI 应用（严禁挂载到游戏端口 :8443）
-│   ├── web-gm/                        # 100% 离线暗黑工业风 9 页 Web GM 单页控制台（零 CDN）
+│   ├── web-gm/                        # 100% 离线暗黑工业风 10 页 Web GM 单页控制台（零 CDN）
 │   ├── conf/ & data/                  # 服务配置与非版权模板
 │   ├── res/excel/                     # (.gitignore) 版权数据表，通过 scripts/sync-gamedata.py 本地同步
-│   └── tests/                         # 六期肉鸽模拟测试 + 7 套无头 pytest 回归测试
+│   └── tests/                         # 六期肉鸽模拟测试 + 8 套无头 pytest 回归测试
 ├── ak-native/                         # 基于 il2cpp-mod-template 改造的方案 C 改良双 DLL（MIT / 开源 C++20）
 │   ├── src/bootstrap/                 # ak_bootstrap.dll：系统加载器壳、DX11 ImGui 1.91.0、exit_guard、Shadow Copy 热重载
 │   ├── src/mod/                       # ak_mod.dll：非阻塞 WinHTTP :8444 联动、原生立绘兜底/PNG 替换、6 页中文 ImGui、IL2CPP 工具箱
@@ -21,6 +21,7 @@ ArknightsCS/
 │   └── build.ps1                      # 增量构建 ak_bootstrap.dll 与 ak_mod.dll（自动调用便携 Zig 0.17.0 或 MinGW-w64）
 ├── assets/custom_illusts/             # 本地自定义立绘 .png 目录（内置 1024×1024 透明底 _placeholder.png 与 illust_fallback.json）
 ├── docs/
+│   ├── STUDIO_PLAN.md                 # ArknightsCS Studio 总蓝图（Schema、API 契约、符号矩阵与 S1~S4 路线图）
 │   ├── special_operators_audit.md     # 30 名模式限定特殊干员（6★ Touch / 暴躁铁皮 / 暮落等）全量审计
 │   ├── gamedata_sync_and_analysis_methodology.md  # 数据同步、差异分析、官服追平 SOP 与存档导入指南
 │   ├── lan_and_android_guide.md       # MuMu 12 / 安卓局域网联机与 :8444 安全说明
@@ -67,6 +68,7 @@ ArknightsCS/
 - **生息演算 GM & SL (`SANDBOX_V2/V3`)**：修改天数/AP/基地等级/探索模式、全材料建材 9999 + 全区域解锁，并配备独立生息演算 SL 快照保存/回滚。
 - **多存档槽位 & 可视化自定义立绘工坊**：一键保存/切换命名存档槽位（内置「全图鉴满练档」「肉鸽开荒体验档」原型，切换前自动备份）；浏览器直接上传 PNG、预览缩略图、绑定替换干员并自动向 `ak_mod.dll` 下发 `reload_illusts` 热重载。
 - **干员数值/技能魔改沙盒 & 战斗录像管理**：搜索全干员对比精二满级原版与魔改面板、4 套趣味预设（超大杯 3x / 0 费瞬发 / 99 阻挡 / 鬼畜高攻速）、方案 JSON 导入导出、AB `.dat` Mod 加载器开关；支持代理录像导出/导入/删除，并展示肉鸽拓扑状态与局域网 IP。
+- **肉鸽工坊 & 实时 DPS 战报墙（Studio S1+S2，Tab 10）**：内置纯离线 SVG 拖拽节点地图/路线编辑器（支持自定义 `.akrogue.json` 包 CRUD、导入导出、关卡检索与一键注入当前肉鸽对局），自带 3 套可玩启动包（**全方舟 Boss Rush / 无尽深渊起手包 / 赌狗盲盒全商店局**）、无尽深渊模式 / 固定种子 / 混沌规则（盲盒商店 / 锁定阵容 / 随机招募）与 20 节点四分支自制科技树，并聚合展示 `ak_mod.dll` 上报的逐干员物/法/真/元素/治疗/承伤 DPS 战报墙。
 - **30 名特殊干员一键入队**：按 `6★ 精英`（6★ Touch / Sharp / Pith / Stormeye / 郁金香 / Mechanist / Raidian / Misery）、`5★ 精英`、`高危 NPC`（暴躁铁皮 / 领主·Sharp / 盟约·辅助干员）、`预备干员` 分组，一键免费精二塞入当前肉鸽队。
 - **肉鸽 SL 存档快照**：随时命名保存/一键回滚 `rlv2.current` 快照，支持开启 `auto_sl` 在 `moveTo` / `moveAndBattleStart` 前自动滚动保留最近 15 份节点存档。
 
@@ -75,7 +77,7 @@ ArknightsCS/
 - **游戏内 6 页中文 ImGui 菜单（`Insert` 开关）**：总览与联动（含全关卡三星、无限货币、多存档槽位切换与干员魔改徽标）/ 肉鸽构筑（含隐藏结局一键锁定）/ 藏品与套装（含自定义藏品预设）/ 特殊干员 & SL / 立绘替换 / 内置 IL2CPP 工具箱——全部通过后台非阻塞 WinHTTP 线程直连 `:8444`，绝不卡顿渲染线程。
 - **原生立绘兜底与本地 PNG 替换**：当“暴躁铁皮”（`char_618_acrbot`）等特殊干员在客户端 AB 清单中缺失立绘时，自动回退至 **阿米娅**（`char_002_amiya` 精一/精二）防止换装页 `NullReferenceException` 卡死，并支持在 [assets/custom_illusts/](assets/custom_illusts/) 放入 `<illustId>.png` 或 `<charId>.png` 运行时替换贴图（内置 `1024×1024` 透明底 `_placeholder.png`，默认映射给 `illust_char_618_acrbot_2`）。
 - **Wave 2 纯原生网络重定向（去 Frida，`AK_ABI_VERSION=2`）**：`ak_bootstrap.dll` 内置 `Qt5Network.dll` + `libcurl.dll` 早期 inline detour，`ak_mod.dll` 内置 `UnityWebRequest.InternalSetUrl` 与证书校验旁路钩子；支持 `redirect_asset=0` 自动放行静态资源 CDN、`net_bypass_hosts` 自定义直连域名与 ACE/遥测域名默认豁免，使用 `-Mode Native` 时自动启用 `enable_net_redirect=1` 脱离 Frida。
-- **M4 局内 IL2CPP 战斗训练器**：与 `:8444` `TrainerState` 及游戏内 ImGui 面板双向联动，通过纯反射 IL2CPP detour 提供零费用/无限部署/全地形部署/零再部署冷却/无限技力与弹药/无敌/秒杀/伤害倍率/倍速/全图射程/对空/全图视野/自动开技能及 `kill_all_enemies`、`win_battle` 即时指令；内置战斗结束生命周期清理与局内快捷热键（**`F7`** 总开关 / **`F8`** 倍速轮换 / **`F9`** 清场秒杀 / **`F10`** 直接胜利）。
+- **M4 局内 IL2CPP 战斗训练器 & S1 实时属性注入 / DPS 浮窗**：与 `:8444` `TrainerState` 及游戏内 ImGui 面板双向联动，通过纯反射 IL2CPP detour 提供零费用/无限部署/全地形部署/零再部署冷却/无限技力与弹药/无敌/秒杀/伤害倍率/倍速/全图射程/对空/全图视野/自动开技能及 `kill_all_enemies`、`win_battle` 即时指令；支持从 `/api/admin/mods/active` 实时拉取并在 `OnUnitBorn` 注入干员倍率面板，并提供可拖拽 **`F6` 实时 DPS / 治疗 / 承伤浮窗**与战后异步上报战报至 `:8444/api/admin/reports`；内置战斗结束生命周期清理与局内快捷热键（**`F6`** DPS 浮窗 / **`F7`** 总开关 / **`F8`** 倍速轮换 / **`F9`** 清场秒杀 / **`F10`** 直接胜利）。
 - **ACE / DX11 安全降级开关**：若本机环境不希望使用游戏内 DX11 覆盖层，可在游戏目录 `ak_native.ini` 中将 `enable_imgui=0`（或安装时传 `-DisableImgui`），即可完全跳过 DX11 Hook，继续通过浏览器 `http://127.0.0.1:8444` 使用全部肉鸽构筑/SL/特殊干员功能。
 
 ---
@@ -160,4 +162,4 @@ ak-server\.venv\Scripts\python.exe scripts\verify-client-symbols.py
 | `ak-server` 游戏服 | `http://127.0.0.1:8443` | 主协议服务与 Swagger (`/docs`)，严格拒绝 `/api/admin/*` |
 | `ak-server` 管理端 / Web GM | `http://127.0.0.1:8444` | 隔离肉鸽构筑器、SL 快照、特殊干员入队、Web GM 与 `ak_mod.dll` 联动 |
 
-更多架构细节、数据同步方法论、局域网联机与扩展开发请查阅 [docs/gamedata_sync_and_analysis_methodology.md](docs/gamedata_sync_and_analysis_methodology.md)、[docs/lan_and_android_guide.md](docs/lan_and_android_guide.md)、[docs/ak_native_extension_guide.md](docs/ak_native_extension_guide.md) 与 [docs/special_operators_audit.md](docs/special_operators_audit.md)。
+更多架构细节、Studio 蓝图、数据同步方法论、局域网联机与扩展开发请查阅 [docs/STUDIO_PLAN.md](docs/STUDIO_PLAN.md)、[docs/gamedata_sync_and_analysis_methodology.md](docs/gamedata_sync_and_analysis_methodology.md)、[docs/lan_and_android_guide.md](docs/lan_and_android_guide.md)、[docs/ak_native_extension_guide.md](docs/ak_native_extension_guide.md) 与 [docs/special_operators_audit.md](docs/special_operators_audit.md)。
