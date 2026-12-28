@@ -866,9 +866,7 @@ def _pack_file(pack_id: str) -> Path:
     return STUDIO_PACKS_DIR / f"{safe_id}.akrogue.json"
 
 
-def list_packs() -> dict[str, Any]:
-    """List built-in starter packs followed by custom saved packs."""
-    builtins = [deepcopy(p) for p in _build_builtin_packs().values()]
+def _load_user_packs() -> list[dict[str, Any]]:
     customs: list[dict[str, Any]] = []
     if STUDIO_PACKS_DIR.is_dir():
         for fp in sorted(STUDIO_PACKS_DIR.glob("*.akrogue.json")):
@@ -880,6 +878,22 @@ def list_packs() -> dict[str, Any]:
                     customs.append(data)
             except Exception:
                 continue
+    return customs
+
+
+def list_user_pack_ids() -> set[str]:
+    """Return IDs of user-saved custom packs without requiring copyright tables."""
+    return {
+        str(p["id"])
+        for p in _load_user_packs()
+        if p.get("id")
+    }
+
+
+def list_packs() -> dict[str, Any]:
+    """List built-in starter packs followed by custom saved packs."""
+    builtins = [deepcopy(p) for p in _build_builtin_packs().values()]
+    customs = _load_user_packs()
     packs = builtins + customs
     return {"ok": True, "packs": packs}
 

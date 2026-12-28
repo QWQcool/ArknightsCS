@@ -191,11 +191,7 @@ def _known_char_and_skill_ids() -> tuple[set[str] | None, set[str] | None]:
 
 
 def _existing_user_pack_ids() -> set[str]:
-    return {
-        str(p["id"])
-        for p in studio_roguelike.list_packs()["packs"]
-        if not p.get("builtin") and p.get("id")
-    }
+    return studio_roguelike.list_user_pack_ids()
 
 
 def _existing_user_story_ids() -> set[str]:

@@ -567,6 +567,16 @@ def test_subprocess_import_without_res_excel(tmp_path):
         "assert len(studio_levels.list_levels()['levels']) == 2\n"
         "assert studio_levels.get_level_runtime_payload()['ok'] is True\n"
         "assert studio_bundle.get_studio_runtime_payload()['ok'] is True\n"
+        "from pathlib import Path\n"
+        "base = Path.cwd() / 'studio'\n"
+        "studio_roguelike.STUDIO_PACKS_DIR = base / 'packs'\n"
+        "studio_stories.STUDIO_STORIES_DIR = base / 'stories'\n"
+        "studio_chars.STUDIO_CHARS_DIR = base / 'chars'\n"
+        "studio_levels.STUDIO_LEVELS_DIR = base / 'levels'\n"
+        "studio_bundle.OPERATOR_MODS_PATH = base / 'operator_mods.json'\n"
+        "empty_payload = {'roguelike_packs': [], 'story_packs': [], 'custom_chars': [], 'custom_levels': [], 'operator_mods': {}, 'tech_tree_enabled_ids': [], 'runtime_rules': {}}\n"
+        "empty_bundle = {'schema': 'akbundle/v1', 'name': 'Offline', 'exported_at': 1, 'sha256': studio_bundle.compute_bundle_sha256(empty_payload), 'payload': empty_payload}\n"
+        "assert studio_bundle.validate_studio_bundle(empty_bundle)['ok'] is True\n"
         "print('OFFLINE_OK')\n"
     )
     proc = subprocess.run(
