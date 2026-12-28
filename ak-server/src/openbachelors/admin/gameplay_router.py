@@ -25,7 +25,11 @@ from .gameplay_gm import (
     unlock_player_stages,
     update_player_currencies,
 )
-from .rlv2_gm import load_player_data
+from .rlv2_gm import (
+    load_player_data,
+    locked_player_data,
+    resolve_actual_player_id,
+)
 
 router = APIRouter(prefix="/api/admin", tags=["admin-gameplay"])
 
@@ -108,18 +112,18 @@ async def admin_rlv2_endings(theme: str = Query(default="rogue_5")):
 
 @router.post("/rlv2/ending")
 async def admin_rlv2_set_ending(req: Rlv2EndingReq):
-    pid, pd = await load_player_data(req.player_id)
-    try:
-        res = set_rlv2_ending(
-            pd,
-            pid,
-            ending_id=req.ending_id,
-            grant_trigger_relics=req.grant_trigger_relics,
-        )
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    await pd.save()
-    return res
+    async with locked_player_data(req.player_id) as (pid, pd):
+        try:
+            res = set_rlv2_ending(
+                pd,
+                pid,
+                ending_id=req.ending_id,
+                grant_trigger_relics=req.grant_trigger_relics,
+            )
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        await pd.save()
+        return res
 
 
 @router.get("/rlv2/custom-presets")
@@ -154,15 +158,15 @@ async def admin_rlv2_custom_presets_apply(
     req: OptionalPlayerReq | None = None,
 ):
     target_pid = (req.player_id if req and req.player_id else None) or player_id
-    pid, pd = await load_player_data(target_pid)
-    try:
-        res = apply_custom_preset(pd, pid, preset_id=preset_id)
-    except FileNotFoundError as e:
-        raise HTTPException(status_code=404, detail=str(e))
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    await pd.save()
-    return res
+    async with locked_player_data(target_pid) as (pid, pd):
+        try:
+            res = apply_custom_preset(pd, pid, preset_id=preset_id)
+        except FileNotFoundError as e:
+            raise HTTPException(status_code=404, detail=str(e))
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        await pd.save()
+        return res
 
 
 # ---------------------------------------------------------------------------
@@ -181,37 +185,37 @@ async def admin_gacha_pools(
 
 @router.post("/gacha/pull")
 async def admin_gacha_pull(req: GachaPullReq):
-    pid, pd = await load_player_data(req.player_id)
-    try:
-        res = simulate_gacha_pull(
-            pd,
-            pid,
-            pool_id=req.pool_id,
-            count=req.count,
-            custom_up_6=req.custom_up_6,
-            custom_up_5=req.custom_up_5,
-            apply_to_box=req.apply_to_box,
-        )
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    await pd.save()
-    return res
+    async with locked_player_data(req.player_id) as (pid, pd):
+        try:
+            res = simulate_gacha_pull(
+                pd,
+                pid,
+                pool_id=req.pool_id,
+                count=req.count,
+                custom_up_6=req.custom_up_6,
+                custom_up_5=req.custom_up_5,
+                apply_to_box=req.apply_to_box,
+            )
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        await pd.save()
+        return res
 
 
 @router.post("/gacha/reset-pity")
 async def admin_gacha_reset_pity(req: OptionalPlayerReq | None = None):
-    pid, pd = await load_player_data(req.player_id if req else None)
-    res = reset_gacha_pity(pd)
-    await pd.save()
-    return res
+    async with locked_player_data(req.player_id if req else None) as (_, pd):
+        res = reset_gacha_pity(pd)
+        await pd.save()
+        return res
 
 
 @router.post("/player/currencies")
 async def admin_player_currencies(req: PlayerCurrenciesReq):
-    pid, pd = await load_player_data(req.player_id)
-    res = update_player_currencies(pd, pid, req.model_dump(exclude_none=True))
-    await pd.save()
-    return res
+    async with locked_player_data(req.player_id) as (pid, pd):
+        res = update_player_currencies(pd, pid, req.model_dump(exclude_none=True))
+        await pd.save()
+        return res
 
 
 # ---------------------------------------------------------------------------
@@ -227,26 +231,26 @@ async def admin_sandbox_state(player_id: str | None = Query(default=None)):
 
 @router.post("/sandbox/mutate")
 async def admin_sandbox_mutate(req: SandboxMutateReq):
-    pid, pd = await load_player_data(req.player_id)
-    try:
-        res = mutate_sandbox(pd, pid, req.model_dump(exclude_none=True))
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    await pd.save()
-    return res
+    async with locked_player_data(req.player_id) as (pid, pd):
+        try:
+            res = mutate_sandbox(pd, pid, req.model_dump(exclude_none=True))
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        await pd.save()
+        return res
 
 
 @router.get("/sandbox/snapshots")
 async def admin_sandbox_snapshots_list(player_id: str | None = Query(default=None)):
-    pid, _ = await load_player_data(player_id)
+    pid = resolve_actual_player_id(player_id)
     return {"ok": True, "player_id": pid, "snapshots": list_sandbox_snapshots(pid)}
 
 
 @router.post("/sandbox/snapshots")
 async def admin_sandbox_snapshots_create(req: SandboxSnapshotCreateReq):
-    pid, pd = await load_player_data(req.player_id)
-    snap = save_sandbox_snapshot(pid, pd, name=req.name)
-    return {"ok": True, "snapshot": snap}
+    async with locked_player_data(req.player_id) as (pid, pd):
+        snap = save_sandbox_snapshot(pid, pd, name=req.name)
+        return {"ok": True, "snapshot": snap}
 
 
 @router.post("/sandbox/snapshots/{snap_id}/restore")
@@ -256,15 +260,15 @@ async def admin_sandbox_snapshots_restore(
     req: OptionalPlayerReq | None = None,
 ):
     target_pid = (req.player_id if req and req.player_id else None) or player_id
-    pid, pd = await load_player_data(target_pid)
-    try:
-        restored = restore_sandbox_snapshot(pid, snap_id, pd)
-    except FileNotFoundError as e:
-        raise HTTPException(status_code=404, detail=str(e))
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    await pd.save()
-    return {"ok": True, "restored": restored, "state": get_sandbox_state(pd, pid)}
+    async with locked_player_data(target_pid) as (pid, pd):
+        try:
+            restored = restore_sandbox_snapshot(pid, snap_id, pd)
+        except FileNotFoundError as e:
+            raise HTTPException(status_code=404, detail=str(e))
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        await pd.save()
+        return {"ok": True, "restored": restored, "state": get_sandbox_state(pd, pid)}
 
 
 @router.delete("/sandbox/snapshots/{snap_id}")
@@ -272,7 +276,7 @@ async def admin_sandbox_snapshots_delete(
     snap_id: str,
     player_id: str | None = Query(default=None),
 ):
-    pid, _ = await load_player_data(player_id)
+    pid = resolve_actual_player_id(player_id)
     try:
         deleted = delete_sandbox_snapshot(pid, snap_id)
     except ValueError as e:
@@ -294,7 +298,7 @@ async def admin_seasons():
 
 @router.post("/player/unlock-stages")
 async def admin_player_unlock_stages(req: UnlockStagesReq):
-    pid, pd = await load_player_data(req.player_id)
-    res = unlock_player_stages(pd, pid, prefix=req.prefix)
-    await pd.save()
-    return res
+    async with locked_player_data(req.player_id) as (pid, pd):
+        res = unlock_player_stages(pd, pid, prefix=req.prefix)
+        await pd.save()
+        return res

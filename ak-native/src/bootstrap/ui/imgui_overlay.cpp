@@ -48,6 +48,7 @@
 #include <dxgi1_2.h>
 #include <cstdio>
 #include <cstdint>
+#include <atomic>
 
 #include <imgui.h>
 #include <backends/imgui_impl_dx11.h>
@@ -83,7 +84,35 @@ typedef HRESULT(STDMETHODCALLTYPE *PresentFn)(IDXGISwapChain *, UINT, UINT);
 typedef HRESULT(STDMETHODCALLTYPE *ResizeBuffersFn)(IDXGISwapChain *, UINT, UINT, UINT, DXGI_FORMAT, UINT);
 enum { PRESENT_VTABLE_INDEX = 8, RESIZEBUFFERS_VTABLE_INDEX = 13 };
 
-static volatile bool g_uiReady = false;      // imgui 已初始化
+// 零 STL / 零异常的轻量 COM 引用守卫（防 BindToChain / GrabPresentAddress 泄漏，N-P2-1）
+template <typename T>
+struct ComRef {
+    T *ptr = nullptr;
+    ComRef() = default;
+    ~ComRef() { Reset(); }
+    ComRef(const ComRef &) = delete;
+    ComRef &operator=(const ComRef &) = delete;
+    void Reset(T *p = nullptr) {
+        if (ptr) ptr->Release();
+        ptr = p;
+    }
+    T *Detach() {
+        T *p = ptr;
+        ptr = nullptr;
+        return p;
+    }
+    T **Put() { Reset(); return &ptr; }
+    T *Get() const { return ptr; }
+    T *operator->() const { return ptr; }
+    explicit operator bool() const { return ptr != nullptr; }
+};
+
+static std::atomic<bool> g_uiReady{false};        // imgui 已初始化
+static std::atomic<bool> g_shuttingDown{false};   // 停止一切新绘制/Resize 处理（N-P1-6）
+static std::atomic<bool> g_shutdownDone{false};   // 卸载完成标记（N-P1-7: std::atomic<bool>）
+static std::atomic<int>  g_inFlightPresent{0};    // 正在执行 HookPresent 覆盖层逻辑的线程数
+static std::atomic<int>  g_inFlightResize{0};     // 正在执行 HookResizeBuffers 的线程数
+
 static PresentFn g_origPresent = nullptr;
 static ResizeBuffersFn g_origResize = nullptr;
 static ID3D11Device *g_uiDev = nullptr;      // 保留引用，防止 game 侧 d3d 提前卸载
@@ -92,25 +121,6 @@ static IDXGISwapChain *g_uiSc = nullptr;     // 当前绑定（游戏自己的�
 static void *g_patchedPresentAddr = nullptr;
 static void **g_presentVtable = nullptr;   // 被改的那张 vtable（存活校验用它）
 static void **g_resizeVtable = nullptr;    // ResizeBuffers 被改的那张 vtable（卸载时还原）
-static bool  g_shutdownDone = false;      // 卸载幂等标记
-
-// ---- 跨线程卸载请求 --------------------------------------------------------
-//
-// EspUnload() 是被 map_dll 的远程调用在**注入器线程**上执行的，而 imgui context
-// 正被**游戏渲染线程**每帧读写。在注入器线程里直接 DestroyContext 就是数据竞争
-// -> 实测必崩（日志停在 "begin unload" 没有 end，目标进程消失）。
-//
-// 解法：**卸载动作全部推迟到 Present 钩子里执行**，也就是只在游戏渲染线程上碰 imgui。
-// 注入器线程只置一个标志然后返回；渲染线程看到标志后：
-//   1) 销毁 imgui context（仍在钩子内，安全）
-//   2) 释放自有资源（D3D state / 纹理等）
-//   3) **最后**才还原 vtable[8]（此后本镜像不再被游戏调用），再置完成标志
-//
-// ★ 顺序不能反：若先还原 vtable，下一帧就没人进钩子了，后续清理永远等不到帧
-//   —— 那会导致每热重载一次泄漏一整套 GPU 资源（详见下方函数注释）。
-static volatile LONG g_unloadRequested = 0;   // 注入器线程置 1
-static volatile LONG g_unloadFrameCount = 0;   // 还原后已过的帧数（用于等待）
-static ULONGLONG   g_unloadDoneTick = 0;      // 全部清理完成的时刻
 
 // 原始 vtable 槽值（被改之前的），还原时用它而不是 g_origPresent ——
 // 后者在首次还原后可能已被别的实例改动。
@@ -129,8 +139,6 @@ static bool  g_cursorOverPanel = false;
 static float g_panelScreenX0 = 0, g_panelScreenY0 = 0, g_panelScreenX1 = 0, g_panelScreenY1 = 0;
 
 static HRESULT STDMETHODCALLTYPE HookPresent(IDXGISwapChain *, UINT, UINT);
-// 卸载时序驱动：在 HookPresent 开头调用（必须早于任何 imgui 操作）
-static void PumpUnloadIfRequested();
 
 // =====================================================================
 //  轻量 x64 函数体 detour（移植自 esp_overlay.cpp，已验证）
@@ -191,41 +199,38 @@ static int InsnLen(const BYTE *c, int i, bool *rel) {
     return -1;
 }
 
-// 指令分类：返回 rsp 净变化（push=-8, pop=+8, sub rsp,+imm, add rsp,-imm, 其他 0）；
-// 不可克隆的（call/ret/call-indirect）返回 INT_MIN 哨兵。
-static int ClassifyInsn(const BYTE *c, int i, int *lenOut) {
+// 指令分类：返回 rsp 净变化（push=-8, pop=+8, sub rsp,-imm, add rsp,+imm, 其他 0）；
+// 不可克隆的（ret/call-indirect）返回 INT_MIN 哨兵；不覆盖指令长度。
+static int ClassifyInsn(const BYTE *c, int i) {
+    const int LIM = 15;
     int k = i;
-    for (;;) {
+    while (k < i + LIM) {
         BYTE p = c[k];
         if (p == 0xF0 || p == 0xF2 || p == 0xF3 || p == 0x2E || p == 0x36 ||
             p == 0x3E || p == 0x26 || p == 0x64 || p == 0x65 || p == 0x66 || p == 0x67) { k++; continue; }
         break;
     }
-    if (c[k] >= 0x40 && c[k] <= 0x4F) k++;          // REX
+    if (k >= i + LIM) return 0;
+    BYTE rex = 0;
+    if (c[k] >= 0x40 && c[k] <= 0x4F) { rex = c[k]; k++; }
+    if (k >= i + LIM) return 0;
     BYTE op = c[k];
-    if (op >= 0x50 && op <= 0x57) { *lenOut = k + 1 - i; return -8; }   // push
-    if (op >= 0x58 && op <= 0x5F) { *lenOut = k + 1 - i; return 8; }    // pop
-    if (op == 0xE8) { *lenOut = k + 5 - i; return 0; }  // call rel32（克隆时重定位）
+    if (op >= 0x50 && op <= 0x57) return -8;
+    if (op >= 0x58 && op <= 0x5F) return 8;
+    if (op == 0xE8) return 0;
     if (op == 0xC3 || op == 0xC2 || op == 0xCA || op == 0xCB) return INT_MIN;
-    if (op == 0xFF && (((c[k + 1] >> 3) & 7) == 2)) return INT_MIN;     // call-indirect
-    if (op == 0x83 || op == 0x81) {                                     // add/sub rsp,imm
+    if (op == 0xFF && (((c[k + 1] >> 3) & 7) == 2)) return INT_MIN;
+    if (op == 0x83 || op == 0x81) {
         BYTE m = c[k + 1]; int reg = (m >> 3) & 7;
-        if (reg == 0 || reg == 5) {                                     // add(0) / sub(5)
+        if (reg == 0 || reg == 5) {
             int mod = m >> 6, rm = m & 7;
-            bool isRsp = false;
-            if (rm == 4) {
-                if (mod == 3) isRsp = true;                             // mod=3,rm=4 -> rsp 寄存器（无 SIB）
-                else { BYTE sib = c[k + 2]; isRsp = ((sib & 7) == 4); } // SIB base=rsp
-            }
-            if (isRsp) {
+            if (mod == 3 && rm == 4 && ((rex & 1) == 0)) {
                 bool is32 = (op == 0x81);
-                *lenOut = k + 1 + (is32 ? 5 : 2) - i;
-                int imm = is32 ? *(int *)(c + k + 2) : (signed char)c[k + 2];
-                return (reg == 5) ? -imm : imm;                         // sub rsp -> rsp 减少
+                int imm = is32 ? *(const int *)(c + k + 2) : (signed char)c[k + 2];
+                return (reg == 5) ? -imm : imm;
             }
         }
     }
-    *lenOut = 0;
     return 0;
 }
 
@@ -238,7 +243,6 @@ static bool DetourInstall(void *target, void *detour, void **outTramp) {
     BYTE *src = (BYTE *)target;
     int i = 0, netRsp = 0, nInsn = 0;
 
-    // ---- 逐条指令解析：任何一步都不许"静默失败"，否则调用方只能看到"卡住了" ----
     LogUi("[ui] DetourInstall: target=%p detour=%p", target, detour);
     while (i < 12) {
         bool rel = false;
@@ -247,8 +251,7 @@ static bool DetourInstall(void *target, void *detour, void **outTramp) {
               i, len, (int)rel, src[i], src[i + 1], src[i + 2], src[i + 3]);
         if (len <= 0 || i + len > 12) { LogUi("[ui] undecodable @%d; skip", i); return false; }
         if (rel) { LogUi("[ui] rel insn @%d; skip (no reloc)", i); return false; }
-        int l2 = 0;
-        int cl = ClassifyInsn(src, i, &l2);
+        int cl = ClassifyInsn(src, i);
         if (cl == INT_MIN) { LogUi("[ui] call/ret @%d; skip", i); return false; }
         netRsp += cl; i += len; nInsn++;
     }
@@ -266,56 +269,46 @@ static bool DetourInstall(void *target, void *detour, void **outTramp) {
 
     int off = 0;
     for (int p = 0; p < kLen;) {
-        int len2 = 0;
-        ClassifyInsn(src, p, &len2);      // 返回值这里不用，只要长度
-        if (len2 <= 0) break;
-        memcpy(tramp + off, src + p, len2);
-        if (src[p] == 0xE8) {   // call rel32 -> 重定位到新位置
-            int rel = *(int *)(src + p + 1);
-            *(int *)(tramp + off + 1) = rel + (int)((src + p + 5) - (tramp + off + 5));
-        }
+        bool rel = false;
+        int len2 = InsnLen(src, p, &rel);
+        if (len2 <= 0 || p + len2 > kLen) return false;
+        memcpy(tramp + off, src + p, (size_t)len2);
         off += len2;
         p += len2;
     }
-    // 结尾：mov rax, <src+kLen>; jmp rax
     tramp[off] = 0x48; tramp[off + 1] = 0xB8; *(UINT64 *)(tramp + off + 2) = (UINT64)(src + kLen);
     tramp[off + 10] = 0xFF; tramp[off + 11] = 0xE0;
     g_trampUsed += off + 12;
-    LogUi("[ui]   trampoline built @%p (%d bytes), now patching target", tramp, off + 12);
+    FlushInstructionCache(GetCurrentProcess(), tramp, (size_t)(off + 12));
 
-    // ---- 改写目标函数体 ----
-    // 这是整个流程最容易出事的几步：VirtualProtect 可能失败（ACE 保护/页属性异常），
-    // 写指令页可能触发访问冲突。**每一步都留证据**，否则失败时外部只能看到"卡住了"。
     DWORD old = 0;
-    BOOL vp = VirtualProtect(src, kLen, PAGE_EXECUTE_READWRITE, &old);
+    BOOL vp = VirtualProtect(src, (size_t)kLen, PAGE_EXECUTE_READWRITE, &old);
     if (!vp) {
         LogUi("[ui] FAILED: VirtualProtect(%p, %d) err=%lu -- 目标页不可写（可能被保护驱动锁住）",
               src, (int)kLen, (unsigned long)GetLastError());
         return false;
     }
-    LogUi("[ui]   VirtualProtect ok (oldProtect=0x%X), writing 12-byte jump",
-          (unsigned)old);
-
-    // 先把原字节落到 trampoline 之后再改写；写之前确认目标确实可读（避免 IsBadReadPtr 误判）
-    if (IsBadReadPtr(src, kLen)) {
+    if (IsBadReadPtr(src, (size_t)kLen)) {
         LogUi("[ui] FAILED: target %p became unreadable right before patch", src);
-        VirtualProtect(src, kLen, old, &old);
+        VirtualProtect(src, (size_t)kLen, old, &old);
         return false;
     }
 
+    if (outTramp) InterlockedExchangePointer(outTramp, (void *)tramp);
+    MemoryBarrier();
+
     src[0] = 0x48; src[1] = 0xB8; *(UINT64 *)(src + 2) = (UINT64)detour;
     src[10] = 0xFF; src[11] = 0xE0;
-    for (int t = 12; t < kLen; ++t) src[t] = 0x90;   // NOP 填充（已入 trampoline）
+    for (int t = 12; t < kLen; ++t) src[t] = 0x90;
 
-    BOOL vp2 = VirtualProtect(src, kLen, old, &old);
-    LogUi("[ui]   patch written, VirtualProtect restore %s", vp2 ? "ok" : "FAILED");
+    DWORD dummyOld = 0;
+    BOOL vp2 = VirtualProtect(src, (size_t)kLen, old, &dummyOld);
     if (!vp2)
         LogUi("[ui] WARN: 页属性没恢复（可能残留 RWX），err=%lu", (unsigned long)GetLastError());
-    FlushInstructionCache(GetCurrentProcess(), src, kLen);
+    FlushInstructionCache(GetCurrentProcess(), src, (size_t)kLen);
 
     LogUi("[ui] detour kLen=%d insns=%d netRsp=%d tramp=%p  <-- INSTALLED",
           kLen, nInsn, netRsp, tramp);
-    *outTramp = (void *)tramp;
     return true;
 }
 
@@ -360,85 +353,64 @@ static void GrabPresentAddress()
     sd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
     sd.Windowed = TRUE;
 
-    IDXGISwapChain *sc = nullptr;
-    ID3D11Device *dev = nullptr;
-    ID3D11DeviceContext *devCtx = nullptr;
+    ComRef<IDXGISwapChain> sc;
+    ComRef<ID3D11Device> dev;
+    ComRef<ID3D11DeviceContext> devCtx;
     D3D_FEATURE_LEVEL obtained = D3D_FEATURE_LEVEL_11_0;
     // pAdapter 传 NULL：D3D11 自己按序枚举硬件设备并挑一个。
     HRESULT hr = fn(nullptr, D3D_DRIVER_TYPE_HARDWARE, NULL, 0,
-                    nullptr, 0, D3D11_SDK_VERSION, &sd, &sc,
-                    &dev, &obtained, &devCtx);
+                    nullptr, 0, D3D11_SDK_VERSION, &sd, sc.Put(),
+                    dev.Put(), &obtained, devCtx.Put());
     if (FAILED(hr) || !sc) {
         // 硬件设备失败（无 GPU / 受限环境）就退到 WARP 软件设备，地址拿的一样有效。
         LogUi("[ui] dummy hardware device failed hr=0x%08X, trying WARP", (unsigned)hr);
-        if (sc) { sc->Release(); sc = nullptr; }
-        if (dev) { dev->Release(); dev = nullptr; }
-        if (devCtx) { devCtx->Release(); devCtx = nullptr; }
+        sc.Reset();
+        dev.Reset();
+        devCtx.Reset();
         hr = fn(nullptr, D3D_DRIVER_TYPE_WARP, NULL, 0,
-                nullptr, 0, D3D11_SDK_VERSION, &sd, &sc,
-                &dev, &obtained, &devCtx);
+                nullptr, 0, D3D11_SDK_VERSION, &sd, sc.Put(),
+                dev.Put(), &obtained, devCtx.Put());
     }
     if (FAILED(hr) || !sc) {
         LogUi("[ui] dummy D3D11CreateDeviceAndSwapChain failed hr=0x%08X", (unsigned)hr);
         return;
     }
 
-    void **vtbl = *reinterpret_cast<void ***>(sc);
+    void **vtbl = *reinterpret_cast<void ***>(sc.Get());
     if (!vtbl || IsBadReadPtr(vtbl, sizeof(void *) * 16)) {
         LogUi("[ui] dummy vtable unreadable");
-        sc->Release();
         return;
     }
     void *present = vtbl[PRESENT_VTABLE_INDEX];
     LogUi("[ui] dummy swapchain ok: vtable=%p PresentFn=%p", vtbl, present);
 
-    // =====================================================================
-    //  只改 **vtable[8] 这个槽位**，不改 Present 的函数体。
-    //
-    //  为什么不改函数体（这是踩过的大坑，别改回去）：
-    //    dxgi!Present 的 prologue 是
-    //        mov [rsp+0x08], rbx ; mov [rsp+0x10], rsi ; push rbp ; push rdi ; ...
-    //    钩子末尾若写 `return g_origPresent(...)`，编译成 CALL 会把 rsp 压低 8，
-    //    于是 trampoline 里克隆的 `mov [rsp+0x08], rbx` 实际写到 (R-8)+8 = R，
-    //    **正好覆盖 CALL 刚压进去的返回地址**；两个 push 也整体错位 8 字节。
-    //    函数最后 ret 弹出的是 rbx 值 -> 跳到随机地址 -> 卡住/闪退。
-    //    实测日志正好断在 "f1: 绘制完成，调原 Present" 之后。
-    //
-    //  改 vtable 的好处：
-    //    * g_origPresent 指向**完全没被动过**的 Present 代码，
-    //      `return g_origPresent(...)` 是普通 call，栈天然正确；
-    //    * dxgi 里所有 swapchain 实例共用同一张 vtable（都在 dxgi.dll 的 .rdata），
-    //      改一处全局生效，游戏切主链也照样进钩子。
-    // 代价：改 vtable 是可被完整性校验发现的写操作。
-    //    原 esp_overlay.cpp 的注释记录过这个位置「已被 ACE 放行」，所以采用。
-    // =====================================================================
-    g_origPresent = (PresentFn)present;          // 原函数地址，代码未被改动
-    g_patchedPresentAddr = present;              // 仅供存活校验（校验 vtable 槽而非函数体）
-    g_presentVtable = vtbl;
-    g_origPresentSlot = present;                 // 备份原始槽值，还原时用
-    g_origResizeSlot = nullptr;
-
+    // N-P1-5: 写入 vtable 前先检查 VirtualProtect；失败则回滚并不持有 dummy 资源。
     DWORD old = 0;
-    BOOL vp = VirtualProtect(&vtbl[PRESENT_VTABLE_INDEX], sizeof(void *), PAGE_READWRITE, &old);
-    if (!vp) {
+    if (!VirtualProtect(&vtbl[PRESENT_VTABLE_INDEX], sizeof(void *), PAGE_READWRITE, &old)) {
         LogUi("[ui] FAILED: VirtualProtect(vtable slot) err=%lu", (unsigned long)GetLastError());
-    } else {
-        void *prev = vtbl[PRESENT_VTABLE_INDEX];
-        vtbl[PRESENT_VTABLE_INDEX] = (void *)&HookPresent;
-        VirtualProtect(&vtbl[PRESENT_VTABLE_INDEX], sizeof(void *), old, &old);
-        FlushInstructionCache(GetCurrentProcess(), &vtbl[PRESENT_VTABLE_INDEX], sizeof(void *));
-        LogUi("[ui] Present **vtable slot** patched: %p -> %p (原函数体未改动: %p)",
-              prev, (void *)&HookPresent, present);
+        return;
     }
 
-    // dummy 链本身只是探测工具，保留引用计数防止它被销毁后 vtable 悬空。
-    // ★ 引用要**存下来**，卸载/退出时才能逐个 Release —— 只 AddRef 不保存等于泄漏，
-    //   而 DXGI 收尾时会对着一个没人能释放的 swapchain 等，是"退出卡死"的嫌疑之一。
-    g_dummySc = sc;
-    g_dummyDev = dev;
-    g_dummyCtx = devCtx;
-    if (dev) dev->AddRef();
-    if (devCtx) devCtx->AddRef();
+    // 在修改 vtable 槽位前先发布 g_origPresent 及元数据，确保立即进入 HookPresent 的线程可见。
+    InterlockedExchangePointer((PVOID volatile *)&g_origPresent, present);
+    g_patchedPresentAddr = present;
+    g_presentVtable = vtbl;
+    g_origPresentSlot = present;
+    g_origResizeSlot = nullptr;
+    MemoryBarrier();
+
+    void *prev = vtbl[PRESENT_VTABLE_INDEX];
+    vtbl[PRESENT_VTABLE_INDEX] = (void *)&HookPresent;
+    DWORD dummyOld = 0;
+    VirtualProtect(&vtbl[PRESENT_VTABLE_INDEX], sizeof(void *), old, &dummyOld);
+    FlushInstructionCache(GetCurrentProcess(), &vtbl[PRESENT_VTABLE_INDEX], sizeof(void *));
+    LogUi("[ui] Present **vtable slot** patched: %p -> %p (原函数体未改动: %p)",
+          prev, (void *)&HookPresent, present);
+
+    // N-P2-1: D3D11CreateDeviceAndSwapChain 已授予初始引用计数 1，直接转移所有权，不再多余 AddRef()。
+    g_dummySc = sc.Detach();
+    g_dummyDev = dev.Detach();
+    g_dummyCtx = devCtx.Detach();
 }
 
 // =====================================================================
@@ -469,11 +441,20 @@ static ID3D11RenderTargetView *EnsureBackRTV(IDXGISwapChain *sc) {
 
 static HRESULT STDMETHODCALLTYPE HookResizeBuffers(IDXGISwapChain *sc, UINT bufCount,
                                                    UINT w, UINT h, DXGI_FORMAT fmt, UINT flags) {
-    LogUi("[ui] ResizeBuffers %ux%u bufs=%u sc=%p", w, h, bufCount, (void *)sc);
-    ReleaseBackRTV();
-    if (g_uiReady) ImGui_ImplDX11_InvalidateDeviceObjects();
-    // 卸载竞态保护（同 HookPresent 的快速路径）：g_origResize 可能已被注入器线程清掉
-    return g_origResize ? g_origResize(sc, bufCount, w, h, fmt, flags) : S_OK;
+    ResizeBuffersFn origResize = (ResizeBuffersFn)InterlockedCompareExchangePointer(
+        (PVOID volatile *)&g_origResize, nullptr, nullptr);
+
+    // N-P1-6: 先递增在途计数再检查 g_shuttingDown（与关停侧 seq_cst 握手配对）
+    g_inFlightResize.fetch_add(1, std::memory_order_seq_cst);
+    if (!g_shuttingDown.load(std::memory_order_seq_cst)) {
+        LogUi("[ui] ResizeBuffers %ux%u bufs=%u sc=%p", w, h, bufCount, (void *)sc);
+        ReleaseBackRTV();
+        if (g_uiReady.load(std::memory_order_acquire))
+            ImGui_ImplDX11_InvalidateDeviceObjects();
+    }
+    g_inFlightResize.fetch_sub(1, std::memory_order_seq_cst);
+
+    return origResize ? origResize(sc, bufCount, w, h, fmt, flags) : S_OK;
 }
 
 static void CheckPresentHookAlive() {
@@ -546,7 +527,7 @@ bool UiPointOverPanel(int screenX, int screenY)
 // 顺带把面板矩形算成屏幕坐标，供命中测试与"吃掉点击"用。
 static void UpdateCursorVisibility()
 {
-    if (!g_uiReady) return;
+    if (!g_uiReady.load(std::memory_order_acquire)) return;
     ImGuiIO &io = ImGui::GetIO();
 
     // 面板矩形由主程序（il2cpp_test.cpp）每帧用 ImGui::GetWindowPos()+GetWindowSize()
@@ -605,7 +586,11 @@ void UiSetOverlayDrawHook(void (*fn)()) { g_overlayDrawHook = fn; }
 
 // 把 imgui 上下文指针暴露给外部模块（工具 DLL 加载后 SetCurrentContext 用）。
 // 本模块零 .tls，不能把 STL 传出去，这里只回一个裸指针。
-void *UiImGuiContext() { return (void *)ImGui::GetCurrentContext(); }
+void *UiImGuiContext() {
+    if (g_shuttingDown.load(std::memory_order_acquire) || !g_uiReady.load(std::memory_order_acquire))
+        return nullptr;
+    return (void *)ImGui::GetCurrentContext();
+}
 
 // 给工具 DLL 用的日志出口：把工具侧的日志也写进本模块的日志文件，
 // 否则工具 DLL 崩了完全看不到它的日志（它自己那份 logger 只在内存里）。
@@ -908,36 +893,32 @@ static void PollMouseForImGui()
 }
 
 static void BindToChain(IDXGISwapChain *sc) {
-    ID3D11Device *dev = nullptr;
-    ID3D11DeviceContext *ctx = nullptr;
-    if (FAILED(sc->GetDevice(__uuidof(ID3D11Device), (void **)&dev)) || !dev) return;
-    dev->GetImmediateContext(&ctx);
+    // N-P2-1: 使用 ComRef 自动管理本帧临时获取的 dev/ctx 引用，仅在首次绑定或换链成功时转移所有权，
+    // 避免同链同设备分支每帧泄漏 1 个 device 引用与 1 个 immediate context 引用。
+    ComRef<ID3D11Device> dev;
+    ComRef<ID3D11DeviceContext> ctx;
+    if (FAILED(sc->GetDevice(__uuidof(ID3D11Device), (void **)dev.Put())) || !dev) return;
+    bool devBad = IsBadReadPtr(dev.Get(), 0x100) != 0;
+    if (devBad) {
+        LogUi("[ui] BindToChain: dev=%p 不可读，跳过本帧", (void *)dev.Get());
+        dev.Detach(); // 野指针绝不调用 Release()
+        return;
+    }
+    dev->GetImmediateContext(ctx.Put());
+    bool ctxBad = (!ctx || IsBadReadPtr(ctx.Get(), 0x100) != 0);
+    if (ctxBad) {
+        LogUi("[ui] BindToChain: ctx=%p 不可读，跳过本帧", (void *)ctx.Get());
+        if (ctx) ctx.Detach(); // 野指针绝不调用 Release()
+        return;
+    }
+
     DXGI_SWAP_CHAIN_DESC d = {};
     HWND hwnd = NULL;
     if (SUCCEEDED(sc->GetDesc(&d))) hwnd = d.OutputWindow;
 
-    // 第一次进来时把拿到的所有指针**逐个校验**。之前只用 `if (ctx)` 这种真值判断，
-    // 而 COM 指针可能是个不可读的小整数（真值非 NULL 但解引用就崩），
-    // 典型症状是日志打出 "init ok" 然后下一帧闪退 —— 日志里已经见过 dev=0x6FF13E20。
-    if (!g_uiReady) {
+    if (!g_uiReady.load(std::memory_order_acquire)) {
         LogUi("[ui] BindToChain: sc=%p dev=%p ctx=%p hwnd=%p",
-              (void *)sc, (void *)dev, (void *)ctx, (void *)hwnd);
-        bool devBad = IsBadReadPtr(dev, 0x100);
-        bool ctxBad = ctx ? IsBadReadPtr(ctx, 0x100) : true;
-        LogUi("[ui]   可读性: dev=%s ctx=%s  hwnd=%p IsWindow=%s",
-              devBad ? "BAD" : "ok", ctxBad ? "BAD" : "ok",
-              hwnd, (hwnd && IsWindow(hwnd)) ? "yes" : "no");
-        // 设备指针不可读就意味着传进来的是**野对象**（可能是我自己的 dummy 链已经 Release 掉）。
-        // 此时绝不能初始化 imgui —— 直接跳过，等下一条真正的游戏链。
-        if (devBad || ctxBad || !dev || !ctx) {
-            LogUi("[ui]   -> dev/ctx 不可用，本帧不初始化（等下一条有效链）");
-            dev->Release();
-            return;
-        }
-        // **HWND 有效性必须用 IsWindow() 判断，不能用 IsBadReadPtr()**。
-        // IsBadReadPtr 是"这块内存能不能读"，对句柄这种不透明值毫无意义 ——
-        // 日志里 hwnd=0x8D16C8 被判成 BAD 就是这个误用导致的。
-        // 用 IsWindow() 还能同时覆盖"句柄已销毁"和"根本不是窗口"两种情况。
+              (void *)sc, (void *)dev.Get(), (void *)ctx.Get(), (void *)hwnd);
         if (hwnd && !IsWindow(hwnd)) {
             LogUi("[ui]   -> OutputWindow %p 不是有效窗口，改用 GetForegroundWindow()", hwnd);
             HWND fg = GetForegroundWindow();
@@ -945,22 +926,17 @@ static void BindToChain(IDXGISwapChain *sc) {
             LogUi("[ui]   -> hwnd = %p", hwnd);
         }
         if (!hwnd) {
-            // 实在拿不到窗口也不影响：坐标换算会退化成"屏幕坐标即 backbuffer 坐标"，
-            // 对**无边框全屏**（窗口铺满整个 backbuffer）恰好是正确的。
             LogUi("[ui]   -> 无有效 hwnd，坐标将按全屏处理（屏幕坐标直接用）");
         }
         LogUi("[ui]   开始 ImGui::CreateContext()");
-        // --- 字体：系统微软雅黑 + 常用简体字形范围 ---
-        if (!ImGui::CreateContext()) {
+        if (!ImGui::GetCurrentContext() && !ImGui::CreateContext()) {
             LogUi("[ui]   FAILED: ImGui::CreateContext() 返回 NULL");
-            dev->Release();
             return;
         }
         LogUi("[ui]   CreateContext ok，开始 ImGui_ImplDX11_Init");
-        if (!ImGui_ImplDX11_Init(dev, ctx)) {
+        if (!ImGui_ImplDX11_Init(dev.Get(), ctx.Get())) {
             LogUi("[ui]   FAILED: ImGui_ImplDX11_Init 返回 false（设备对象创建失败）");
             ImGui::DestroyContext();
-            dev->Release();
             return;
         }
         LogUi("[ui]   ImGui_ImplDX11_Init ok");
@@ -970,15 +946,6 @@ static void BindToChain(IDXGISwapChain *sc) {
         io.IniFilename = nullptr;                       // 不写 imgui.ini
         io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
         io.LogFilename = nullptr;
-
-        // ---- 软件鼠标光标 ----
-        // 这游戏（Unity）**隐藏了系统光标、自己用贴图画指针**，那个指针画在游戏
-        // 画面里 —— 必然在 overlay 之下，面板区域会把它盖住，看不到光标在哪。
-        // imgui 1.91 内置软件光标：EndFrame 之后用 RenderMouseCursor 绘制
-        //（imgui.cpp:5298，位于所有窗口之后），所以能盖在面板之上。
-        //
-        // 光标开关由每帧的 UpdateCursorVisibility() 动态控制（悬停面板才开）。
-        // 这里先关掉，避免第一帧无条件显示。
         io.MouseDrawCursor = false;
         LogUi("[ui]   软件光标：仅悬停面板时显示（每帧动态开关）");
 
@@ -989,14 +956,6 @@ static void BindToChain(IDXGISwapChain *sc) {
         };
         ImFontConfig fc;
         fc.FontNo = 0;
-        // ★glyph ranges = CJK 表意文字 + 符号区（圈号①②③、箭头、几何、勾叉、全角）
-        //   根因（2026-10-14 实测）：
-        //     · GetGlyphRangesChineseSimplifiedCommon 只含 **2500 个最常用字**，
-        //       渲 / 帧 / 逻 / 辑 都不在里面 ⇒ 面板「渲染帧数」显示成「?染?数」。
-        //       所以默认改用 GetGlyphRangesChineseFull（见 mod_config.h 的 MOD_FONT_FULL_CJK，
-        //       那里写了实测的字形数/图集尺寸/构建耗时）。
-        //     · 即使 ChineseFull 也不含 U+2460 圈号，所以还要自己拼符号区间。
-        //   malloc 拼接；**不用函数内 static 非平凡对象**（避免 __cxa_guard/libstdc++ EH）
         struct RangesBuf
         {
             static const ImWchar *Build()
@@ -1042,9 +1001,6 @@ static void BindToChain(IDXGISwapChain *sc) {
             if (io.Fonts->AddFontFromFileTTF(pathA, 18.0f, &fc, RangesBuf::Build())) {
                 char pathU[200];
                 WideCharToMultiByte(CP_UTF8, 0, fontPaths[i], -1, pathU, sizeof(pathU), NULL, NULL);
-                // ★ 这行日志必须把**实际生效的字形范围模式**打出来。
-                //   原来硬编码写着 "ChineseSimplifiedCommon"，结果 MOD_FONT_FULL_CJK
-                //   因为漏 include 而静默失效时，日志还在说"用的是常用2500"，完全看不出来。
                 LogUi("[ui] font loaded: %s (18px, 字形范围=%s)", pathU,
 #if MOD_FONT_FULL_CJK
                       "完整CJK(4E00-9FFF)+符号区");
@@ -1064,14 +1020,6 @@ static void BindToChain(IDXGISwapChain *sc) {
         if (GetCursorPos(&pt) && ScreenToClient(hwnd, &pt))
             io.AddMousePosEvent((float)pt.x, (float)pt.y);
 
-        // ---- 关键：DisplaySize / DeltaTime 必须由我们自己填 ----
-        // 这两件事原本是 win32 backend 的活，但我们为了避开 emutls 静态 TLS 把它砍了
-        //（见 Makefile 头注释）。结果 io.DisplaySize 一直是 (0,0)、DeltaTime 一直是 0，
-        // 而 ImGui::NewFrame() 里有两条 assert：
-        //     IM_ASSERT((g.IO.DeltaTime > 0.0f || g.FrameCount == 0) && "Need a positive DeltaTime!");
-        //     IM_ASSERT(g.IO.DisplaySize.x >= 0.0f && ...);      // (0,0) 能过这条，但会导致布局全 0
-        // 编译时没加 -DNDEBUG，所以 IM_ASSERT 展开成 assert() -> abort() -> **整个游戏闪退**。
-        // 这就是"卡住然后闪退"的真正原因。
         ID3D11Texture2D *bb0 = nullptr;
         if (SUCCEEDED(sc->GetBuffer(0, __uuidof(ID3D11Texture2D), (void **)&bb0)) && bb0) {
             D3D11_TEXTURE2D_DESC td;
@@ -1080,7 +1028,6 @@ static void BindToChain(IDXGISwapChain *sc) {
             io.DisplayFramebufferScale = ImVec2(1.0f, 1.0f);
             bb0->Release();
         } else {
-            // 拿不到 back buffer 就退到窗口客户区大小，至少不是 0
             RECT rc = { 0, 0, 640, 480 };
             if (hwnd) GetClientRect(hwnd, &rc);
             io.DisplaySize = ImVec2((float)(rc.right - rc.left), (float)(rc.bottom - rc.top));
@@ -1089,243 +1036,213 @@ static void BindToChain(IDXGISwapChain *sc) {
         }
         LogUi("[ui]   DisplaySize = %.0fx%.0f", io.DisplaySize.x, io.DisplaySize.y);
 
-        g_uiDev = dev; g_uiCtx = ctx; g_uiSc = sc; g_gameHwnd = hwnd;
+        if (g_uiCtx) { g_uiCtx->Release(); g_uiCtx = nullptr; }
+        if (g_uiDev) { g_uiDev->Release(); g_uiDev = nullptr; }
+        g_uiDev = dev.Detach();
+        g_uiCtx = ctx.Detach();
+        g_uiSc = sc;
+        g_gameHwnd = hwnd;
         g_lastFrameTime = GetTickCount64();
-        g_uiReady = true;
-        LogUi("[ui] first Present: imgui init ok (hwnd=%p sc=%p dev=%p)", hwnd, (void *)sc, (void *)dev);
+        g_uiReady.store(true, std::memory_order_release);
+        LogUi("[ui] first Present: imgui init ok (hwnd=%p sc=%p dev=%p)", hwnd, (void *)sc, (void *)g_uiDev);
 
-        // ★ 装"游戏退出守护"（点 X / Alt+F4 / 注销 / 窗口被销毁）。
-        //   放在这里是因为：本函数跑在**游戏渲染线程**上，而 Unity 的 D3D11 Present
-        //   就在主线程 —— 子类化窗口过程要求与窗口同线程，此时机正好。
-        //   不装它的话，游戏自己退出时我们的钩子/线程原样留着，退出序列会卡住
-        //   （见 src/exit_guard.h 的完整说明）。
         ExitGuard_AttachToWindow(hwnd);
         return;
     }
 
-    // 游戏换了主渲染链 -> 重绑后端
-    if (sc != g_uiSc) {
-        LogUi("[ui] swapchain changed %p -> %p, rebinding", (void *)g_uiSc, (void *)sc);
+    // 游戏换了主渲染链或设备 -> 重绑后端（成败都严格平衡 dev/ctx 引用计数）
+    if (sc != g_uiSc || g_uiDev != dev.Get()) {
+        LogUi("[ui] swapchain/device changed (sc %p -> %p, dev %p -> %p), rebinding",
+              (void *)g_uiSc, (void *)sc, (void *)g_uiDev, (void *)dev.Get());
         ReleaseBackRTV();
         ImGui_ImplDX11_InvalidateDeviceObjects();
         ImGui_ImplDX11_Shutdown();
-        if (ImGui_ImplDX11_Init(dev, ctx)) {
+        if (ImGui_ImplDX11_Init(dev.Get(), ctx.Get())) {
+            if (g_uiCtx) g_uiCtx->Release();
             if (g_uiDev) g_uiDev->Release();
-            g_uiDev = dev; g_uiCtx = ctx; g_uiSc = sc; g_gameHwnd = hwnd;
+            g_uiDev = dev.Detach();
+            g_uiCtx = ctx.Detach();
+            g_uiSc = sc;
+            if (hwnd && IsWindow(hwnd)) g_gameHwnd = hwnd;
             g_lastFrameTime = GetTickCount64();
         } else {
-            LogUi("[ui] rebind FAILED: ImGui_ImplDX11_Init 返回 false，保持旧绑定");
-            dev->Release();
-            g_uiReady = false;      // 别再往一个 Init 失败的后端上画
-            return;
-        }
-    } else if (g_uiDev != dev) {
-        LogUi("[ui] device changed %p -> %p, rebinding", (void *)g_uiDev, (void *)dev);
-        ReleaseBackRTV();
-        ImGui_ImplDX11_InvalidateDeviceObjects();
-        ImGui_ImplDX11_Shutdown();
-        if (ImGui_ImplDX11_Init(dev, ctx)) {
-            if (g_uiDev) g_uiDev->Release();
-            g_uiDev = dev; g_uiCtx = ctx;
-            g_lastFrameTime = GetTickCount64();
-        } else {
-            LogUi("[ui] rebind FAILED: ImGui_ImplDX11_Init 返回 false，保持旧绑定");
-            dev->Release();
-            g_uiReady = false;
+            LogUi("[ui] rebind FAILED: ImGui_ImplDX11_Init 返回 false，停用本帧绘制");
+            g_uiReady.store(false, std::memory_order_release);
             return;
         }
     }
+    // 未变化：dev/ctx 在函数返回时由 ComRef 析构自动 Release()，零每帧泄漏。
 }
 
 static HRESULT STDMETHODCALLTYPE HookPresent(IDXGISwapChain *sc, UINT syncInterval, UINT flags) {
-    // ---- 卸载时序驱动：必须在**游戏渲染线程**上做，且要早于一切 imgui 操作 ----
-    // 注入器线程只置标志（EspUiRequestShutdown），实际清理在这里分 3 帧完成。
-    PumpUnloadIfRequested();
+    // 栈上保存原 Present 地址，确保即便关停路径随后清空全局指针也不会解引用空指针。
+    PresentFn origPresent = (PresentFn)InterlockedCompareExchangePointer(
+        (PVOID volatile *)&g_origPresent, nullptr, nullptr);
 
-    ++g_frame;
-    if (g_frame <= 20 || g_frame % 300 == 0)
-        LogUi("[ui] Present frame=%lu sc=%p ready=%d", g_frame, (void *)sc, (int)g_uiReady);
-    if (g_frame % 600 == 0) CheckPresentHookAlive();
+    // N-P1-6: 先递增在途计数再检查 g_shuttingDown（seq_cst 与关停侧配对，消除竞态窗口）
+    g_inFlightPresent.fetch_add(1, std::memory_order_seq_cst);
+    if (!g_shuttingDown.load(std::memory_order_seq_cst)) {
+        ++g_frame;
+        if (g_frame <= 20 || g_frame % 300 == 0)
+            LogUi("[ui] Present frame=%lu sc=%p ready=%d", g_frame, (void *)sc,
+                  g_uiReady.load(std::memory_order_acquire) ? 1 : 0);
+        if (g_frame % 600 == 0) CheckPresentHookAlive();
 
-    // 只对**游戏自己的**链做绑定。
-    // 必须排除 g_dummySc：它是 64x64 + GetDesktopWindow 的探测链，
-    // 用它去初始化 imgui 会拿到一个假窗口（症状：日志里 hwnd 是 0xC00A0A 这种
-    // 无意义小值），而且它不是游戏渲染的那个 device，画出来也不会被看到。
-    // 卸载进行中：不要再碰 imgui，直接把这一帧交给原 Present。
-    // （DestroyContext 之后任何 Add* 都是访问已释放内存）
-    // ★ 判空保护：脱钩帧（n==2）置完成标志后，注入器线程可能立即执行
-    //   ReleaseOwnedResources() 清掉 g_origPresent，而本线程还没走到这里 ——
-    //   2026-10-11 闪退修正的配套保险（撞上就丢一帧，不能崩）。
-    if (g_unloadRequested)
-        return g_origPresent ? g_origPresent(sc, syncInterval, flags) : S_OK;
+        if (sc != g_dummySc && !IsBadReadPtr(sc, sizeof(void *))) BindToChain(sc);
 
-    if (sc != g_dummySc && !IsBadReadPtr(sc, sizeof(void *))) BindToChain(sc);
-
-    if (g_uiReady && g_uiCtx) {
-        // 第一次见到这条链时，给它的 vtable 打 ResizeBuffers 补丁。
-        // 注意条件是 `!g_origResize`（还没记下原函数）而不是反过来 —— 移植时写反过，
-        // 结果这段永远不执行，窗口缩放时 imgui 的 RTV 不会失效重建。
-        if (!g_origResize && sc != g_dummySc) {
-            void **vtbl = *reinterpret_cast<void ***>(sc);
-            if (vtbl && !IsBadReadPtr(vtbl, sizeof(void *) * 16)) {
-                g_origResize = (ResizeBuffersFn)vtbl[RESIZEBUFFERS_VTABLE_INDEX];
-                g_resizeVtable = vtbl;      // 记下来，卸载时要还原
-                g_origResizeSlot = vtbl[RESIZEBUFFERS_VTABLE_INDEX];   // 备份原始值
-                DWORD old;
-                VirtualProtect(&vtbl[RESIZEBUFFERS_VTABLE_INDEX], sizeof(void *), PAGE_READWRITE, &old);
-                vtbl[RESIZEBUFFERS_VTABLE_INDEX] = (void *)&HookResizeBuffers;
-                VirtualProtect(&vtbl[RESIZEBUFFERS_VTABLE_INDEX], sizeof(void *), old, &old);
-                FlushInstructionCache(GetCurrentProcess(), &vtbl[RESIZEBUFFERS_VTABLE_INDEX], sizeof(void *));
-                LogUi("[ui] ResizeBuffers vtable patched on game swapchain %p (orig=%p)",
-                      (void *)sc, (void *)g_origResize);
+        if (g_uiReady.load(std::memory_order_acquire) && g_uiCtx) {
+            if (!InterlockedCompareExchangePointer((PVOID volatile *)&g_origResize, nullptr, nullptr) &&
+                sc != g_dummySc) {
+                void **vtbl = *reinterpret_cast<void ***>(sc);
+                if (vtbl && !IsBadReadPtr(vtbl, sizeof(void *) * 16)) {
+                    void *origResize = vtbl[RESIZEBUFFERS_VTABLE_INDEX];
+                    DWORD old = 0;
+                    // N-P1-5: 写入 vtable 前必须校验 VirtualProtect 返回值
+                    if (VirtualProtect(&vtbl[RESIZEBUFFERS_VTABLE_INDEX], sizeof(void *), PAGE_READWRITE, &old)) {
+                        InterlockedExchangePointer((PVOID volatile *)&g_origResize, origResize);
+                        g_resizeVtable = vtbl;
+                        g_origResizeSlot = origResize;
+                        MemoryBarrier();
+                        vtbl[RESIZEBUFFERS_VTABLE_INDEX] = (void *)&HookResizeBuffers;
+                        DWORD dummyOld = 0;
+                        VirtualProtect(&vtbl[RESIZEBUFFERS_VTABLE_INDEX], sizeof(void *), old, &dummyOld);
+                        FlushInstructionCache(GetCurrentProcess(), &vtbl[RESIZEBUFFERS_VTABLE_INDEX], sizeof(void *));
+                        LogUi("[ui] ResizeBuffers vtable patched on game swapchain %p (orig=%p)",
+                              (void *)sc, origResize);
+                    } else {
+                        LogUi("[ui] WARN: VirtualProtect(ResizeBuffers vtable) failed err=%lu",
+                              (unsigned long)GetLastError());
+                    }
+                }
             }
-        }
 
-        // ---- 以下每一步都可能崩，逐段留证据 ----
-        // 每帧刷新 DisplaySize / DeltaTime：窗口大小会变，而 NewFrame 的 assert 每帧都查。
-        // 这两件事原本由 win32 backend 负责，我们砍了那个 backend，必须自己补。
-        {
-            ImGuiIO &fio = ImGui::GetIO();
-            ID3D11Texture2D *bbNow = nullptr;
-            if (SUCCEEDED(sc->GetBuffer(0, __uuidof(ID3D11Texture2D), (void **)&bbNow)) && bbNow) {
-                D3D11_TEXTURE2D_DESC td;
-                bbNow->GetDesc(&td);
-                fio.DisplaySize = ImVec2((float)td.Width, (float)td.Height);
-                fio.DisplayFramebufferScale = ImVec2(1.0f, 1.0f);
-                bbNow->Release();
+            {
+                ImGuiIO &fio = ImGui::GetIO();
+                ID3D11Texture2D *bbNow = nullptr;
+                if (SUCCEEDED(sc->GetBuffer(0, __uuidof(ID3D11Texture2D), (void **)&bbNow)) && bbNow) {
+                    D3D11_TEXTURE2D_DESC td;
+                    bbNow->GetDesc(&td);
+                    fio.DisplaySize = ImVec2((float)td.Width, (float)td.Height);
+                    fio.DisplayFramebufferScale = ImVec2(1.0f, 1.0f);
+                    bbNow->Release();
+                }
+                ULONGLONG now = GetTickCount64();
+                double dt = (double)(now - g_lastFrameTime) / 1000.0;
+                g_lastFrameTime = now;
+                fio.DeltaTime = (float)(dt > 0.0 ? (dt < 0.1 ? dt : 0.1) : 0.00001);
             }
-            ULONGLONG now = GetTickCount64();
-            double dt = (double)(now - g_lastFrameTime) / 1000.0;
-            g_lastFrameTime = now;
-            // NewFrame 里 assert(DeltaTime > 0 || FrameCount==0)，所以必须给正值并夹住上限
-            fio.DeltaTime = (float)(dt > 0.0 ? (dt < 0.1 ? dt : 0.1) : 0.00001);
-        }
 
-        if (g_frame <= 3) LogUi("[ui] f%lu: poll mouse", g_frame);
-        PollMouseForImGui();
-        if (g_frame <= 3) LogUi("[ui] f%lu: ImGui_ImplDX11_NewFrame", g_frame);
-        ImGui_ImplDX11_NewFrame();
-        // 字体图集是在上面这一句里**第一次**构建并上传的（后端 NewFrame 里
-        // `if (!pFontSampler) CreateDeviceObjects()`）。所以字形统计要在这里打，
-        // 打早了全是 0。这行是"字形范围改动有没有真的生效"的唯一客观证据：
-        //   完整 CJK ≈ 21791 字形 / 4096x4096；常用 2500 ≈ 3299 字形 / 1024x2048。
-        if (g_frame <= 3) {
-            ImGuiIO &fio = ImGui::GetIO();
-            int totalGlyphs = 0;
-            for (int fi = 0; fi < fio.Fonts->Fonts.Size; ++fi)
-                totalGlyphs += fio.Fonts->Fonts[fi]->Glyphs.Size;
-            LogUi("[ui] f%lu: 字体图集 %dx%d, 合计 %d 字形, 字体数 %d",
-                  g_frame, fio.Fonts->TexWidth, fio.Fonts->TexHeight,
-                  totalGlyphs, fio.Fonts->Fonts.Size);
-        }
-        if (g_frame <= 3) LogUi("[ui] f%lu: ImGui::NewFrame", g_frame);
-        if (g_frameHook) g_frameHook();
-        ImGui::NewFrame();
-
-        if (g_panelVisible && g_hooks.beginPanel) {
-            bool open = true;
-            g_hooks.beginPanel(&open);
-            if (open) {
-                if (g_hooks.drawPanel) g_hooks.drawPanel();
+            if (g_frame <= 3) LogUi("[ui] f%lu: poll mouse", g_frame);
+            PollMouseForImGui();
+            if (g_frame <= 3) LogUi("[ui] f%lu: ImGui_ImplDX11_NewFrame", g_frame);
+            ImGui_ImplDX11_NewFrame();
+            if (g_frame <= 3) {
+                ImGuiIO &fio = ImGui::GetIO();
+                int totalGlyphs = 0;
+                for (int fi = 0; fi < fio.Fonts->Fonts.Size; ++fi)
+                    totalGlyphs += fio.Fonts->Fonts[fi]->Glyphs.Size;
+                LogUi("[ui] f%lu: 字体图集 %dx%d, 合计 %d 字形, 字体数 %d",
+                      g_frame, fio.Fonts->TexWidth, fio.Fonts->TexHeight,
+                      totalGlyphs, fio.Fonts->Fonts.Size);
             }
-            if (g_hooks.endPanel) g_hooks.endPanel();
-            if (!open) g_panelVisible = false;
+            if (g_frame <= 3) LogUi("[ui] f%lu: ImGui::NewFrame", g_frame);
+            if (g_frameHook) g_frameHook();
+            ImGui::NewFrame();
+
+            if (g_panelVisible && g_hooks.beginPanel) {
+                bool open = true;
+                g_hooks.beginPanel(&open);
+                if (open) {
+                    if (g_hooks.drawPanel) g_hooks.drawPanel();
+                }
+                if (g_hooks.endPanel) g_hooks.endPanel();
+                if (!open) g_panelVisible = false;
+            }
+
+            // 全屏叠加（准星/DPS/坐标系等；位于 NewFrame 之后、Render 之前，面板关着也画）
+            if (g_overlayDrawHook) g_overlayDrawHook();
+
+            UpdateCursorVisibility();
+
+            ImGui::Render();
+            if (g_frame <= 3) LogUi("[ui] f%lu: Render ok, 绑定 back buffer", g_frame);
+
+            ID3D11RenderTargetView *oldRTV[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {0};
+            ID3D11DepthStencilView *oldDSV = nullptr;
+            g_uiCtx->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, oldRTV, &oldDSV);
+            if (ID3D11RenderTargetView *bb = EnsureBackRTV(sc))
+                g_uiCtx->OMSetRenderTargets(1, &bb, nullptr);
+            else if (g_frame <= 3)
+                LogUi("[ui] f%lu: EnsureBackRTV 返回 NULL —— 本帧不画 overlay", g_frame);
+            if (g_frame <= 3) LogUi("[ui] f%lu: ImGui_ImplDX11_RenderDrawData", g_frame);
+            ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+            g_uiCtx->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, oldRTV, oldDSV);
+            for (int i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i)
+                if (oldRTV[i]) oldRTV[i]->Release();
+            if (oldDSV) oldDSV->Release();
+            if (g_frame <= 3) LogUi("[ui] f%lu: 绘制完成，调原 Present", g_frame);
         }
-
-        // 全屏叠加（准星/坐标系等调试可视化；面板关着也画）
-        if (g_overlayDrawHook) g_overlayDrawHook();
-
-        // 光标可见性：**必须在 Render 之前**（Render 里的 EndFrame 才消费 MouseDrawCursor）
-        UpdateCursorVisibility();
-
-        ImGui::Render();
-        if (g_frame <= 3) LogUi("[ui] f%lu: Render ok, 绑定 back buffer", g_frame);
-
-        // 游戏主画面阶段可能把 RTV 换成中间渲染目标或解绑，ImGui 后端画到当前绑定目标上
-        // 会导致 overlay 只在 logo 页可见。这里显式绑回 back buffer，画完恢复（含 DSV）。
-        ID3D11RenderTargetView *oldRTV[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {0};
-        ID3D11DepthStencilView *oldDSV = nullptr;
-        g_uiCtx->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, oldRTV, &oldDSV);
-        if (ID3D11RenderTargetView *bb = EnsureBackRTV(sc))
-            g_uiCtx->OMSetRenderTargets(1, &bb, nullptr);
-        else if (g_frame <= 3)
-            LogUi("[ui] f%lu: EnsureBackRTV 返回 NULL —— 本帧不画 overlay", g_frame);
-        if (g_frame <= 3) LogUi("[ui] f%lu: ImGui_ImplDX11_RenderDrawData", g_frame);
-        ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
-        g_uiCtx->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, oldRTV, oldDSV);
-        for (int i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i)
-            if (oldRTV[i]) oldRTV[i]->Release();
-        if (oldDSV) oldDSV->Release();
-        if (g_frame <= 3) LogUi("[ui] f%lu: 绘制完成，调原 Present", g_frame);
     }
+    g_inFlightPresent.fetch_sub(1, std::memory_order_seq_cst);
 
-    // ★ 判空同样必须：热重载/退出清理的竞态窗口里，注入器线程可能刚把
-    //   g_origPresent 清掉，而本线程已经越过了上面那条快速路径。
-    //   直接调空指针 = 渲染线程当场崩（不是"丢一帧"）。
-    return g_origPresent ? g_origPresent(sc, syncInterval, flags) : S_OK;
+    return origPresent ? origPresent(sc, syncInterval, flags) : S_OK;
 }
 
 // =====================================================================
 //  对外接口
 // =====================================================================
 int UiOverlayInstall() {
-    // dummy 链只为拿全局唯一的 Present 代码地址；detour 装好后它就没用了。
+    g_shuttingDown.store(false, std::memory_order_release);
+    g_shutdownDone.store(false, std::memory_order_release);
     GrabPresentAddress();
     if (!g_origPresent) {
         LogUi("[ui] install FAILED: Present detour not in place");
         return 0;
     }
-    // 装鼠标滚轮钩子（失败不影响 overlay 本体，滚轮退回 PgUp/PgDn）。
     InstallMouseWheelHook();
     LogUi("[ui] install ok — overlay 会在游戏下一次 Present 时自动绑定");
     return 1;
 }
 
-// ---------------------------------------------------------------- 卸载
-//
-// 重要：**绝不能在注入器线程上销毁 imgui context**。
-// EspUnload() 由 map_dll 远程调用、执行在注入器线程；而 imgui context 正被
-// **游戏渲染线程**每帧读写。在注入器线程里 DestroyContext 是数据竞争 ——
-// 实测必崩（日志停在 "begin unload" 没有 end，目标进程整个消失）。
-//
-// 所以拆成两段：
-//   EspUiRequestShutdown()  —— 注入器线程调用，只置标志（线程安全，不碰 imgui）
-//   UiShutdownOnRenderThread() —— **Present 钩子里**调用，才是真正的清理
-//
-// 卸载时序（在渲染线程上）：
-//   帧 N   ：看到标志 -> 还原 vtable[8]（下一帧不再进钩子）
-//   帧 N+2 ：确认没新帧进入 -> 销毁 context / 释放资源
-//   帧 N+3 ：清理 trampoline 池（此后本镜像代码已无人执行，释放才安全）
-
-// 注入器线程侧：仅置标志，立刻返回（不阻塞、不碰 imgui）
+// 兼容旧内部接口名
 void EspUiRequestShutdown()
 {
-    InterlockedExchange(&g_unloadRequested, 1);
-    LogUi("[ui] 收到卸载请求（由渲染线程执行实际清理）");
+    g_shuttingDown.store(true, std::memory_order_seq_cst);
+    LogUi("[ui] 收到卸载请求（已停止新帧绘制）");
 }
 
-int EspUiShutdownPending() { return InterlockedCompareExchange(&g_unloadRequested, 0, 0) != 0; }
-
-// 渲染线程侧第一步：还原 vtable，之后本镜像不再被调用
-static void RestoreVtables()
+int EspUiShutdownPending()
 {
+    return g_shuttingDown.load(std::memory_order_acquire) ? 1 : 0;
+}
+
+// 还原 vtable[8]/[13]。仅在 VirtualProtect 写回成功（或槽已非我们钩子）时清空记录指针（N-P1-5）。
+static bool RestoreVtables()
+{
+    bool allOk = true;
     if (g_presentVtable && !IsBadReadPtr(g_presentVtable, sizeof(void *) * 16)) {
         void *cur = g_presentVtable[PRESENT_VTABLE_INDEX];
         void *orig = g_origPresentSlot ? g_origPresentSlot : (void *)g_origPresent;
         if (cur == (void *)&HookPresent) {
             DWORD old = 0;
             if (VirtualProtect(&g_presentVtable[PRESENT_VTABLE_INDEX], sizeof(void *),
-                                PAGE_READWRITE, &old)) {
+                               PAGE_READWRITE, &old)) {
                 g_presentVtable[PRESENT_VTABLE_INDEX] = orig;
-                VirtualProtect(&g_presentVtable[PRESENT_VTABLE_INDEX], sizeof(void *), old, &old);
+                DWORD dummyOld = 0;
+                VirtualProtect(&g_presentVtable[PRESENT_VTABLE_INDEX], sizeof(void *), old, &dummyOld);
                 FlushInstructionCache(GetCurrentProcess(),
-                                       &g_presentVtable[PRESENT_VTABLE_INDEX], sizeof(void *));
+                                      &g_presentVtable[PRESENT_VTABLE_INDEX], sizeof(void *));
                 LogUi("[ui] vtable[8] restored -> %p", orig);
+                g_presentVtable = nullptr;
+            } else {
+                LogUi("[ui] WARN: VirtualProtect restore vtable[8] failed err=%lu",
+                      (unsigned long)GetLastError());
+                allOk = false;
             }
         } else {
             LogUi("[ui] vtable[8] 已不是我们的钩子（%p），不还原", cur);
+            g_presentVtable = nullptr;
         }
-        g_presentVtable = nullptr;
     }
     if (g_resizeVtable && !IsBadReadPtr(g_resizeVtable, sizeof(void *) * 16)) {
         void *cur = g_resizeVtable[RESIZEBUFFERS_VTABLE_INDEX];
@@ -1333,170 +1250,140 @@ static void RestoreVtables()
         if (cur == (void *)&HookResizeBuffers) {
             DWORD old = 0;
             if (VirtualProtect(&g_resizeVtable[RESIZEBUFFERS_VTABLE_INDEX], sizeof(void *),
-                                PAGE_READWRITE, &old)) {
+                               PAGE_READWRITE, &old)) {
                 g_resizeVtable[RESIZEBUFFERS_VTABLE_INDEX] = orig;
-                VirtualProtect(&g_resizeVtable[RESIZEBUFFERS_VTABLE_INDEX], sizeof(void *), old, &old);
+                DWORD dummyOld = 0;
+                VirtualProtect(&g_resizeVtable[RESIZEBUFFERS_VTABLE_INDEX], sizeof(void *), old, &dummyOld);
                 FlushInstructionCache(GetCurrentProcess(),
-                                       &g_resizeVtable[RESIZEBUFFERS_VTABLE_INDEX], sizeof(void *));
+                                      &g_resizeVtable[RESIZEBUFFERS_VTABLE_INDEX], sizeof(void *));
                 LogUi("[ui] vtable[13] restored");
+                g_resizeVtable = nullptr;
+            } else {
+                LogUi("[ui] WARN: VirtualProtect restore vtable[13] failed err=%lu",
+                      (unsigned long)GetLastError());
+                allOk = false;
             }
+        } else {
+            g_resizeVtable = nullptr;
         }
-        g_resizeVtable = nullptr;
+    }
+    return allOk;
+}
+
+static bool WaitOverlayDrain(DWORD timeoutMs)
+{
+    ULONGLONG t0 = GetTickCount64();
+    while (g_inFlightPresent.load(std::memory_order_seq_cst) > 0 ||
+           g_inFlightResize.load(std::memory_order_seq_cst) > 0) {
+        if (GetTickCount64() - t0 >= timeoutMs)
+            return false;
+        Sleep(5);
+    }
+    return true;
+}
+
+// 销毁 ImGui 上下文（仅在所有 Present/Resize 回调排空后调用，保证零并发访问）
+static void DestroyImguiContext()
+{
+    g_uiReady.store(false, std::memory_order_release);
+    ReleaseBackRTV();
+    if (ImGui::GetCurrentContext()) {
+        if (ImGui::GetIO().BackendRendererUserData)
+            ImGui_ImplDX11_Shutdown();
+        ImGui::DestroyContext(nullptr);
+        LogUi("[ui] imgui context destroyed");
     }
 }
 
-// 渲染线程侧第二步：真正销毁 imgui（此刻已无并发访问）
-static void DestroyImguiOnRenderThread()
+static void ReleaseOwnedResources(bool clearOrigFns)
 {
-    if (!g_uiReady) return;
-    ReleaseBackRTV();
-    ImGui_ImplDX11_Shutdown();
-    ImGui::DestroyContext(nullptr);
-    g_uiReady = false;
-    LogUi("[ui] imgui context destroyed (on render thread)");
-}
-
-// 渲染线程侧第三步：释放本镜像自己占的资源
-// 注意：这里**不能** VirtualFree 自己的镜像（那会释放正在执行的代码页）。
-// 真正的镜像释放交给工具侧的 VirtualFreeEx。
-static void ReleaseOwnedResources()
-{
-    UninstallMouseWheelHook();          // 先卸滚轮钩子（它会有回调进本镜像，必须先断）
+    UninstallMouseWheelHook();
     ReleaseBackRTV();
     if (g_dummySc)  { g_dummySc->Release();  g_dummySc = nullptr; }
     if (g_dummyDev) { g_dummyDev->Release(); g_dummyDev = nullptr; }
     if (g_dummyCtx) { g_dummyCtx->Release(); g_dummyCtx = nullptr; }
-    // 我们自己从游戏 swapchain 上取的 device/context 引用（BindToChain 里的
-    // GetDevice / GetImmediateContext）也要还回去 —— 不还的话游戏自己的
-    // Release 永远到不了 0，退出时图形栈收不了尾。
-    if (g_uiDev) { g_uiDev->Release(); g_uiDev = nullptr; }
-    if (g_uiCtx) { g_uiCtx->Release(); g_uiCtx = nullptr; }
+    if (g_uiCtx)    { g_uiCtx->Release();    g_uiCtx = nullptr; }
+    if (g_uiDev)    { g_uiDev->Release();    g_uiDev = nullptr; }
     if (g_trampPool) {
         VirtualFree(g_trampPool, 0, MEM_RELEASE);
         g_trampPool = nullptr;
         g_trampUsed = 0;
     }
-    g_uiSc = nullptr; g_gameHwnd = nullptr;
-    g_origPresent = nullptr; g_origResize = nullptr;
-    g_origPresentSlot = nullptr; g_origResizeSlot = nullptr;
-    g_frame = 0; g_cursorOverPanel = false; g_panelRectValid = false;
+    g_uiSc = nullptr;
+    g_gameHwnd = nullptr;
+    if (clearOrigFns) {
+        InterlockedExchangePointer((PVOID volatile *)&g_origPresent, nullptr);
+        InterlockedExchangePointer((PVOID volatile *)&g_origResize, nullptr);
+        g_origPresentSlot = nullptr;
+        g_origResizeSlot = nullptr;
+    }
+    g_frame = 0;
+    g_cursorOverPanel = false;
+    g_panelRectValid = false;
 }
 
-// 在 Present 钩子开头调用：驱动整个卸载时序（全在渲染线程，安全）
-//
-// 渲染线程侧只有两步：
-//   第 1 帧：销毁 imgui context（本帧后续走 1047 行快速路径 `return g_origPresent(...)`，
-//           origPresent 还有效 → 安全）
-//   第 2 帧：还原 vtable[8]（脱钩！此后游戏直接调原始 Present，不再进本钩子）
-//           + 置 g_shutdownDone
-//
-// **释放资源（ReleaseOwnedResources）绝不能在渲染线程做** —— 它会把 g_origPresent
-// 置空。而钩子活着的前提就是 origPresent 有效（1047 行快速路径靠它退场）。
-// 上一版把它放第 2 帧、还原 vtable 放第 3 帧 ⇒ 第 2 帧末尾 `return g_origPresent(...)`
-// = 调用空指针 → **渲染线程当场崩**（2026-10-11 13:36 实测：游戏卡死闪退，
-// 主日志最后一行 "Present frame=1 ready=0" 就是它最后一口气 —— g_frame 被
-// ReleaseOwnedResources 清零后 ++g_frame 又变 1）。
-//
-// 正确时序：
-//   渲染线程: 销毁 context → 还原 vtable → 置 done
-//   注入器线程(UiShutdown 等待返回后): ReleaseOwnedResources()
-//     —— 此时 vtable 已还原，没有任何线程再进钩子，释放 trampoline 池/清指针都安全。
-//     （UninstallMouseWheelHook 在注入器线程做还更好：不用在渲染线程上等 pump 退出卡帧）
-//
-// 历史教训 1（「每热重载卡一点」）：最初是「第1帧还原 vtable、第2/3帧清理」——
-//   还原 vtable 后没人再进钩子，第 2/3 步永远等不到帧 → 每次泄漏一整套 GPU 资源。
-// 历史教训 2（「热重载闪退」）：把释放资源插到还原 vtable 之前 → 钩子退场路径
-//   调空 origPresent → 崩。两个教训合起来就是一句话：
-//   **"销毁在钩子内，脱钩是钩子的最后动作，释放资源在脱钩之后由外部线程做。"**
-static void PumpUnloadIfRequested()
-{
-    if (InterlockedCompareExchange(&g_unloadRequested, 0, 0) == 0) return;
-
-    LONG n = InterlockedIncrement(&g_unloadFrameCount);
-
-    if (n == 1) {
-        LogUi("[ui] 卸载第 1 步：销毁 imgui context（vtable 未还原，退路 origPresent 有效）");
-        DestroyImguiOnRenderThread();
-        return;
-    }
-    if (n == 2) {
-        LogUi("[ui] 卸载第 2 步：还原 vtable（脱钩，此后游戏不再进本钩子）");
-        RestoreVtables();
-        // vtable 已还原 ⇒ 渲染线程本帧收尾（1047 快速路径）用的是栈上的 origPresent
-        // 读值，且此后无人再进本函数 → 置完成标志安全
-        InterlockedExchange((volatile LONG *)&g_shutdownDone, 1);
-        g_unloadDoneTick = GetTickCount64();
-        LogUi("[ui] ===== 渲染线程侧卸载完成（资源释放交给注入器线程）=====");
-        return;
-    }
-    // n >= 3：已脱钩，理论上不会再进来；万一进来（竞态窗口），直接走快速路径退场
-}
-
-// =====================================================================
-//  游戏主动退出时的"抢跑清理"（见 exit_guard.h / ui_api.h 的说明）
-// =====================================================================
-// 为什么必须单独有这么一个函数，而不是直接调 UiShutdown：
-//   UiShutdown 是**为热重载卸载设计的**，它会等渲染线程最多 3 秒。
-//   而游戏退出的时间线完全由游戏掌控（点 X 之后 Unity 会立刻开始拆自己的
-//   图形栈并杀线程），我们必须**立刻**把两样东西收回来：
-//     1) 全局 WH_MOUSE_LL 钩子 —— 它让系统输入线程同步等我们 pump 线程的回调，
-//        而 pump 线程马上就会被 ExitProcess 杀掉；
-//     2) dxgi 共享 vtable[8]/[13] —— 不还原的话，退出过程中的 Present 还会进
-//        我们的镜像，去碰一个正在被拆掉的 imgui/D3D 状态。
-//   这两步都很快且幂等，不需要等待任何线程。
-// =====================================================================
+// N-P1-6: 快速退出路径（ExitGuard 清理线程调用）：
+//   1) 立即置 g_shuttingDown=true 停止一切新绘制；
+//   2) 卸载全局鼠标钩子；
+//   3) 等待正在执行的 HookPresent / HookResizeBuffers 排空；
+//   4) 还原 vtable[8]/[13]。后续由 UiShutdown 完成 ImGui/COM 销毁。
 void UiExitFastPath()
 {
-    InterlockedExchange(&g_unloadRequested, 1);   // HookPresent 立即走快速退场路径
-    UninstallMouseWheelHook();                     // 1) 先卸全局鼠标钩子（<1s）
-    RestoreVtables();                              // 2) 再让 dxgi 脱钩
-    LogUi("[ui] 退出抢跑清理完成：全局鼠标钩子已卸、dxgi vtable 已还原");
+    g_shuttingDown.store(true, std::memory_order_seq_cst);
+    UninstallMouseWheelHook();
+    bool drained = WaitOverlayDrain(1500);
+    RestoreVtables();
+    LogUi("[ui] 退出抢跑清理完成：鼠标钩子已卸、vtable 已还原 (drained=%d, present=%d, resize=%d)",
+          drained ? 1 : 0,
+          g_inFlightPresent.load(std::memory_order_acquire),
+          g_inFlightResize.load(std::memory_order_acquire));
 }
 
-// 供 hot_reload.cpp 的 EspUnload 调用（现在它只置标志，不做实际清理）
+// DllMain(DLL_PROCESS_DETACH) 专用：绝不等待线程，只阻断新绘制并尝试还原 vtable。
+void UiDetachNoWait()
+{
+    g_shuttingDown.store(true, std::memory_order_seq_cst);
+    RestoreVtables();
+}
+
+// N-P1-6: 完整关停路径：停止新绘制 -> 等待在途 Present/Resize 退出 -> 还原 vtable ->
+// 再确认排空 -> 仅排空成功时销毁 ImGui 上下文并释放 COM 引用；超时则保留资源避免 UAF。
 void UiShutdown()
 {
-    EspUiRequestShutdown();
-    // 等待渲染线程完成"销毁 context + 还原 vtable"；游戏不渲染时最多等 3 秒。
-    ULONGLONG t0 = GetTickCount64();
-    while (!g_shutdownDone && (GetTickCount64() - t0) < 3000) {
-        Sleep(20);
-    }
-    if (!g_shutdownDone)
-    {
-        // ★ 渲染线程没接住（窗口不可见 / 已停止 Present / 游戏正在退出）。
-        //   必须在**这里**补上"还原 vtable"这一步，不能直接放手去释放资源：
-        //   vtable[8] 还指着 HookPresent，而下面的 ReleaseOwnedResources 会把
-        //   g_origPresent 置空 ⇒ 之后游戏每一帧 Present 都退化成 "返回 S_OK 但
-        //   不真的 Present" ⇒ 画面冻结、窗口无响应（表现为"卡死"）。
-        //   2026-10-14 复盘：这是"点 X 退出卡死"的一个独立成因。
-        LogUi("[ui] WARN: 3s 内渲染线程未完成卸载 —— 由本线程补还原 vtable");
-        RestoreVtables();
-        InterlockedExchange((volatile LONG *)&g_shutdownDone, 1);
-        g_unloadDoneTick = GetTickCount64();
-    }
-    else
-        LogUi("[ui] UiShutdown：渲染线程已销毁 context 并脱钩");
+    if (g_shutdownDone.load(std::memory_order_acquire))
+        return;
 
-    // ★ 资源释放必须在这里（注入器线程）做，且必须在脱钩之后：
-    //   ReleaseOwnedResources 会清 g_origPresent / 释放 trampoline 池 / 卸滚轮钩子线程
-    //   —— 钩子活着时做这些 = 退场路径调空指针（上一版闪退的直接原因）。
-    //   此刻 vtable 已还原（或游戏根本没在渲染），无人再进钩子，安全。
-    //   副带好处：UninstallMouseWheelHook 要等 pump 线程退出（最多 1s），
-    //   在注入器线程等不卡渲染帧。
-    ReleaseOwnedResources();
+    g_shuttingDown.store(true, std::memory_order_seq_cst);
+    UninstallMouseWheelHook();
 
-    // 残留自检：全为 0/null 才算干净（「每热重载卡一点」的验证指纹）。
-    LogUi("[ui] 残留自检 dummySc=%p trampPool=%p uiReady=%d wheelHookThread=%p",
-          (void *)g_dummySc, (void *)g_trampPool, g_uiReady ? 1 : 0, (void *)g_mouseHookThread);
+    bool drained = WaitOverlayDrain(3000);
+    bool vtablesRestored = RestoreVtables();
+    if (drained)
+        drained = WaitOverlayDrain(500);
+
+    if (!drained) {
+        LogUi("[ui] WARN: 关停等待超时，仍有 Present/Resize 在途 (present=%d, resize=%d) —— 保留 ImGui 上下文与 COM 引用以防 UAF",
+              g_inFlightPresent.load(std::memory_order_acquire),
+              g_inFlightResize.load(std::memory_order_acquire));
+        return;
+    }
+
+    DestroyImguiContext();
+    ReleaseOwnedResources(vtablesRestored);
+    g_shutdownDone.store(true, std::memory_order_release);
+
+    LogUi("[ui] 残留自检 dummySc=%p uiDev=%p uiCtx=%p trampPool=%p uiReady=%d wheelHookThread=%p vtablesRestored=%d",
+          (void *)g_dummySc, (void *)g_uiDev, (void *)g_uiCtx, (void *)g_trampPool,
+          g_uiReady.load(std::memory_order_acquire) ? 1 : 0,
+          (void *)g_mouseHookThread, vtablesRestored ? 1 : 0);
 }
 
-// 给工具侧查询：清理是否真的完成了（决定能否安全 VirtualFreeEx）
+// 给外部查询：清理是否真的完成了
 extern "C" int UiShutdownCompleted()
 {
-    return g_shutdownDone ? 1 : 0;
+    return g_shutdownDone.load(std::memory_order_acquire) ? 1 : 0;
 }
 
-bool UiIsReady() { return g_uiReady; }
+bool UiIsReady() { return g_uiReady.load(std::memory_order_acquire); }
 unsigned long UiFrameCount() { return g_frame; }
 HWND UiGameHwnd() { return g_gameHwnd; }

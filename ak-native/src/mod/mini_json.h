@@ -45,8 +45,8 @@ struct Value {
     Value(int v) : type(Type::Int), i_val(v), d_val((double)v) {}
     Value(int64_t v) : type(Type::Int), i_val(v), d_val((double)v) {}
     Value(uint64_t v) : type(Type::Int), i_val((int64_t)v), d_val((double)v) {}
-    Value(double v) : type(Type::Double), i_val((int64_t)v), d_val(v) {}
-    Value(float v) : type(Type::Double), i_val((int64_t)v), d_val((double)v) {}
+    Value(double v) : type(Type::Double), i_val(0), d_val(v) {}
+    Value(float v) : type(Type::Double), i_val(0), d_val((double)v) {}
     Value(const char *s) : type(Type::String), s_val(s ? s : "") {}
     Value(std::string s) : type(Type::String), s_val(std::move(s)) {}
     Value(Array a) : type(Type::Array), a_val(std::move(a)) {}
@@ -71,13 +71,22 @@ struct Value {
     }
     int64_t AsInt64(int64_t def = 0) const {
         if (type == Type::Int) return i_val;
-        if (type == Type::Double) return (int64_t)d_val;
+        if (type == Type::Double) {
+            // Exact IEEE-754 bounds for double -> int64_t: [-2^63, 2^63)
+            if (!std::isfinite(d_val) || d_val < -9223372036854775808.0 || d_val >= 9223372036854775808.0)
+                return def;
+            return (int64_t)d_val;
+        }
         if (type == Type::Bool) return b_val ? 1 : 0;
         return def;
     }
-    int AsInt(int def = 0) const { return (int)AsInt64(def); }
+    int AsInt(int def = 0) const {
+        int64_t v = AsInt64((int64_t)def);
+        if (v < (int64_t)INT32_MIN || v > (int64_t)INT32_MAX) return def;
+        return (int)v;
+    }
     double AsDouble(double def = 0.0) const {
-        if (type == Type::Double) return d_val;
+        if (type == Type::Double) return std::isfinite(d_val) ? d_val : def;
         if (type == Type::Int) return (double)i_val;
         return def;
     }
@@ -122,7 +131,8 @@ struct Value {
         return (v && v->IsNumber()) ? v->AsInt64(def) : def;
     }
     int GetInt(const std::string &key, int def = 0) const {
-        return (int)GetInt64(key, def);
+        const Value *v = Find(key);
+        return (v && v->IsNumber()) ? v->AsInt(def) : def;
     }
     double GetDouble(const std::string &key, double def = 0.0) const {
         const Value *v = Find(key);
@@ -348,6 +358,8 @@ private:
             std::string tok = s_.substr(start, pos_ - start);
             val = std::strtod(tok.c_str(), nullptr);
         }
+        if (!std::isfinite(val))
+            return Fail("Number out of range");
         out = Value(val);
         return true;
     }

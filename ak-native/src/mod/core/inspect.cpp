@@ -311,7 +311,10 @@ static void ReadFieldValue(FieldInfo *f, Il2CppObject *owner, ArkInspNode *n)
     n->editable = 0;
     n->child = nullptr;
 
-    const bool isStatic = n->isStatic != 0;
+    const bool isStatic = (n->isStatic != 0) || ArkReflectIsStaticField(f);
+    const bool isLiteral = (api.il2cpp_field_is_literal && api.il2cpp_field_is_literal(f)) ||
+                           (api.il2cpp_field_get_flags && (api.il2cpp_field_get_flags(f) & 0x0040u) != 0);
+    const bool canWriteScalar = !isLiteral && (!isStatic || api.il2cpp_field_static_set_value != nullptr);
 
     if (n->valKind == VK_STRING || n->valKind == VK_OBJECT)
     {
@@ -334,8 +337,29 @@ static void ReadFieldValue(FieldInfo *f, Il2CppObject *owner, ArkInspNode *n)
         return;
     }
 
-    void *addr = ArkReflectFieldAddr(f, owner);
-    if (!addr) { _snprintf_s(n->value, sizeof(n->value), _TRUNCATE, "<?>"); return; }
+    alignas(8) unsigned char staticBuf[64] = { 0 };
+    void *addr = nullptr;
+    if (isStatic)
+    {
+        if (!api.il2cpp_field_static_get_value)
+        {
+            _snprintf_s(n->value, sizeof(n->value), _TRUNCATE, "<?>");
+            return;
+        }
+        const int sz = ArkReflectSizeOf(t);
+        if (sz <= 0 || sz > (int)sizeof(staticBuf))
+        {
+            _snprintf_s(n->value, sizeof(n->value), _TRUNCATE, "<?>");
+            return;
+        }
+        api.il2cpp_field_static_get_value(f, staticBuf);
+        addr = staticBuf;
+    }
+    else
+    {
+        addr = ArkReflectFieldAddr(f, owner);
+        if (!addr) { _snprintf_s(n->value, sizeof(n->value), _TRUNCATE, "<?>"); return; }
+    }
 
     switch (n->valKind)
     {
@@ -344,7 +368,7 @@ static void ReadFieldValue(FieldInfo *f, Il2CppObject *owner, ArkInspNode *n)
         const unsigned char v = *(unsigned char *)addr;
         _snprintf_s(n->value, sizeof(n->value), _TRUNCATE, "%s", v ? "true" : "false");
         n->num = v ? 1 : 0;
-        n->editable = 1;
+        n->editable = canWriteScalar ? 1 : 0;
         return;
     }
     case VK_INT:
@@ -354,10 +378,11 @@ static void ReadFieldValue(FieldInfo *f, Il2CppObject *owner, ArkInspNode *n)
         if (sz == 1)      v = *(signed char *)addr;
         else if (sz == 2) v = *(short *)addr;
         else if (sz == 4) v = *(int *)addr;
-        else              v = *(long long *)addr;
+        else if (sz == 8) v = *(long long *)addr;
+        else { _snprintf_s(n->value, sizeof(n->value), _TRUNCATE, "<?>"); return; }
         _snprintf_s(n->value, sizeof(n->value), _TRUNCATE, "%lld", v);
         n->num = (double)v;
-        n->editable = 1;
+        n->editable = canWriteScalar ? 1 : 0;
         return;
     }
     case VK_LONG:
@@ -366,7 +391,7 @@ static void ReadFieldValue(FieldInfo *f, Il2CppObject *owner, ArkInspNode *n)
         _snprintf_s(n->value, sizeof(n->value), _TRUNCATE, "%lld", v);
         // 超过 2^53 的整数 double 存不精确，这时候不给拖条，避免"改一次掉精度"
         n->num = (double)v;
-        n->editable = (v > -9007199254740992LL && v < 9007199254740992LL) ? 1 : 0;
+        n->editable = (canWriteScalar && v > -9007199254740992LL && v < 9007199254740992LL) ? 1 : 0;
         return;
     }
     case VK_FLOAT:
@@ -374,7 +399,7 @@ static void ReadFieldValue(FieldInfo *f, Il2CppObject *owner, ArkInspNode *n)
         const float v = *(float *)addr;
         _snprintf_s(n->value, sizeof(n->value), _TRUNCATE, "%.4f", (double)v);
         n->num = (double)v;
-        n->editable = 1;
+        n->editable = canWriteScalar ? 1 : 0;
         return;
     }
     case VK_DOUBLE:
@@ -382,7 +407,7 @@ static void ReadFieldValue(FieldInfo *f, Il2CppObject *owner, ArkInspNode *n)
         const double v = *(double *)addr;
         _snprintf_s(n->value, sizeof(n->value), _TRUNCATE, "%.6f", v);
         n->num = v;
-        n->editable = 1;
+        n->editable = canWriteScalar ? 1 : 0;
         return;
     }
     case VK_STRUCT:
@@ -470,6 +495,7 @@ static void WalkFields(Il2CppObject *obj, Il2CppClass *k, int depth)
         while ((f = api.il2cpp_class_get_fields(cur, &iter)) != nullptr)
         {
             if (g_writeCount >= ARK_INSP_NODE_CAP) return;
+            if (ArkReflectIsStaticField(f)) continue;
 
             ArkInspNode *n = PushNode(depth);
             if (!n) return;
@@ -989,8 +1015,37 @@ static void WalkArrayItems(Il2CppObject *arr, int elemDepth, int limit)
 
     Il2CppClass *ak = ClassOf(arr);
     Il2CppClass *ek = ArrayElementClass(ak);
-    int elemSize = (api.il2cpp_array_element_size && ak) ? api.il2cpp_array_element_size(ak) : 8;
-    if (elemSize <= 0) elemSize = 8;
+    int elemSize = (api.il2cpp_array_element_size && ak) ? api.il2cpp_array_element_size(ak) : 0;
+    if (!ak || !ek || elemSize <= 0 || !api.il2cpp_class_is_valuetype)
+    {
+        ArkInspNode *warn = PushNode(elemDepth);
+        if (warn)
+        {
+            warn->kind = IKN_ITEM;
+            warn->obj = arr;
+            _snprintf_s(warn->name, sizeof(warn->name), _TRUNCATE, "(无法安全展开数组)");
+            _snprintf_s(warn->type, sizeof(warn->type), _TRUNCATE, "-");
+            _snprintf_s(warn->value, sizeof(warn->value), _TRUNCATE,
+                        "元素元数据缺失 (ek=%p, elemSize=%d)", (void *)ek, elemSize);
+        }
+        return;
+    }
+
+    const bool isValue = api.il2cpp_class_is_valuetype(ek);
+    if (!isValue && elemSize != (int)sizeof(Il2CppObject *))
+    {
+        ArkInspNode *warn = PushNode(elemDepth);
+        if (warn)
+        {
+            warn->kind = IKN_ITEM;
+            warn->obj = arr;
+            _snprintf_s(warn->name, sizeof(warn->name), _TRUNCATE, "(无法安全展开数组)");
+            _snprintf_s(warn->type, sizeof(warn->type), _TRUNCATE, "-");
+            _snprintf_s(warn->value, sizeof(warn->value), _TRUNCATE,
+                        "引用元素步长异常 (elemSize=%d)", elemSize);
+        }
+        return;
+    }
 
     int len = (int)a->max_length;
     if (len < 0) len = 0;
@@ -1001,7 +1056,6 @@ static void WalkArrayItems(Il2CppObject *arr, int elemDepth, int limit)
     char kindName[120];
     ShortTypeName(kindName, sizeof(kindName), ek);
 
-    const bool isValue = ek && api.il2cpp_class_is_valuetype && api.il2cpp_class_is_valuetype(ek);
     const char *base = (const char *)arr + 0x20;
 
     for (int i = 0; i < show; ++i)
@@ -1232,7 +1286,9 @@ void ArkInspToggle(const ArkInspNode *n)
 bool ArkInspWriteNum(const ArkInspNode *n, double v)
 {
     if (!n || !n->field || !n->editable) return false;
-    return ArkReflectWriteFieldNum(n->field, n->isStatic ? nullptr : n->obj, v);
+    const bool isStatic = (n->isStatic != 0) || ArkReflectIsStaticField(n->field);
+    if (!isStatic && !n->obj) return false;
+    return ArkReflectWriteFieldNum(n->field, isStatic ? nullptr : n->obj, v);
 }
 
 void ArkInspectSummary(Il2CppObject *obj, char *out, int cap)

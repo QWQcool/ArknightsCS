@@ -55,6 +55,7 @@ from ..const.filepath import (
 from .const_json_loader import const_json_loader, ConstJson, ConstJsonLike, SavableThing
 from .battle_replay_manager import BattleReplayManager, DBBattleReplayManager
 from .extra_save import ExtraSave, DBExtraSave
+from .save_lock import async_player_save_lock
 from .helper import (
     is_char_id,
     get_char_num_id,
@@ -759,11 +760,16 @@ class DeltaJson:
             del self.deleted_dict[key]
 
     def get_child_delta_json(self, key):
-        if key not in self.modified_dict:
+        if key not in self.modified_dict or not isinstance(self.modified_dict[key], dict):
             self.modified_dict[key] = {}
 
         if key not in self.deleted_dict:
             self.deleted_dict[key] = {}
+        elif self.deleted_dict[key] is None or not isinstance(self.deleted_dict[key], dict):
+            # Base key is marked deleted; keep deleted_dict[key] = None intact so
+            # base-replacement semantics are preserved, while returning an isolated
+            # empty deleted_dict for the recreated child subtree.
+            return DeltaJson(self.modified_dict[key], {})
 
         return DeltaJson(self.modified_dict[key], self.deleted_dict[key])
 
@@ -852,11 +858,20 @@ class OverlayJson(ConstJsonLike):
             raise KeyError(f"OverlayJson: key {key} not found")
 
         if base_state == DeltaJsonBaseState.DEFAULT and key in self.const_json_like:
+            if overlay_state == DeltaJsonOverlayState.NON_DICT:
+                value = self.delta_json.get_key_value(key)
+                if isinstance(value, list):
+                    return ConstJson(value)
+                return value
             value = self.const_json_like[key]
             if (isinstance(value, ConstJson) and value.is_dict) or isinstance(
                 value, OverlayJson
             ):
                 return OverlayJson(value, self.delta_json.get_child_delta_json(key))
+            if overlay_state == DeltaJsonOverlayState.DICT:
+                return OverlayJson(
+                    EmptyConstJson, self.delta_json.get_child_delta_json(key)
+                )
             return value
 
         value = self.delta_json.get_key_value(key)
@@ -919,6 +934,21 @@ class OverlayJson(ConstJsonLike):
         )
 
 
+def _compute_stale_deleted_tree(old_dict: dict, new_dict: dict):
+    """Compute Hypergryph-format deleted tree for keys in old_dict absent from new_dict."""
+    stale_keys = [k for k in old_dict if k not in new_dict]
+    if stale_keys:
+        return stale_keys
+    nested = {}
+    for k, old_sub in old_dict.items():
+        new_sub = new_dict.get(k)
+        if isinstance(old_sub, dict) and isinstance(new_sub, dict):
+            sub_del = _compute_stale_deleted_tree(old_sub, new_sub)
+            if sub_del:
+                nested[k] = sub_del
+    return nested
+
+
 def recursive_flush_deleted_dict(
     overlay_json: OverlayJson,
     delta_json: DeltaJson,
@@ -926,36 +956,57 @@ def recursive_flush_deleted_dict(
     parent_key: str,
 ):
     deleted_key_lst = []
+    replaced_dict_keys = []
     internal_deleted_key_lst = []
     for key, value in delta_json.deleted_dict.items():
         if not isinstance(value, dict):
             if key not in delta_json.modified_dict:
                 deleted_key_lst.append(key)
-                del overlay_json[key]
+                if key in overlay_json:
+                    del overlay_json[key]
+            elif isinstance(delta_json.modified_dict[key], dict):
+                replaced_dict_keys.append(key)
             else:
                 internal_deleted_key_lst.append(key)
 
     for key in internal_deleted_key_lst:
         del delta_json.deleted_dict[key]
 
-    if deleted_key_lst:
-        parent_hg_deleted_dict[parent_key] = deleted_key_lst
+    replaced_hg_deleted = {}
+    for key in replaced_dict_keys:
+        del delta_json.deleted_dict[key]
+        if key in overlay_json:
+            old_val = overlay_json[key]
+            if isinstance(old_val, (OverlayJson, ConstJson)):
+                old_plain = old_val.copy()
+                if isinstance(old_plain, dict):
+                    stale_tree = _compute_stale_deleted_tree(
+                        old_plain, delta_json.modified_dict[key]
+                    )
+                    if stale_tree:
+                        replaced_hg_deleted[key] = stale_tree
+            del overlay_json[key]
 
-        for key in deleted_key_lst:
-            del delta_json.deleted_dict[key]
-    else:
-        parent_hg_deleted_dict[parent_key] = {}
+    for key in deleted_key_lst:
+        del delta_json.deleted_dict[key]
 
-        for key, value in delta_json.deleted_dict.items():
-            if key in overlay_json:
-                child_overlay_json = overlay_json[key]
+    child_hg_deleted = dict(replaced_hg_deleted)
+    for key, value in list(delta_json.deleted_dict.items()):
+        if isinstance(value, dict) and key in overlay_json:
+            child_overlay_json = overlay_json[key]
+            if isinstance(child_overlay_json, OverlayJson):
                 child_delta_json = delta_json.get_child_delta_json(key)
                 recursive_flush_deleted_dict(
                     child_overlay_json,
                     child_delta_json,
-                    parent_hg_deleted_dict[parent_key],
+                    child_hg_deleted,
                     key,
                 )
+
+    if deleted_key_lst:
+        parent_hg_deleted_dict[parent_key] = deleted_key_lst
+    else:
+        parent_hg_deleted_dict[parent_key] = child_hg_deleted
 
 
 def recursive_collapse_deleted_dict(target_dict: dict):
@@ -1101,6 +1152,19 @@ class DBSaveAggregator:
 
 class PlayerData(OverlayJson, SavableThing):
     DEFAULT_TOKEN = "_"
+
+    @classmethod
+    def resolve_save_key(cls, player_id=None, request=None) -> str:
+        config = const_json_loader[CONFIG_JSON]
+        if not config["multi_user"]:
+            return "default"
+        if request is not None:
+            token = request.headers.get("secret", cls.DEFAULT_TOKEN)
+        elif player_id is not None:
+            token = player_id
+        else:
+            token = cls.DEFAULT_TOKEN
+        return get_username_by_token(token)
 
     @classmethod
     async def create(cls, player_id=None, request=None):
@@ -1285,16 +1349,18 @@ def player_data_decorator(func):
     @wraps(func)
     async def wrapper(*args, **kwargs):
         request = kwargs.get("request")
-        player_data = await PlayerData.create(request=request)
-        json_response = await func(player_data, *args, **kwargs)
+        save_key = PlayerData.resolve_save_key(request=request)
+        async with async_player_save_lock(save_key):
+            player_data = await PlayerData.create(request=request)
+            json_response = await func(player_data, *args, **kwargs)
 
-        if not isinstance(json_response, dict):
-            return json_response
+            if not isinstance(json_response, dict):
+                return json_response
 
-        handle_message(player_data, json_response)
+            handle_message(player_data, json_response)
 
-        delta_response = player_data.build_delta_response()
-        await player_data.save()
+            delta_response = player_data.build_delta_response()
+            await player_data.save()
 
         json_response["playerDataDelta"] = delta_response
 

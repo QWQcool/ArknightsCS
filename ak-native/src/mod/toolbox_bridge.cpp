@@ -86,6 +86,7 @@ void ToolboxBridge_Shutdown()
     if (InterlockedExchange(&g_toolboxReady, 0) == 1)
     {
         ArkCfgSave();
+        ArkObjShutdown();
         ArkWatchClearAll();
     }
 }

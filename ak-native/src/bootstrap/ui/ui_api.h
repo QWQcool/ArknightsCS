@@ -34,6 +34,9 @@ void UiShutdown();
 // 之后的完整清理仍然交给 ModUnload()。
 void UiExitFastPath();
 
+// DllMain(DLL_PROCESS_DETACH) 专用非阻塞脱钩：仅停止新绘制并还原 vtable，不等待线程。
+void UiDetachNoWait();
+
 // 渲染线程侧是否已清理完（给卸载流程轮询用）。
 extern "C" int UiShutdownCompleted();
 

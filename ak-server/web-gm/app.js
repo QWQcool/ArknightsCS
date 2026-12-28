@@ -5,6 +5,8 @@ import {
   toast,
   safeNum,
   hooks,
+  bumpPlayerEpoch,
+  isStalePlayerEpoch,
 } from "./js/core.js";
 import {
   loadStatus,
@@ -13,6 +15,7 @@ import {
   quickUnlockStages,
   quickMaxCurrencies,
   saveConfig,
+  clearRlv2Ui,
   loadRlv2State,
   applyProperties,
   applyModuleProperties,
@@ -31,8 +34,10 @@ import {
   buildTrainerToggles,
   loadTrainer,
   updateTrainer,
+  clearPlayerGameplayUi,
   searchBoxChars,
   exportSave,
+  syncImportControlsForFormat,
   previewImportFromText,
   loadImportBackups,
   restoreSelectedBackup,
@@ -96,6 +101,7 @@ import {
 } from "./js/studio_core.js";
 import {
   STUDIO_CHAR_STAT_FIELDS,
+  studioNextChoiceId,
   studioCreateStarterStory,
   studioCurrentScene,
   studioReadStoryMetaToState,
@@ -250,45 +256,46 @@ async function refreshAll() {
     if ($("tab-studio") && $("tab-studio").classList.contains("active")) {
       loadStudioAll();
     }
+    return true;
   } catch (e) {
     toast(`刷新失败: ${e.message}`, "err");
+    return false;
   }
 }
 
 function bindEvents() {
   $("player-select").addEventListener("change", async (e) => {
-    state.playerId = e.target.value;
-    await loadRlv2State();
-    loadSnapshots();
+    const nextPlayer = e.target.value;
+    state.playerId = nextPlayer;
+    const reqEpoch = bumpPlayerEpoch();
+    clearRlv2Ui();
+    clearPlayerGameplayUi();
+    closeStudioStoryPreview();
+
+    const tasks = [loadRlv2State(), loadSnapshots()];
     if ($("tab-gacha-sandbox").classList.contains("active")) {
-      loadSandboxState();
-      loadSandboxSnapshots();
+      tasks.push(loadSandboxState(), loadSandboxSnapshots());
     }
     if ($("tab-slots-illusts").classList.contains("active")) {
-      loadSlots();
+      tasks.push(loadSlots());
     }
     if ($("tab-mod-sandbox").classList.contains("active")) {
-      loadReplays(true);
+      tasks.push(loadReplays(true));
     }
     if ($("tab-trainer") && $("tab-trainer").classList.contains("active")) {
-      searchBoxChars();
-      loadImportBackups();
+      tasks.push(searchBoxChars(), loadImportBackups());
     }
-    const importPrevBox = $("import-preview-box");
-    if (importPrevBox) {
-      importPrevBox.innerHTML = "";
-      importPrevBox.classList.add("hidden");
-    }
-    closeStudioStoryPreview();
     if ($("tab-studio") && $("tab-studio").classList.contains("active")) {
-      loadReports(true);
-      loadStudioSummary(true);
+      tasks.push(loadReports(true), loadStudioSummary(true));
     }
+    await Promise.allSettled(tasks);
+    if (isStalePlayerEpoch(reqEpoch, nextPlayer)) return;
     toast(`已切换至存档玩家: ${state.playerId}`, "ok");
   });
 
-  $("btn-refresh-all").addEventListener("click", () => {
-    refreshAll().then(() => toast("已同步最新状态", "ok"));
+  $("btn-refresh-all").addEventListener("click", async () => {
+    const ok = await refreshAll();
+    if (ok) toast("已同步最新状态", "ok");
   });
 
   $("btn-save-config").addEventListener("click", saveConfig);
@@ -399,6 +406,10 @@ function bindEvents() {
       return;
     }
     importSaveFromText(raw);
+  });
+  $("save-json-textarea").addEventListener("input", () => {
+    state.lastImportPreview = null;
+    syncImportControlsForFormat(false);
   });
   $("import-file-input").addEventListener("change", (e) => {
     const file = e.target.files && e.target.files[0];
@@ -551,10 +562,12 @@ function bindEvents() {
 
   // Tab 10: Roguelike Studio, Rules, Tech Tree & Battle DPS Reports
   studioRenderLegend();
-  $("btn-studio-refresh-packs").addEventListener("click", () => loadStudioPacks(false));
+  $("btn-studio-refresh-packs").addEventListener("click", () => loadStudioPacks(false, "", true));
   $("studio-pack-select").addEventListener("change", (e) => selectStudioPack(e.target.value));
   $("btn-studio-new-pack").addEventListener("click", () => {
     state.studioPack = studioCreateStarterPack();
+    state.studioPackOriginalId = "";
+    state.studioDirty.pack = true;
     state.studioZoneIdx = 0;
     state.studioSelectedNodeId = "";
     state.studioLinkSourceId = "";
@@ -581,12 +594,14 @@ function bindEvents() {
     "studio-bonus-hp",
     "studio-bonus-shield",
   ].forEach((id) => {
-    $(id).addEventListener("change", () => studioReadPackInputsToState());
+    $(id).addEventListener("change", () => studioReadPackInputsToState(true));
   });
+  $("studio-pack-id").addEventListener("input", () => studioReadPackInputsToState(true));
 
   $("btn-studio-add-zone").addEventListener("click", () => {
     if (!state.studioPack) state.studioPack = studioCreateStarterPack();
-    const nextNum = state.studioPack.zones.length + 1;
+    const maxZoneIdx = state.studioPack.zones.reduce((m, z) => Math.max(m, Number(z.zone_index) || 0), 0);
+    const nextNum = maxZoneIdx + 1;
     state.studioPack.zones.push({
       zone_index: nextNum,
       name: "",
@@ -594,6 +609,7 @@ function bindEvents() {
     });
     state.studioZoneIdx = state.studioPack.zones.length - 1;
     state.studioSelectedNodeId = "2";
+    state.studioDirty.pack = true;
     studioRenderEditor();
   });
   $("btn-studio-del-zone").addEventListener("click", () => {
@@ -602,12 +618,10 @@ function bindEvents() {
       return;
     }
     state.studioPack.zones.splice(state.studioZoneIdx, 1);
-    state.studioPack.zones.forEach((z, idx) => {
-      z.zone_index = idx + 1;
-    });
     state.studioZoneIdx = Math.max(0, state.studioZoneIdx - 1);
     state.studioSelectedNodeId = "";
     state.studioLinkSourceId = "";
+    state.studioDirty.pack = true;
     studioRenderEditor();
   });
 
@@ -633,6 +647,7 @@ function bindEvents() {
     const node = zone ? zone.nodes.find((n) => n.id === state.studioSelectedNodeId) : null;
     if (!node) return;
     node.type = e.target.value;
+    state.studioDirty.pack = true;
     studioRenderSvg();
   });
   $("studio-ins-zone-end").addEventListener("change", (e) => {
@@ -640,6 +655,7 @@ function bindEvents() {
     const node = zone ? zone.nodes.find((n) => n.id === state.studioSelectedNodeId) : null;
     if (!node) return;
     node.zone_end = e.target.checked;
+    state.studioDirty.pack = true;
     studioRenderSvg();
   });
   $("studio-ins-stage").addEventListener("input", (e) => {
@@ -647,6 +663,7 @@ function bindEvents() {
     const node = zone ? zone.nodes.find((n) => n.id === state.studioSelectedNodeId) : null;
     if (!node) return;
     node.stage = e.target.value.trim();
+    state.studioDirty.pack = true;
     studioRenderSvg();
   });
   $("btn-studio-stage-search").addEventListener("click", searchStudioStages);
@@ -684,12 +701,14 @@ function bindEvents() {
   });
 
   // Tab 10 S3: Story & Event Workshop
-  $("btn-studio-story-refresh").addEventListener("click", () => loadStudioStories(false));
+  $("btn-studio-story-refresh").addEventListener("click", () => loadStudioStories(false, "", true));
   $("studio-story-select").addEventListener("change", (e) => selectStudioStory(e.target.value));
   $("btn-studio-story-activate").addEventListener("click", () => activateStudioStory("current"));
   $("btn-studio-story-deactivate").addEventListener("click", () => activateStudioStory("__none__"));
   $("btn-studio-story-new").addEventListener("click", () => {
     state.studioStory = studioCreateStarterStory();
+    state.studioStoryOriginalId = "";
+    state.studioDirty.story = true;
     state.studioSelectedSceneIdx = 0;
     studioRenderStoryEditor();
     toast("已创建新剧情草稿，编辑后点击「保存剧情」", "ok");
@@ -712,11 +731,12 @@ function bindEvents() {
   ["studio-story-id", "studio-story-name", "studio-story-theme", "studio-story-desc", "studio-story-entry"].forEach(
     (id) => {
       $(id).addEventListener("change", () => {
-        studioReadStoryMetaToState();
+        studioReadStoryMetaToState(true);
         studioRenderSceneList();
       });
     }
   );
+  $("studio-story-id").addEventListener("input", () => studioReadStoryMetaToState(true));
 
   $("btn-studio-scene-add").addEventListener("click", () => {
     if (!state.studioStory) state.studioStory = studioCreateStarterStory();
@@ -730,6 +750,7 @@ function bindEvents() {
     scenes.push({ scene_id: sid, carrier_scene_id: "", title: `新场景 ${idx}`, body: "", choices: [] });
     state.studioSelectedSceneIdx = scenes.length - 1;
     if (!state.studioStory.entry_scene_id) state.studioStory.entry_scene_id = sid;
+    state.studioDirty.story = true;
     studioRenderStoryEditor();
   });
   $("btn-studio-scene-del").addEventListener("click", () => {
@@ -748,6 +769,7 @@ function bindEvents() {
       if (st.entry_scene_id === removed.scene_id) st.entry_scene_id = st.scenes[0].scene_id;
     }
     state.studioSelectedSceneIdx = Math.max(0, state.studioSelectedSceneIdx - 1);
+    state.studioDirty.story = true;
     studioRenderStoryEditor();
   });
 
@@ -770,6 +792,7 @@ function bindEvents() {
           if (ch.next_scene_id === oldId) ch.next_scene_id = nextId;
         });
       });
+      state.studioDirty.story = true;
       $("studio-scene-cur-badge").textContent = nextId;
       studioSyncStoryEntrySelect();
       studioRenderSceneList();
@@ -778,18 +801,25 @@ function bindEvents() {
   });
   $("studio-scene-carrier").addEventListener("input", (e) => {
     const sc = studioCurrentScene();
-    if (sc) sc.carrier_scene_id = e.target.value.trim();
+    if (sc) {
+      sc.carrier_scene_id = e.target.value.trim();
+      state.studioDirty.story = true;
+    }
   });
   $("studio-scene-title").addEventListener("input", (e) => {
     const sc = studioCurrentScene();
     if (!sc) return;
     sc.title = e.target.value;
+    state.studioDirty.story = true;
     studioSyncStoryEntrySelect();
     studioRenderSceneList();
   });
   $("studio-scene-body").addEventListener("input", (e) => {
     const sc = studioCurrentScene();
-    if (sc) sc.body = e.target.value;
+    if (sc) {
+      sc.body = e.target.value;
+      state.studioDirty.story = true;
+    }
   });
   $("studio-story-var-chips").querySelectorAll("[data-insert-var]").forEach((btn) => {
     btn.addEventListener("click", () => studioInsertVarIntoBody(btn.dataset.insertVar));
@@ -798,25 +828,28 @@ function bindEvents() {
     const sc = studioCurrentScene();
     if (!sc) return;
     sc.choices = Array.isArray(sc.choices) ? sc.choices : [];
-    const n = sc.choices.length + 1;
+    const { choice_id, num } = studioNextChoiceId(sc);
     sc.choices.push({
-      choice_id: `c_${sc.scene_id}_${n}`,
-      label: `选项 ${n}`,
+      choice_id,
+      label: `选项 ${num}`,
       desc: "",
       hint: "",
       next_scene_id: "",
       cond: { min_gold: 0, min_hope: 0, min_hp: 0, require_flag: "" },
       effects: [],
     });
+    state.studioDirty.story = true;
     studioRenderSceneList();
     studioRenderChoicesEditor(sc);
   });
 
   // Tab 10 S3: Custom Operator Prototype Workshop
-  $("btn-studio-char-refresh").addEventListener("click", () => loadStudioChars(false));
+  $("btn-studio-char-refresh").addEventListener("click", () => loadStudioChars(false, "", true));
   $("studio-char-select").addEventListener("change", (e) => selectStudioChar(e.target.value));
   $("btn-studio-char-new").addEventListener("click", () => {
     state.studioChar = studioCreateStarterChar();
+    state.studioCharOriginalId = "";
+    state.studioDirty.char = true;
     studioRenderCharEditor();
     toast("已创建新干员原型草稿，编辑后点击「保存原型」", "ok");
   });
@@ -836,6 +869,7 @@ function bindEvents() {
       const el = $(f.id);
       if (el) el.value = f.def;
     });
+    state.studioDirty.char = true;
     toast("已恢复默认属性倍率", "ok");
   });
   [
@@ -847,8 +881,9 @@ function bindEvents() {
     "studio-char-illust",
     ...STUDIO_CHAR_STAT_FIELDS.map((f) => f.id),
   ].forEach((id) => {
-    $(id).addEventListener("change", () => studioReadCharInputsToState());
+    $(id).addEventListener("change", () => studioReadCharInputsToState(true));
   });
+  $("studio-char-id").addEventListener("input", () => studioReadCharInputsToState(true));
 
   $("btn-studio-char-base-search").addEventListener("click", searchStudioCharBaseOps);
   $("studio-char-base-search").addEventListener("keydown", (e) => {
@@ -896,13 +931,15 @@ function bindEvents() {
   window.addEventListener("pointerup", () => {
     state.studioLevelPainting = false;
   });
-  $("btn-studio-level-refresh").addEventListener("click", () => loadStudioLevels(false));
+  $("btn-studio-level-refresh").addEventListener("click", () => loadStudioLevels(false, "", true));
   $("studio-level-select").addEventListener("change", (e) => selectStudioLevel(e.target.value));
   $("btn-studio-level-new").addEventListener("click", () => {
     studioStopLevelSim();
     state.studioLevelSim.t = 0;
     studioInvalidateSimCache();
     state.studioLevel = studioCreateStarterLevel();
+    state.studioLevelOriginalId = "";
+    state.studioDirty.level = true;
     state.studioSelectedRouteIdx = 0;
     studioRenderLevelEditor();
     toast("已创建新关卡草稿，编辑后点击「保存关卡」", "ok");
@@ -932,8 +969,9 @@ function bindEvents() {
     "studio-level-max-life",
     "studio-level-char-limit",
   ].forEach((id) => {
-    $(id).addEventListener("change", () => studioReadLevelMetaToState());
+    $(id).addEventListener("change", () => studioReadLevelMetaToState(true));
   });
+  $("studio-level-id").addEventListener("input", () => studioReadLevelMetaToState(true));
   $("btn-studio-level-resize").addEventListener("click", () => {
     studioResizeLevelGrid($("studio-level-rows").value, $("studio-level-cols").value);
   });
@@ -969,6 +1007,7 @@ function bindEvents() {
     if (!state.studioLevel) state.studioLevel = studioCreateStarterLevel();
     state.studioLevel.routes.push({ motion_mode: "WALK", start: null, end: null, checkpoints: [] });
     state.studioSelectedRouteIdx = state.studioLevel.routes.length - 1;
+    state.studioDirty.level = true;
     studioRenderRouteSidebar();
     studioRenderLevelModeAndPalette();
     studioRenderLevelRouteSvg();
@@ -979,6 +1018,7 @@ function bindEvents() {
     const rt = studioCurrentRoute();
     if (!rt) return;
     rt.motion_mode = e.target.value === "FLY" ? "FLY" : "WALK";
+    state.studioDirty.level = true;
     studioRenderRouteSidebar();
     studioRenderLevelRouteSvg();
     studioRenderSpawnsTable();
@@ -989,6 +1029,7 @@ function bindEvents() {
     rt.start = null;
     rt.end = null;
     rt.checkpoints = [];
+    state.studioDirty.level = true;
     studioRenderRouteSidebar();
     studioRenderLevelRouteSvg();
     studioUpdateSimMaxT();
@@ -1012,6 +1053,7 @@ function bindEvents() {
         sp.route_index = lv.routes.length - 1;
       }
     });
+    state.studioDirty.level = true;
     studioRenderRouteSidebar();
     studioRenderLevelModeAndPalette();
     studioRenderLevelRouteSvg();
@@ -1041,17 +1083,20 @@ function bindEvents() {
         ms_mult: 1.0,
       },
     });
+    state.studioDirty.level = true;
     studioRenderSpawnsTable();
   });
   $("btn-studio-spawn-sort").addEventListener("click", () => {
     if (!state.studioLevel) return;
     state.studioLevel.spawns.sort((a, b) => a.wave - b.wave || a.at - b.at);
+    state.studioDirty.level = true;
     studioRenderSpawnsTable();
     toast("已按波次与出怪时间排序", "ok");
   });
   $("btn-studio-spawn-clear").addEventListener("click", () => {
     if (!state.studioLevel) return;
     state.studioLevel.spawns = [];
+    state.studioDirty.level = true;
     studioRenderSpawnsTable();
   });
 

@@ -13,6 +13,8 @@ import {
   safeNum,
   fmtNum,
   hooks,
+  bumpPlayerEpoch,
+  isStalePlayerEpoch,
 } from "./core.js";
 
 // -------------------------------------------------------------------------
@@ -76,10 +78,47 @@ export async function updateTrainer(patch, okMsg) {
   }
 }
 
+export function clearPlayerGameplayUi() {
+  state.lastImportPreview = null;
+  syncImportControlsForFormat(false);
+  if ($("box-chars-list")) {
+    $("box-chars-list").innerHTML = '<div class="empty-cell">输入关键词搜索仓库干员</div>';
+  }
+  const importPrevBox = $("import-preview-box");
+  if (importPrevBox) {
+    importPrevBox.innerHTML = "";
+    importPrevBox.classList.add("hidden");
+  }
+  if ($("import-backup-select")) {
+    $("import-backup-select").innerHTML = '<option value="">(暂无导入备份)</option>';
+  }
+  renderGachaStats({ pity_6: 0, total_pulls: 0, six_star_count: 0, five_star_count: 0 });
+  if ($("gacha-results-grid")) {
+    $("gacha-results-grid").innerHTML = '<div class="empty-cell" style="grid-column:1 / -1;">尚未进行抽卡</div>';
+  }
+  resetSandboxUi();
+  if ($("sb-snap-list")) {
+    $("sb-snap-list").innerHTML = '<div class="empty-cell">暂无生息演算快照</div>';
+  }
+  state.slots = [];
+  if ($("slots-cnt-tag")) $("slots-cnt-tag").textContent = "0 个槽位";
+  if ($("slots-list")) {
+    $("slots-list").innerHTML = '<div class="empty-cell">加载存档槽位中...</div>';
+  }
+  state.replays = [];
+  if ($("replay-cnt-tag")) $("replay-cnt-tag").textContent = "0 条录像";
+  if ($("replay-tbody")) {
+    $("replay-tbody").innerHTML = '<tr><td colspan="6" class="empty-cell">当前存档暂无战斗录像</td></tr>';
+  }
+}
+
 export async function searchBoxChars() {
   const q = $("box-search-input").value.trim();
+  const reqEpoch = state.playerEpoch;
+  const reqPlayer = state.playerId;
   try {
-    const data = await api(`/api/admin/player/chars${qp({ player_id: state.playerId, q, limit: 40 })}`);
+    const data = await api(`/api/admin/player/chars${qp({ player_id: reqPlayer, q, limit: 40 })}`);
+    if (isStalePlayerEpoch(reqEpoch, reqPlayer)) return;
     const list = $("box-chars-list");
     if (!data.chars.length) {
       list.innerHTML = '<div class="empty-cell">未找到匹配干员</div>';
@@ -107,14 +146,18 @@ export async function searchBoxChars() {
 
     list.querySelectorAll("[data-box-max]").forEach((btn) => {
       btn.addEventListener("click", async () => {
+        const mutEpoch = state.playerEpoch;
+        const mutPlayer = state.playerId;
         try {
           await api("/api/admin/player/char", {
             method: "POST",
-            body: { player_id: state.playerId, char_id: btn.dataset.boxMax, max_all: true },
+            body: { player_id: mutPlayer, char_id: btn.dataset.boxMax, max_all: true },
           });
+          if (isStalePlayerEpoch(mutEpoch, mutPlayer)) return;
           toast(`已拉满 ${btn.dataset.boxMax}`, "ok");
           searchBoxChars();
         } catch (e) {
+          if (isStalePlayerEpoch(mutEpoch, mutPlayer)) return;
           toast(e.message, "err");
         }
       });
@@ -128,43 +171,53 @@ export async function searchBoxChars() {
         if (lv === null) return;
         const spec = window.prompt("全部技能专精等级 (0-3):", "3");
         if (spec === null) return;
+        const mutEpoch = state.playerEpoch;
+        const mutPlayer = state.playerId;
         try {
           await api("/api/admin/player/char", {
             method: "POST",
             body: {
-              player_id: state.playerId,
+              player_id: mutPlayer,
               char_id: btn.dataset.boxEdit,
               evolvePhase: parseInt(ev, 10),
               level: parseInt(lv, 10),
               specializeLevel: parseInt(spec, 10),
             },
           });
+          if (isStalePlayerEpoch(mutEpoch, mutPlayer)) return;
           toast(`已修改 ${btn.dataset.boxEdit}`, "ok");
           searchBoxChars();
         } catch (e) {
+          if (isStalePlayerEpoch(mutEpoch, mutPlayer)) return;
           toast(e.message, "err");
         }
       });
     });
   } catch (e) {
+    if (isStalePlayerEpoch(reqEpoch, reqPlayer)) return;
     toast(e.message, "err");
   }
 }
 
 export async function exportSave() {
+  const reqEpoch = state.playerEpoch;
+  const reqPlayer = state.playerId;
   try {
-    const data = await api(`/api/admin/player/export${qp({ player_id: state.playerId })}`);
+    const data = await api(`/api/admin/player/export${qp({ player_id: reqPlayer })}`);
+    if (isStalePlayerEpoch(reqEpoch, reqPlayer)) return;
     const text = JSON.stringify(data, null, 2);
     $("save-json-textarea").value = text;
+    syncImportControlsForFormat(true, "openbachelors_player_export_v1");
     const blob = new Blob([text], { type: "application/json;charset=utf-8" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = `arknightscs_${state.playerId || "save"}_${Math.floor(Date.now() / 1000)}.json`;
+    a.download = `arknightscs_${reqPlayer || "save"}_${Math.floor(Date.now() / 1000)}.json`;
     a.click();
     URL.revokeObjectURL(url);
     toast("存档已导出", "ok");
   } catch (e) {
+    if (isStalePlayerEpoch(reqEpoch, reqPlayer)) return;
     toast(`导出失败: ${e.message}`, "err");
   }
 }
@@ -177,24 +230,81 @@ export function getImportSections() {
   return sections;
 }
 
+export function isFullRestoreOnlyFormat(fmt) {
+  return fmt === "openbachelors_player_export_v1" || fmt === "openbachelors_v1" || fmt === "raw_delta";
+}
+
+export function isFullRestoreOnlyPayload(parsed) {
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
+  if (isFullRestoreOnlyFormat(parsed.format)) return true;
+  if (
+    !parsed.user &&
+    !parsed.data &&
+    parsed.modified &&
+    typeof parsed.modified === "object" &&
+    parsed.deleted &&
+    typeof parsed.deleted === "object"
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function syncImportControlsForFormat(fullOnly, fmtName = "") {
+  const modeSel = $("import-mode-select");
+  const notice = $("import-full-only-notice");
+  if (modeSel) {
+    const mergeOpt = [...modeSel.options].find((o) => o.value === "merge");
+    if (mergeOpt) mergeOpt.disabled = Boolean(fullOnly);
+    if (fullOnly) modeSel.value = "strict";
+  }
+  document.querySelectorAll("[data-import-sec]").forEach((el) => {
+    if (fullOnly) {
+      el.checked = true;
+      el.disabled = true;
+    } else {
+      el.disabled = false;
+    }
+  });
+  if (notice) {
+    if (fullOnly) {
+      const label = fmtName ? ` (${fmtName})` : "";
+      notice.textContent =
+        `警告：当前存档格式${label}仅支持 strict 整档覆盖还原（会替换完整 delta / pending_delta / 扩展数据），已锁定为 strict 并禁用局部分区与 merge 模式。`;
+      notice.classList.remove("hidden");
+    } else {
+      notice.textContent = "";
+      notice.classList.add("hidden");
+    }
+  }
+}
+
 export function renderImportPreview(prev) {
   const box = $("import-preview-box");
   if (!box) return;
+  const fullOnly = Boolean(prev && (prev.full_restore_only || isFullRestoreOnlyFormat(prev.format)));
+  state.lastImportPreview = prev || null;
+  syncImportControlsForFormat(fullOnly, prev && prev.format);
   box.classList.remove("hidden");
   const chanMap = { bilibili: "B服", official: "官服", private: "私服存档", unknown: "未标注" };
+  const fullOnlyWarn = fullOnly
+    ? `<div style="margin-top:6px;color:#fb7185;"><strong>整档覆盖限制</strong>: 该格式仅支持 <code>strict</code> 全量还原，不可使用 <code>merge</code> 或局部分区导入。</div>`
+    : "";
   const warnHtml = (prev.warnings && prev.warnings.length)
     ? `<div style="margin-top:6px;color:#fbbf24;">告警 (${prev.warnings.length}): ${esc(prev.warnings.slice(0, 5).join(" | "))}</div>`
     : "";
   box.innerHTML =
     `<div><b>格式</b>: <code>${esc(prev.format)}</code> · <b>渠道</b>: ${esc(chanMap[prev.channel] || prev.channel)} · <b>推荐模式</b>: <code>${esc(prev.recommended_mode)}</code></div>` +
     `<div><b>博士</b>: ${esc(prev.nickname || "-")} (Lv.${esc(prev.level ?? "-")} · UID ${esc(prev.uid || "-")}) · <b>干员</b>: ${esc(prev.char_count)} · <b>皮肤</b>: ${esc(prev.skin_count)} · <b>编队</b>: ${esc(prev.squad_count)} · <b>关卡</b>: ${esc(prev.stage_count)} · <b>肉鸽</b>: ${prev.has_rlv2 ? "有" : "无"}</div>` +
+    fullOnlyWarn +
     warnHtml;
 }
 
 export async function previewImportFromText(rawText) {
   try {
     const parsed = JSON.parse(rawText);
-    const mode = $("import-mode-select") ? $("import-mode-select").value : "strict";
+    const fullOnlyLocal = isFullRestoreOnlyPayload(parsed);
+    const mode = fullOnlyLocal ? "strict" : ($("import-mode-select") ? $("import-mode-select").value : "strict");
     const prev = await api("/api/admin/player/import/preview", {
       method: "POST",
       body: { data: parsed, mode, sections: getImportSections() },
@@ -209,9 +319,12 @@ export async function previewImportFromText(rawText) {
 export async function loadImportBackups() {
   const sel = $("import-backup-select");
   if (!sel) return;
+  const reqEpoch = state.playerEpoch;
+  const reqPlayer = state.playerId;
   try {
-    const targetPid = ($("import-target-player") && $("import-target-player").value.trim()) || state.playerId;
+    const targetPid = ($("import-target-player") && $("import-target-player").value.trim()) || reqPlayer;
     const data = await api(`/api/admin/player/import/backups${qp({ player_id: targetPid })}`);
+    if (isStalePlayerEpoch(reqEpoch, reqPlayer)) return;
     const list = data.backups || [];
     if (!list.length) {
       sel.innerHTML = `<option value="">(暂无导入备份)</option>`;
@@ -221,6 +334,7 @@ export async function loadImportBackups() {
       .map((b) => `<option value="${esc(b.id)}">${esc(b.id)} · ${esc(fmtTime(b.created_at))} · ${esc(b.reason)}</option>`)
       .join("");
   } catch (e) {
+    if (isStalePlayerEpoch(reqEpoch, reqPlayer)) return;
     sel.innerHTML = `<option value="">(读取备份失败)</option>`;
   }
 }
@@ -232,43 +346,77 @@ export async function restoreSelectedBackup() {
     toast("请先选择要回滚的备份", "err");
     return;
   }
-  const targetPid = ($("import-target-player") && $("import-target-player").value.trim()) || state.playerId;
+  const reqEpoch = state.playerEpoch;
+  const reqPlayer = state.playerId;
+  const targetPid = ($("import-target-player") && $("import-target-player").value.trim()) || reqPlayer;
   try {
     await api(`/api/admin/player/import/backups/${encodeURIComponent(bakId)}/restore${qp({ player_id: targetPid })}`, {
       method: "POST",
     });
+    if (isStalePlayerEpoch(reqEpoch, reqPlayer)) return;
     toast(`已回滚至备份 ${bakId}`, "ok");
     await hooks.refreshAll?.();
     await loadImportBackups();
   } catch (e) {
+    if (isStalePlayerEpoch(reqEpoch, reqPlayer)) return;
     toast(`回滚失败: ${e.message}`, "err");
   }
 }
 
 export async function importSaveFromText(rawText) {
+  const reqEpoch = state.playerEpoch;
+  const reqPlayer = state.playerId;
   try {
     const parsed = JSON.parse(rawText);
     const mode = $("import-mode-select") ? $("import-mode-select").value : "strict";
-    const targetPid = ($("import-target-player") && $("import-target-player").value.trim()) || state.playerId;
+    const sections = getImportSections();
+    const prev = await api("/api/admin/player/import/preview", {
+      method: "POST",
+      body: { data: parsed, mode: isFullRestoreOnlyPayload(parsed) ? "strict" : mode, sections },
+    });
+    if (isStalePlayerEpoch(reqEpoch, reqPlayer)) return;
+    const fullOnly = Boolean(prev.full_restore_only || isFullRestoreOnlyFormat(prev.format));
+    if (fullOnly) {
+      const hasUnchecked = Object.values(sections).some((v) => !v);
+      renderImportPreview(prev);
+      if (mode !== "strict" || hasUnchecked) {
+        toast(
+          `格式 ${prev.format} 仅支持 strict 整档覆盖还原，已自动切换为 strict；请确认后再次点击「确认导入」。`,
+          "err"
+        );
+        return;
+      }
+    } else {
+      syncImportControlsForFormat(false);
+    }
+
+    const effectiveMode = fullOnly ? "strict" : mode;
+    const effectiveSections = fullOnly
+      ? Object.fromEntries(Object.keys(sections).map((k) => [k, true]))
+      : sections;
+    const targetPid = ($("import-target-player") && $("import-target-player").value.trim()) || reqPlayer;
     const res = await api("/api/admin/player/import", {
       method: "POST",
       body: {
-        player_id: state.playerId,
+        player_id: reqPlayer,
         target_player_id: targetPid || undefined,
-        mode,
-        sections: getImportSections(),
+        mode: effectiveMode,
+        sections: effectiveSections,
         create_backup: true,
         data: parsed,
       },
     });
+    if (isStalePlayerEpoch(reqEpoch, reqPlayer)) return;
     const warnSuffix = (res.warnings && res.warnings.length) ? `（告警 ${res.warnings.length} 条）` : "";
     toast(`导入成功 [${res.format}/${res.mode}] -> ${res.player_id}${warnSuffix}`, "ok");
     if (targetPid && targetPid !== state.playerId) {
       state.playerId = targetPid;
+      bumpPlayerEpoch();
     }
     await hooks.refreshAll?.();
     await loadImportBackups();
   } catch (e) {
+    if (isStalePlayerEpoch(reqEpoch, reqPlayer)) return;
     toast(`导入失败: ${e.message}`, "err");
   }
 }
@@ -293,23 +441,31 @@ export function renderGachaStats(stats) {
 }
 
 export function selectGachaPool(poolId) {
-  state.selectedPoolId = poolId;
-  const pool = state.gachaPools.find((p) => (p.pool_id || p.id) === poolId);
-  $("gacha-selected-pool-tag").textContent = pool ? (pool.name || poolId) : (poolId || "未选卡池");
-  const detail = $("gacha-pool-detail");
-  if (pool) {
-    const rule = pool.rule_type || pool.ruleType || "--";
-    const up6 = (pool.up_6 || pool.up6 || []).join(", ");
-    const up5 = (pool.up_5 || pool.up5 || []).join(", ");
-    detail.innerHTML =
-      `<div><b>已选卡池:</b> ${esc(pool.name || poolId)} <code class="mono">${esc(poolId)}</code> · <span class="tag">${esc(rule)}</span></div>` +
-      (up6 ? `<div class="small-meta">6★ UP: <span class="mono accent-gold">${esc(up6)}</span></div>` : "") +
-      (up5 ? `<div class="small-meta">5★ UP: <span class="mono accent-amber">${esc(up5)}</span></div>` : "");
-  } else {
-    detail.textContent = "请先从左侧列表点击选择一个卡池。";
+  const pool = poolId ? state.gachaPools.find((p) => (p.pool_id || p.id) === poolId) || null : null;
+  const resolvedId = pool ? (pool.pool_id || pool.id) : "";
+  state.selectedPoolId = resolvedId;
+  if ($("gacha-selected-pool-tag")) {
+    $("gacha-selected-pool-tag").textContent = pool ? (pool.name || resolvedId) : "未选卡池";
   }
+  const detail = $("gacha-pool-detail");
+  if (detail) {
+    if (pool) {
+      const rule = pool.rule_type || pool.ruleType || "--";
+      const up6 = (pool.up_6 || pool.up6 || []).join(", ");
+      const up5 = (pool.up_5 || pool.up5 || []).join(", ");
+      detail.innerHTML =
+        `<div><b>已选卡池:</b> ${esc(pool.name || resolvedId)} <code class="mono">${esc(resolvedId)}</code> · <span class="tag">${esc(rule)}</span></div>` +
+        (up6 ? `<div class="small-meta">6★ UP: <span class="mono accent-gold">${esc(up6)}</span></div>` : "") +
+        (up5 ? `<div class="small-meta">5★ UP: <span class="mono accent-amber">${esc(up5)}</span></div>` : "");
+    } else {
+      detail.textContent = "请先从左侧列表点击选择一个卡池。";
+    }
+  }
+  const canPull = Boolean(pool && resolvedId);
+  if ($("btn-gacha-pull-1")) $("btn-gacha-pull-1").disabled = !canPull;
+  if ($("btn-gacha-pull-10")) $("btn-gacha-pull-10").disabled = !canPull;
   document.querySelectorAll("#gacha-pool-list .pool-row").forEach((el) => {
-    el.classList.toggle("selected", el.dataset.poolId === poolId);
+    el.classList.toggle("selected", Boolean(resolvedId) && el.dataset.poolId === resolvedId);
   });
 }
 
@@ -328,6 +484,7 @@ export async function loadGachaPools() {
 
     if (!pools.length) {
       list.innerHTML = '<div class="empty-cell">未找到匹配的卡池</div>';
+      selectGachaPool("");
       return;
     }
 
@@ -354,31 +511,42 @@ export async function loadGachaPools() {
       row.addEventListener("click", () => selectGachaPool(row.dataset.poolId));
     });
 
-    if (!state.selectedPoolId && pools.length) {
-      selectGachaPool(pools[0].pool_id || pools[0].id || "");
-    } else if (state.selectedPoolId) {
+    if (state.selectedPoolId) {
       selectGachaPool(state.selectedPoolId);
+    } else if (!q && !ruleType && pools.length) {
+      selectGachaPool(pools[0].pool_id || pools[0].id || "");
+    } else {
+      selectGachaPool("");
     }
   } catch (e) {
+    state.gachaPools = [];
+    selectGachaPool("");
     list.innerHTML = `<div class="empty-cell">加载卡池失败: ${esc(e.message)}</div>`;
   }
 }
 
 export async function doGachaPull(count) {
-  if (!state.selectedPoolId) {
-    toast("请先选择一个卡池", "err");
+  const validPool = state.selectedPoolId && state.gachaPools.some((p) => (p.pool_id || p.id) === state.selectedPoolId);
+  if (!validPool) {
+    selectGachaPool("");
+    toast("请先从当前卡池列表中选择一个有效卡池", "err");
     return;
   }
+  const reqEpoch = state.playerEpoch;
+  const reqPlayer = state.playerId;
   try {
+    const customUp6 = parseIdList($("gacha-custom-up6").value);
+    const customUp5 = parseIdList($("gacha-custom-up5").value);
     const payload = {
-      player_id: state.playerId,
+      player_id: reqPlayer,
       pool_id: state.selectedPoolId,
       count,
-      custom_up_6: parseIdList($("gacha-custom-up6").value),
-      custom_up_5: parseIdList($("gacha-custom-up5").value),
+      custom_up_6: customUp6.length ? customUp6 : null,
+      custom_up_5: customUp5.length ? customUp5 : null,
       apply_to_box: $("gacha-apply-to-box").checked,
     };
     const res = await api("/api/admin/gacha/pull", { method: "POST", body: payload });
+    if (isStalePlayerEpoch(reqEpoch, reqPlayer)) return;
     if (res.stats) renderGachaStats(res.stats);
     const results = res.results || res.pulls || [];
     const grid = $("gacha-results-grid");
@@ -410,16 +578,20 @@ export async function doGachaPull(count) {
     const sixCnt = results.filter((r) => normalizeStars(r) >= 6).length;
     toast(`完成 ${count} 抽${sixCnt ? ` — 恭喜获得 ${sixCnt} 名 6★！` : ""}`, "ok");
   } catch (e) {
+    if (isStalePlayerEpoch(reqEpoch, reqPlayer)) return;
     toast(`抽卡失败: ${e.message}`, "err");
   }
 }
 
 export async function resetGachaPity() {
+  const reqEpoch = state.playerEpoch;
+  const reqPlayer = state.playerId;
   try {
     const res = await api("/api/admin/gacha/reset-pity", {
       method: "POST",
-      body: { player_id: state.playerId },
+      body: { player_id: reqPlayer },
     });
+    if (isStalePlayerEpoch(reqEpoch, reqPlayer)) return;
     if (res.stats) {
       renderGachaStats(res.stats);
     } else {
@@ -427,48 +599,98 @@ export async function resetGachaPity() {
     }
     toast("已重置保底水位", "ok");
   } catch (e) {
+    if (isStalePlayerEpoch(reqEpoch, reqPlayer)) return;
     toast(`重置保底失败: ${e.message}`, "err");
   }
 }
 
-export function renderSandboxState(sb) {
-  if (!sb) return;
-  const active = sb.active !== false;
-  $("sandbox-status-tag").textContent = active ? (sb.version || sb.mode || "ACTIVE") : "INACTIVE";
+export function resetSandboxUi() {
+  if ($("sandbox-status-tag")) {
+    $("sandbox-status-tag").textContent = "--";
+    $("sandbox-status-tag").className = "tag mono";
+  }
+  if ($("sb-day")) $("sb-day").textContent = "0 / 0";
+  if ($("sb-ap")) $("sb-ap").textContent = "0 / 0";
+  if ($("sb-baselv")) $("sb-baselv").textContent = "0";
+  if ($("sb-mode")) $("sb-mode").textContent = "--";
+  if ($("sb-counts")) $("sb-counts").textContent = "0 / 0 / 0";
+  if ($("sb-v3-summary")) $("sb-v3-summary").textContent = "V3 摘要: --";
+  ["sb-in-day", "sb-in-ap", "sb-in-max-ap", "sb-in-base-lv", "sb-in-explore-mode"].forEach((id) => {
+    const el = $(id);
+    if (el) el.value = "";
+  });
+}
+
+export function renderSandboxState(raw) {
+  resetSandboxUi();
+  if (!raw || typeof raw !== "object") return;
+  const root = raw.state && typeof raw.state === "object" ? raw.state : raw;
+  const v2 = root.v2 && typeof root.v2 === "object" ? root.v2 : root;
+  const v3 = root.v3 && typeof root.v3 === "object" ? root.v3 : (root.v3_summary ?? null);
+
+  const day = v2.day ?? 0;
+  const maxDay = v2.maxDay ?? v2.max_day ?? 0;
+  const ap = v2.ap ?? 0;
+  const maxAp = v2.maxAp ?? v2.max_ap ?? 0;
+  const baseLv = v2.baseLv ?? v2.base_lv ?? 0;
+  const hasExplore = v2.exploreMode !== undefined || v2.explore_mode !== undefined;
+  const exploreBool = Boolean(v2.exploreMode ?? v2.explore_mode);
+  const active =
+    root.active !== false &&
+    (day > 0 || maxDay > 0 || baseLv > 0 || (v2.zone_count ?? 0) > 0 || (v2.material_count ?? 0) > 0);
+
+  $("sandbox-status-tag").textContent = active ? (root.version || "SANDBOX_V2") : "INACTIVE";
   $("sandbox-status-tag").className = active ? "tag tag-emerald mono" : "tag mono";
-  $("sb-day").textContent = `${sb.day ?? 0} / ${sb.maxDay ?? sb.max_day ?? 0}`;
-  $("sb-ap").textContent = `${sb.ap ?? 0} / ${sb.maxAp ?? sb.max_ap ?? 0}`;
-  $("sb-baselv").textContent = sb.baseLv ?? sb.base_lv ?? 0;
-  $("sb-mode").textContent = sb.exploreMode ?? sb.explore_mode ?? "--";
-  $("sb-counts").textContent = `${sb.material_count ?? 0} / ${sb.craft_count ?? 0} / ${sb.boss_kill_count ?? 0}`;
+  $("sb-day").textContent = `${day} / ${maxDay}`;
+  $("sb-ap").textContent = `${ap} / ${maxAp}`;
+  $("sb-baselv").textContent = String(baseLv);
+  $("sb-mode").textContent = hasExplore ? (exploreBool ? "开启 (true)" : "关闭 (false)") : "--";
+  $("sb-counts").textContent = `${v2.material_count ?? 0} / ${v2.craft_count ?? 0} / ${v2.boss_kill_count ?? 0}`;
 
-  const v3 = sb.v3_summary ?? sb.v3 ?? null;
-  $("sb-v3-summary").textContent = v3
-    ? `V3 摘要: ${typeof v3 === "string" ? v3 : JSON.stringify(v3)}`
-    : "V3 摘要: --";
+  const summaryParts = [];
+  if (v2.zone_count != null) {
+    summaryParts.push(`V2 区域: ${v2.unlocked_zone_count ?? 0}/${v2.zone_count}`);
+  }
+  if (v3 && typeof v3 === "object") {
+    summaryParts.push(
+      `V3 摘要: 基地 Lv.${v3.baseLv ?? v3.base_lv ?? 0} · 模式 ${v3.mode || "--"} · 货币/陷阱 ${v3.material_count ?? 0}/${v3.craft_count ?? 0}`
+    );
+  } else if (typeof v3 === "string" && v3) {
+    summaryParts.push(`V3 摘要: ${v3}`);
+  } else {
+    summaryParts.push("V3 摘要: --");
+  }
+  $("sb-v3-summary").textContent = summaryParts.join(" | ");
 
-  if (sb.day != null) $("sb-in-day").value = sb.day;
-  if (sb.ap != null) $("sb-in-ap").value = sb.ap;
-  if (sb.maxAp != null || sb.max_ap != null) $("sb-in-max-ap").value = sb.maxAp ?? sb.max_ap;
-  if (sb.baseLv != null || sb.base_lv != null) $("sb-in-base-lv").value = sb.baseLv ?? sb.base_lv;
-  if (sb.exploreMode != null || sb.explore_mode != null) $("sb-in-explore-mode").value = sb.exploreMode ?? sb.explore_mode;
+  $("sb-in-day").value = v2.day != null ? String(v2.day) : "";
+  $("sb-in-ap").value = v2.ap != null ? String(v2.ap) : "";
+  $("sb-in-max-ap").value = (v2.maxAp ?? v2.max_ap) != null ? String(v2.maxAp ?? v2.max_ap) : "";
+  $("sb-in-base-lv").value = (v2.baseLv ?? v2.base_lv) != null ? String(v2.baseLv ?? v2.base_lv) : "";
+  $("sb-in-explore-mode").value = hasExplore ? String(exploreBool) : "";
 }
 
 export async function loadSandboxState() {
+  const reqEpoch = state.playerEpoch;
+  const reqPlayer = state.playerId;
   try {
-    const data = await api(`/api/admin/sandbox/state${qp({ player_id: state.playerId })}`);
+    const data = await api(`/api/admin/sandbox/state${qp({ player_id: reqPlayer })}`);
+    if (isStalePlayerEpoch(reqEpoch, reqPlayer)) return;
     renderSandboxState(data);
   } catch (e) {
+    if (isStalePlayerEpoch(reqEpoch, reqPlayer)) return;
+    resetSandboxUi();
     $("sandbox-status-tag").textContent = "ERR";
     $("sb-v3-summary").textContent = `加载生息演算失败: ${e.message}`;
   }
 }
 
 export async function mutateSandbox(overrideBody) {
+  const reqEpoch = state.playerEpoch;
+  const reqPlayer = state.playerId;
   try {
     let body = overrideBody;
     if (!body) {
-      body = { player_id: state.playerId };
+      body = { player_id: reqPlayer };
       const intFields = [
         ["day", "sb-in-day"],
         ["ap", "sb-in-ap"],
@@ -482,15 +704,21 @@ export async function mutateSandbox(overrideBody) {
           if (!Number.isNaN(n)) body[k] = n;
         }
       });
-      const modeVal = $("sb-in-explore-mode").value.trim();
-      if (modeVal !== "") body.explore_mode = modeVal;
+      const modeVal = $("sb-in-explore-mode").value.trim().toLowerCase();
+      if (modeVal === "true") {
+        body.explore_mode = true;
+      } else if (modeVal === "false") {
+        body.explore_mode = false;
+      }
     } else {
-      body = { ...body, player_id: state.playerId };
+      body = { ...body, player_id: reqPlayer };
     }
     const res = await api("/api/admin/sandbox/mutate", { method: "POST", body });
+    if (isStalePlayerEpoch(reqEpoch, reqPlayer)) return;
     renderSandboxState(res.state || res);
     toast("生息演算状态已更新", "ok");
   } catch (e) {
+    if (isStalePlayerEpoch(reqEpoch, reqPlayer)) return;
     toast(`修改生息演算失败: ${e.message}`, "err");
   }
 }
@@ -498,8 +726,11 @@ export async function mutateSandbox(overrideBody) {
 export async function loadSandboxSnapshots() {
   const list = $("sb-snap-list");
   if (!list) return;
+  const reqEpoch = state.playerEpoch;
+  const reqPlayer = state.playerId;
   try {
-    const data = await api(`/api/admin/sandbox/snapshots${qp({ player_id: state.playerId })}`);
+    const data = await api(`/api/admin/sandbox/snapshots${qp({ player_id: reqPlayer })}`);
+    if (isStalePlayerEpoch(reqEpoch, reqPlayer)) return;
     const snaps = data.snapshots || [];
     if (!snaps.length) {
       list.innerHTML = '<div class="empty-cell">暂无生息演算快照</div>';
@@ -531,14 +762,18 @@ export async function loadSandboxSnapshots() {
 
     list.querySelectorAll("[data-sb-restore]").forEach((btn) => {
       btn.addEventListener("click", async () => {
+        const mutEpoch = state.playerEpoch;
+        const mutPlayer = state.playerId;
         try {
           const res = await api(
             `/api/admin/sandbox/snapshots/${encodeURIComponent(btn.dataset.sbRestore)}/restore`,
-            { method: "POST", body: { player_id: state.playerId } }
+            { method: "POST", body: { player_id: mutPlayer } }
           );
+          if (isStalePlayerEpoch(mutEpoch, mutPlayer)) return;
           renderSandboxState(res.state || res);
           toast("已恢复生息演算快照", "ok");
         } catch (e) {
+          if (isStalePlayerEpoch(mutEpoch, mutPlayer)) return;
           toast(`恢复快照失败: ${e.message}`, "err");
         }
       });
@@ -546,19 +781,24 @@ export async function loadSandboxSnapshots() {
 
     list.querySelectorAll("[data-sb-delete]").forEach((btn) => {
       btn.addEventListener("click", async () => {
+        const mutEpoch = state.playerEpoch;
+        const mutPlayer = state.playerId;
         try {
           await api(
-            `/api/admin/sandbox/snapshots/${encodeURIComponent(btn.dataset.sbDelete)}${qp({ player_id: state.playerId })}`,
+            `/api/admin/sandbox/snapshots/${encodeURIComponent(btn.dataset.sbDelete)}${qp({ player_id: mutPlayer })}`,
             { method: "DELETE" }
           );
+          if (isStalePlayerEpoch(mutEpoch, mutPlayer)) return;
           toast("已删除生息演算快照", "ok");
           loadSandboxSnapshots();
         } catch (e) {
+          if (isStalePlayerEpoch(mutEpoch, mutPlayer)) return;
           toast(`删除快照失败: ${e.message}`, "err");
         }
       });
     });
   } catch (e) {
+    if (isStalePlayerEpoch(reqEpoch, reqPlayer)) return;
     list.innerHTML = `<div class="empty-cell">加载快照失败: ${esc(e.message)}</div>`;
   }
 }
@@ -585,8 +825,11 @@ export async function loadSlots() {
   const list = $("slots-list");
   const cnt = $("slots-cnt-tag");
   if (!list) return;
+  const reqEpoch = state.playerEpoch;
+  const reqPlayer = state.playerId;
   try {
-    const data = await api(`/api/admin/slots${qp({ player_id: state.playerId })}`);
+    const data = await api(`/api/admin/slots${qp({ player_id: reqPlayer })}`);
+    if (isStalePlayerEpoch(reqEpoch, reqPlayer)) return;
     const slots = data.slots || [];
     state.slots = slots;
     if (cnt) cnt.textContent = `${slots.length} 个槽位`;
@@ -943,15 +1186,16 @@ export function writeModFormValues(mod) {
 export function computeModdedStats(base, mod) {
   const aspd = Math.max(10, 100 + safeNum(mod.atk_speed_add, 0));
   const effectiveAttackInterval = Number(((base.baseAttackTime * 100) / aspd).toFixed(3));
+  const resRaw = base.magicResistance + safeNum(mod.res_add, 0);
   return {
     maxHp: Math.max(1, Math.round(base.maxHp * Math.max(0.05, safeNum(mod.hp_mult, 1)))),
-    atk: Math.max(1, Math.round(base.atk * Math.max(0.05, safeNum(mod.atk_mult, 1)))),
+    atk: Math.max(0, Math.round(base.atk * Math.max(0, safeNum(mod.atk_mult, 1)))),
     def: Math.max(0, Math.round(base.def * Math.max(0, safeNum(mod.def_mult, 1)))),
-    magicResistance: Math.max(0, Number((base.magicResistance + safeNum(mod.res_add, 0)).toFixed(1))),
+    magicResistance: Number(Math.max(0, Math.min(100, resRaw)).toFixed(2)),
     cost: Math.max(0, Math.round(base.cost + safeNum(mod.cost_delta, 0))),
     blockCnt: Math.max(0, Math.round(base.blockCnt + safeNum(mod.block_add, 0))),
     effectiveAttackInterval,
-    respawnTime: Math.max(0, Math.round(base.respawnTime * Math.max(0.05, safeNum(mod.respawn_mult, 1)))),
+    respawnTime: Math.max(1, Math.round(base.respawnTime * Math.max(0.05, safeNum(mod.respawn_mult, 1)))),
   };
 }
 
@@ -1178,7 +1422,9 @@ export async function loadActiveMods(silent = false) {
     const rev = data.revision ?? data.rev ?? 0;
     state.activeModsRev = rev;
 
-    const loaderOn = Boolean(data.loader_enabled ?? data.ab_loader_enabled ?? data.enabled ?? false);
+    const loaderOn = Boolean(
+      data.mod_loader_enabled ?? data.loader_enabled ?? data.ab_loader_enabled ?? data.enabled ?? false
+    );
     state.modLoaderEnabled = loaderOn;
     const packs = Array.isArray(data.ab_packs) ? data.ab_packs : [];
     state.modAbPacks = packs;
@@ -1377,15 +1623,24 @@ export async function importModsJson() {
 }
 
 export async function toggleModLoader(enabled) {
+  const prev = Boolean(state.modLoaderEnabled);
   try {
-    await api("/api/admin/mods/toggle-loader", {
+    const res = await api("/api/admin/mods/toggle-loader", {
       method: "POST",
       body: { enabled: Boolean(enabled) },
     });
-    toast(`AB .dat Mod 加载器已${enabled ? "开启" : "关闭"}`, "ok");
+    const actual = Boolean(res.mod_loader_enabled ?? res.loader_enabled ?? res.enabled ?? enabled);
+    state.modLoaderEnabled = actual;
+    $("opmod-loader-enabled").checked = actual;
+    const loaderTag = $("opmod-loader-tag");
+    if (loaderTag) {
+      loaderTag.textContent = actual ? "AB 加载器: ON" : "AB 加载器: OFF";
+      loaderTag.className = actual ? "tag tag-emerald" : "tag";
+    }
+    toast(`AB .dat Mod 加载器已${actual ? "开启" : "关闭"}`, "ok");
     await loadActiveMods(true);
   } catch (e) {
-    $("opmod-loader-enabled").checked = !enabled;
+    $("opmod-loader-enabled").checked = prev;
     toast(`切换加载器失败: ${e.message}`, "err");
   }
 }
@@ -1393,8 +1648,11 @@ export async function toggleModLoader(enabled) {
 export async function loadReplays(silent = false) {
   const tbody = $("replay-tbody");
   if (!tbody) return;
+  const reqEpoch = state.playerEpoch;
+  const reqPlayer = state.playerId;
   try {
-    const data = await api(`/api/admin/replays${qp({ player_id: state.playerId })}`);
+    const data = await api(`/api/admin/replays${qp({ player_id: reqPlayer })}`);
+    if (isStalePlayerEpoch(reqEpoch, reqPlayer)) return;
     const list = Array.isArray(data) ? data : (data.replays || data.items || data.stages || []);
     state.replays = list;
     $("replay-cnt-tag").textContent = `${list.length} 条录像`;
@@ -1445,8 +1703,11 @@ export async function loadReplays(silent = false) {
 
 export async function exportReplay(stageId) {
   if (!stageId) return;
+  const reqEpoch = state.playerEpoch;
+  const reqPlayer = state.playerId;
   try {
-    const data = await api(`/api/admin/replays/${encodeURIComponent(stageId)}${qp({ player_id: state.playerId })}`);
+    const data = await api(`/api/admin/replays/${encodeURIComponent(stageId)}${qp({ player_id: reqPlayer })}`);
+    if (isStalePlayerEpoch(reqEpoch, reqPlayer)) return;
     $("replay-stage-input").value = stageId;
     const decoded = data && (data.decoded ?? data.replay ?? data.battle_replay ?? data.battleReplay ?? data);
     $("replay-json-textarea").value = typeof decoded === "string"
@@ -1454,6 +1715,7 @@ export async function exportReplay(stageId) {
       : JSON.stringify(decoded, null, 2);
     toast(`已导出录像: ${stageId}`, "ok");
   } catch (e) {
+    if (isStalePlayerEpoch(reqEpoch, reqPlayer)) return;
     toast(`导出录像失败: ${e.message}`, "err");
   }
 }
@@ -1469,7 +1731,9 @@ export async function importReplay() {
     toast("请粘贴录像 JSON 或编码字符串", "err");
     return;
   }
-  let body = { player_id: state.playerId };
+  const reqEpoch = state.playerEpoch;
+  const reqPlayer = state.playerId;
+  const body = { player_id: reqPlayer };
   let parsed = null;
   try {
     parsed = JSON.parse(raw);
@@ -1477,15 +1741,23 @@ export async function importReplay() {
     parsed = null;
   }
   if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-    if (typeof parsed.battleReplay === "string") {
-      body.battle_replay = parsed.battleReplay;
-    } else if (parsed.decoded && typeof parsed.decoded === "object") {
-      body.replay = parsed.decoded;
+    if (typeof parsed.encoded === "string" && parsed.encoded.trim()) {
+      body.encoded = parsed.encoded.trim();
+    } else if (typeof parsed.battleReplay === "string" && parsed.battleReplay.trim()) {
+      body.encoded = parsed.battleReplay.trim();
+    } else if (typeof parsed.battle_replay === "string" && parsed.battle_replay.trim()) {
+      body.encoded = parsed.battle_replay.trim();
+    } else if (parsed.decoded && typeof parsed.decoded === "object" && !Array.isArray(parsed.decoded)) {
+      body.decoded = parsed.decoded;
+    } else if (parsed.replay && typeof parsed.replay === "object" && !Array.isArray(parsed.replay)) {
+      body.decoded = parsed.replay;
     } else {
-      body.replay = parsed;
+      body.decoded = parsed;
     }
+  } else if (typeof parsed === "string" && parsed.trim()) {
+    body.encoded = parsed.trim();
   } else {
-    body.battle_replay = raw;
+    body.encoded = raw;
   }
 
   try {
@@ -1493,9 +1765,11 @@ export async function importReplay() {
       method: "POST",
       body,
     });
+    if (isStalePlayerEpoch(reqEpoch, reqPlayer)) return;
     toast(`已导入代理录像: ${stageId}`, "ok");
     await loadReplays(true);
   } catch (e) {
+    if (isStalePlayerEpoch(reqEpoch, reqPlayer)) return;
     toast(`导入录像失败: ${e.message}`, "err");
   }
 }

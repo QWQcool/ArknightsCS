@@ -54,6 +54,8 @@ int  g_editHpMax           = 99;
 int  g_editCapacity        = 16;
 int  g_editGrade           = 15;
 bool g_rlv2EditSynced      = false;
+std::string g_rlv2EditPlayer;
+uint64_t    g_rlv2EditGen  = 0;
 bool g_grantTriggerRelics  = true;
 std::string g_tab2LastEndingsTheme;
 
@@ -132,16 +134,29 @@ void DrawToastBar()
     ImGui::Separator();
 }
 
-void SyncRlv2EditorsFromState(const ak::gm_store::Rlv2State &st)
+void SyncRlv2EditorsFromState(const ak::gm_store::Rlv2State &st,
+                              const std::string &activePlayer,
+                              uint64_t playerGen)
 {
-    g_editGold     = st.gold;
-    g_editHope     = st.hope;
-    g_editShield   = st.shield;
-    g_editHpCur    = st.hp_current;
-    g_editHpMax    = st.hp_max > 0 ? st.hp_max : 1;
-    g_editCapacity = st.capacity > 0 ? st.capacity : 6;
-    g_editGrade    = st.mode_grade;
+    g_editGold       = st.gold;
+    g_editHope       = st.hope;
+    g_editShield     = st.shield;
+    g_editHpCur      = st.hp_current;
+    g_editHpMax      = st.hp_max > 0 ? st.hp_max : 1;
+    g_editCapacity   = st.capacity > 0 ? st.capacity : 6;
+    g_editGrade      = st.mode_grade;
     g_rlv2EditSynced = true;
+    g_rlv2EditPlayer = activePlayer;
+    g_rlv2EditGen    = playerGen;
+}
+
+void ResetRlv2EditorSync()
+{
+    g_rlv2EditSynced = false;
+    g_rlv2EditPlayer.clear();
+    g_rlv2EditGen = 0;
+    g_themeAutoSynced = false;
+    g_tab2LastEndingsTheme.clear();
 }
 
 int ThemeIndexOf(const std::string &theme)
@@ -228,7 +243,9 @@ void DrawOverviewTab()
     if (ui::Secondary("应用并连接"))
     {
         ak::admin_client::SetAdminUrl(g_adminUrlBuf);
+        ak::gm_store::OnAdminUrlChanged();
         g_cfgInputsSynced = false;
+        ResetRlv2EditorSync();
         ak::gm_store::RefreshStatusAndConfig(false);
         ak::gm_store::SyncTrainerState(false);
         ak::gm_store::RefreshSpecialOps(false);
@@ -243,7 +260,13 @@ void DrawOverviewTab()
         {
             bool sel = (pid == activePlayer);
             if (ImGui::Selectable(pid.c_str(), sel))
-                ak::gm_store::SetSelectedPlayer(pid);
+            {
+                if (pid != activePlayer)
+                {
+                    ResetRlv2EditorSync();
+                    ak::gm_store::SetSelectedPlayer(pid);
+                }
+            }
             if (sel) ImGui::SetItemDefaultFocus();
         }
         if (srv.players.empty())
@@ -470,15 +493,34 @@ void DrawOverviewTab()
 void DrawRlv2BuilderTab()
 {
     auto st = ak::gm_store::GetRlv2State();
+    const std::string activePlayer = ak::gm_store::GetSelectedPlayer();
+    const uint64_t curGen = ak::gm_store::GetPlayerGeneration();
     DrawToastBar();
 
-    if (st.active && !g_rlv2EditSynced)
-        SyncRlv2EditorsFromState(st);
+    if (g_rlv2EditGen != curGen || g_rlv2EditPlayer != activePlayer)
+    {
+        g_rlv2EditSynced = false;
+        g_rlv2EditPlayer = activePlayer;
+        g_rlv2EditGen    = curGen;
+    }
+
+    const bool stateMatchesPlayer =
+        st.loaded &&
+        st.player_gen == curGen &&
+        (activePlayer.empty() || st.player_id.empty() || st.player_id == activePlayer);
+
+    if (stateMatchesPlayer && st.active && !g_rlv2EditSynced)
+        SyncRlv2EditorsFromState(st, activePlayer, curGen);
 
     // Header row
-    ui::Dot(st.active ? ui::kOk : ui::kWarn);
+    ui::Dot((stateMatchesPlayer && st.active) ? ui::kOk : ui::kWarn);
     ImGui::SameLine(0, 6);
-    if (st.active)
+    if (!stateMatchesPlayer)
+    {
+        ImGui::Text("正在同步玩家 %s 的集成战略状态...",
+                    activePlayer.empty() ? "(默认)" : activePlayer.c_str());
+    }
+    else if (st.active)
     {
         ImGui::Text("进行中: %s (%s) | 第 %d 层 | 模式 %s | 难度 N%d | 状态 %s",
                     st.theme_name.empty() ? st.theme.c_str() : st.theme_name.c_str(),
@@ -487,7 +529,7 @@ void DrawRlv2BuilderTab()
     else
     {
         ImGui::Text("当前无进行中的集成战略局（玩家: %s）",
-                    st.player_id.empty() ? ak::gm_store::GetSelectedPlayer().c_str() : st.player_id.c_str());
+                    st.player_id.empty() ? activePlayer.c_str() : st.player_id.c_str());
     }
 
     if (ui::Secondary("刷新肉鸽状态"))
@@ -496,14 +538,20 @@ void DrawRlv2BuilderTab()
         g_tab2LastEndingsTheme.clear();
         ak::gm_store::RefreshRlv2State(false);
     }
-    if (st.active)
+    if (stateMatchesPlayer && st.active)
     {
         ImGui::SameLine();
         if (ui::Secondary("同步编辑器数值"))
-            SyncRlv2EditorsFromState(st);
+            SyncRlv2EditorsFromState(st, activePlayer, curGen);
     }
 
     ImGui::Separator();
+
+    if (!stateMatchesPlayer)
+    {
+        ImGui::TextColored(ui::kWarn, "已切换玩家存档或尚未完成同步，请等待最新状态返回（已阻止误应用旧玩家数值）。");
+        return;
+    }
 
     if (!st.active)
     {
@@ -608,9 +656,14 @@ void DrawRlv2BuilderTab()
     ImGui::SetNextItemWidth(140.0f);
     ImGui::SliderInt("难度 0~18", &g_editGrade, 0, 18, "N%d");
     ImGui::SameLine();
-    if (ui::Primary("应用数值"))
+    const bool canApplyEdits = stateMatchesPlayer && st.active && g_rlv2EditSynced &&
+                               g_rlv2EditGen == curGen && g_rlv2EditPlayer == activePlayer;
+    if (!canApplyEdits) ImGui::BeginDisabled();
+    if (ui::Primary("应用数值") && canApplyEdits)
     {
         ak::json::Value p = ak::json::Value::MakeObject();
+        if (!activePlayer.empty())
+            p["player_id"] = activePlayer;
         p["gold"]       = std::max(0, g_editGold);
         p["hope"]       = std::max(0, g_editHope);
         p["shield"]     = std::max(0, g_editShield);
@@ -620,6 +673,7 @@ void DrawRlv2BuilderTab()
         p["mode_grade"] = std::clamp(g_editGrade, 0, 18);
         ak::gm_store::MutateRlv2Property(p);
     }
+    if (!canApplyEdits) ImGui::EndDisabled();
 
     ImGui::Separator();
 

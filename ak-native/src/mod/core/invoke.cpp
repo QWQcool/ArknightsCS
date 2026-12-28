@@ -7,6 +7,8 @@
 
 #include "il2cpp/il2cpp_runtime.h"
 
+#include <cerrno>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -97,22 +99,81 @@ static Il2CppObject *BoxValue(ArkParamSlot &s)
 
     if (s.isEnum)
     {
-        // 枚举允许填名字（"Stun"）或数字。名字要按静态字面量查，查不到再按数字。
+        uint32_t align = 0;
+        const int32_t enumSize = api.il2cpp_class_value_size ? api.il2cpp_class_value_size(s.klass, &align) : 0;
+        if (enumSize != 1 && enumSize != 2 && enumSize != 4 && enumSize != 8)
+            return nullptr;
+
+        bool isUnsigned = false;
+        if (api.il2cpp_class_get_field_from_name && api.il2cpp_field_get_type && api.il2cpp_type_get_type)
+        {
+            if (FieldInfo *vf = api.il2cpp_class_get_field_from_name(s.klass, "value__"))
+            {
+                if (Il2CppType *vt = api.il2cpp_field_get_type(vf))
+                {
+                    const int tag = api.il2cpp_type_get_type(vt);
+                    isUnsigned = (tag == IL2CPP_TYPE_U1 || tag == IL2CPP_TYPE_U2 ||
+                                  tag == IL2CPP_TYPE_U4 || tag == IL2CPP_TYPE_U8);
+                }
+            }
+        }
+
+        // 枚举允许填名字（"Stun"）或数字，使用 8 字节对齐缓冲支持 1/2/4/8 字节底层类型。
+        alignas(8) uint8_t buf[8] = { 0 };
         const char *txt = s.text;
-        if (txt[0] && (txt[0] < '0' || txt[0] > '9') && txt[0] != '-')
+        while (*txt == ' ' || *txt == '\t') ++txt;
+        if (!txt[0])
+            return nullptr;
+
+        if ((txt[0] < '0' || txt[0] > '9') && txt[0] != '-' && txt[0] != '+')
         {
             FieldInfo *lf = api.il2cpp_class_get_field_from_name
                                 ? api.il2cpp_class_get_field_from_name(s.klass, txt)
                                 : nullptr;
-            if (lf && api.il2cpp_field_static_get_value)
+            if (lf && ArkReflectIsStaticField(lf) && api.il2cpp_field_static_get_value)
             {
-                int32_t v = 0;
-                api.il2cpp_field_static_get_value(lf, &v);
-                return api.il2cpp_value_box(s.klass, &v);
+                api.il2cpp_field_static_get_value(lf, buf);
+                return api.il2cpp_value_box(s.klass, buf);
             }
+            return nullptr;
         }
-        int32_t v = (int32_t)strtol(txt, nullptr, 0);
-        return api.il2cpp_value_box(s.klass, &v);
+
+        errno = 0;
+        char *endPtr = nullptr;
+        if (isUnsigned)
+        {
+            if (txt[0] == '-') return nullptr;
+            const unsigned long long uv = strtoull(txt, &endPtr, 0);
+            if (errno == ERANGE || endPtr == txt) return nullptr;
+            while (*endPtr == ' ' || *endPtr == '\t') ++endPtr;
+            if (*endPtr != '\0') return nullptr;
+            const uint64_t maxU = (enumSize == 1) ? UINT8_MAX
+                                : (enumSize == 2) ? UINT16_MAX
+                                : (enumSize == 4) ? UINT32_MAX
+                                : UINT64_MAX;
+            if (uv > maxU) return nullptr;
+            const uint64_t v64 = (uint64_t)uv;
+            memcpy(buf, &v64, (size_t)enumSize);
+        }
+        else
+        {
+            const long long sv = strtoll(txt, &endPtr, 0);
+            if (errno == ERANGE || endPtr == txt) return nullptr;
+            while (*endPtr == ' ' || *endPtr == '\t') ++endPtr;
+            if (*endPtr != '\0') return nullptr;
+            const int64_t minS = (enumSize == 1) ? INT8_MIN
+                               : (enumSize == 2) ? INT16_MIN
+                               : (enumSize == 4) ? INT32_MIN
+                               : INT64_MIN;
+            const int64_t maxS = (enumSize == 1) ? INT8_MAX
+                               : (enumSize == 2) ? INT16_MAX
+                               : (enumSize == 4) ? INT32_MAX
+                               : INT64_MAX;
+            if (sv < minS || sv > maxS) return nullptr;
+            const int64_t v64 = (int64_t)sv;
+            memcpy(buf, &v64, (size_t)enumSize);
+        }
+        return api.il2cpp_value_box(s.klass, buf);
     }
 
     switch (s.kind)
@@ -235,10 +296,40 @@ bool ArkInvokeCall(MethodInfo *m, Il2CppObject *thisObj, ArkParamSlot *slots, in
     }
 
     const bool isStatic = api.il2cpp_method_is_instance ? !api.il2cpp_method_is_instance(m) : false;
-    if (!isStatic && !thisObj)
+    if (!isStatic)
     {
-        _snprintf_s(out, outCap, _TRUNCATE, "失败：实例方法需要先选一个 this 对象");
-        return false;
+        if (!thisObj)
+        {
+            _snprintf_s(out, outCap, _TRUNCATE, "失败：实例方法需要先选一个 this 对象");
+            return false;
+        }
+        Il2CppClass *declCls = api.il2cpp_method_get_declaring_type ? api.il2cpp_method_get_declaring_type(m) : nullptr;
+        Il2CppClass *instCls = api.il2cpp_object_get_class ? api.il2cpp_object_get_class(thisObj) : thisObj->klass;
+        if (!declCls || !instCls)
+        {
+            _snprintf_s(out, outCap, _TRUNCATE, "失败：无法验证 this 实例与方法声明类的类型兼容性");
+            return false;
+        }
+        bool compatible = (declCls == instCls);
+        if (!compatible)
+        {
+            if (!api.il2cpp_class_is_assignable_from)
+            {
+                _snprintf_s(out, outCap, _TRUNCATE, "失败：il2cpp_class_is_assignable_from 不可用，拒绝跨类调用");
+                return false;
+            }
+            compatible = api.il2cpp_class_is_assignable_from(declCls, instCls);
+        }
+        if (!compatible)
+        {
+            char declName[128] = { 0 };
+            char instName[128] = { 0 };
+            ArkReflectClassDisplayName(declName, sizeof(declName), declCls);
+            ArkReflectClassDisplayName(instName, sizeof(instName), instCls);
+            _snprintf_s(out, outCap, _TRUNCATE,
+                        "失败：this 类型不兼容（期望 %s，实际 %s）", declName, instName);
+            return false;
+        }
     }
 
     Il2CppObject *args[ARK_INVOKE_MAX_PARAMS] = { nullptr };
@@ -263,6 +354,21 @@ bool ArkInvokeCall(MethodInfo *m, Il2CppObject *thisObj, ArkParamSlot *slots, in
         //   以前这里一律判失败 ⇒ `FinishGame(WIN, false, null)` 这类调用根本发不出去。
         const bool nullRef = (slots[i].kind == VK_OBJECT && !slots[i].obj &&
                               (slots[i].text[0] == 0 || strcmp(slots[i].text, "null") == 0));
+
+        if (slots[i].kind == VK_OBJECT && slots[i].obj && slots[i].klass)
+        {
+            Il2CppClass *argCls = api.il2cpp_object_get_class ? api.il2cpp_object_get_class(slots[i].obj) : slots[i].obj->klass;
+            bool argCompat = (argCls == slots[i].klass) ||
+                             (argCls && api.il2cpp_class_is_assignable_from &&
+                              api.il2cpp_class_is_assignable_from(slots[i].klass, argCls));
+            if (!argCompat)
+            {
+                _snprintf_s(out, outCap, _TRUNCATE,
+                            "失败：参数 %s 的对象类型与期望类型 %s 不兼容",
+                            slots[i].name, slots[i].typeName);
+                return false;
+            }
+        }
 
         args[i] = BoxValue(slots[i]);
         if (!args[i] && !nullRef)

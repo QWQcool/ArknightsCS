@@ -1,3 +1,4 @@
+import asyncio
 import os
 import json
 
@@ -7,6 +8,7 @@ import aiofiles
 from ..const.json_const import true, false, null
 from .db_manager import IS_DB_READY, get_db_conn_or_pool, create_user_if_necessary
 from .const_json_loader import SavableThing
+from .save_lock import atomic_write_json
 
 
 class BasicExtraSave:
@@ -37,11 +39,13 @@ class ExtraSave(BasicExtraSave, SavableThing):
         return extra_save
 
     async def save(self):
-        dirpath = os.path.dirname(self.filepath)
-        os.makedirs(dirpath, exist_ok=True)
-
-        async with aiofiles.open(self.filepath, "w", encoding="utf-8") as f:
-            await f.write(json.dumps(self.save_obj, ensure_ascii=False, indent=4))
+        await asyncio.to_thread(
+            atomic_write_json,
+            self.filepath,
+            self.save_obj,
+            indent=4,
+            ensure_ascii=False,
+        )
 
 
 class DBExtraSave(BasicExtraSave, SavableThing):

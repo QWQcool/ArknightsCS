@@ -471,6 +471,45 @@ def _get_max_evolve_and_level(char_id: str) -> tuple[int, int]:
     return 2, 90
 
 
+def _find_troop_char_by_char_id(
+    troop_chars: Any, char_id: str
+) -> tuple[str | None, dict[str, Any] | None]:
+    """Locate (inst_key, char_dict_copy) in troop.chars by charId rather than assuming instId == char_num."""
+    chars_plain = troop_chars.copy() if hasattr(troop_chars, "copy") else troop_chars
+    if not isinstance(chars_plain, dict):
+        return None, None
+    try:
+        fast_key = str(_get_char_num_id(char_id))
+    except Exception:
+        fast_key = ""
+    if fast_key and fast_key in chars_plain:
+        cand = chars_plain[fast_key]
+        if isinstance(cand, dict) and str(cand.get("charId") or "") == char_id:
+            return fast_key, deepcopy(cand)
+    for k, cand in chars_plain.items():
+        if isinstance(cand, dict) and str(cand.get("charId") or "") == char_id:
+            return str(k), deepcopy(cand)
+    return None, None
+
+
+def _alloc_next_troop_inst_id(player_data: Any) -> int:
+    """Allocate a collision-free troop.chars instId above both existing keys and curCharInstId."""
+    troop = player_data["troop"]
+    chars_plain = troop["chars"].copy() if hasattr(troop["chars"], "copy") else troop["chars"]
+    existing_keys = set(chars_plain.keys()) if isinstance(chars_plain, dict) else set()
+    max_existing = max((int(k) for k in existing_keys if str(k).isdigit()), default=0)
+    cur_inst = 0
+    if "curCharInstId" in troop:
+        try:
+            cur_inst = int(troop["curCharInstId"] or 0)
+        except (TypeError, ValueError):
+            cur_inst = 0
+    new_inst = max(max_existing, cur_inst) + 1
+    while str(new_inst) in existing_keys:
+        new_inst += 1
+    return new_inst
+
+
 def apply_custom_char(
     profile_id: str,
     player_data: Any = None,
@@ -485,6 +524,20 @@ def apply_custom_char(
     illust_png = str(profile.get("illust_png") or "").strip()
     grafted_skills = list(profile.get("grafted_skills") or [])
     stats = dict(profile.get("stats") or {})
+
+    # Pre-validate rlv2 injection precondition before mutating mods or illust config
+    if inject_rlv2 and not inject_box and player_data is not None:
+        cur_check = player_data["rlv2"]["current"]
+        game_check = cur_check["game"] if cur_check is not None and "game" in cur_check else None
+        game_check_dict = game_check.copy() if hasattr(game_check, "copy") else (game_check or {})
+        if isinstance(game_check_dict, dict) and game_check_dict:
+            found_key, _ = _find_troop_char_by_char_id(
+                player_data["troop"]["chars"], base_char_id
+            )
+            if found_key is None:
+                raise ValueError(
+                    f"Operator {base_char_id} is not owned in player box; enable inject_box before inject_rlv2"
+                )
 
     mod_result: dict[str, Any] | None = None
     if sync_mods:
@@ -516,15 +569,16 @@ def apply_custom_char(
 
     box_injected = False
     if inject_box and player_data is not None:
-        char_num_id = _get_char_num_id(base_char_id)
-        char_key = str(char_num_id)
         troop_chars = player_data["troop"]["chars"]
         max_ev, max_lvl = _get_max_evolve_and_level(base_char_id)
 
-        if char_key in troop_chars:
-            raw_obj = troop_chars[char_key]
-            char_obj = deepcopy(raw_obj.copy() if hasattr(raw_obj, "copy") else raw_obj)
+        found_key, found_obj = _find_troop_char_by_char_id(troop_chars, base_char_id)
+        if found_key is not None and found_obj is not None:
+            char_key = found_key
+            char_obj = found_obj
         else:
+            new_inst_id = _alloc_next_troop_inst_id(player_data)
+            char_key = str(new_inst_id)
             # Copy an existing operator entry as template if absent from box.
             sample_obj: dict[str, Any] | None = None
             for _, candidate in (
@@ -535,7 +589,7 @@ def apply_custom_char(
                     sample_obj = deepcopy(cand_copy)
                     break
             char_obj = sample_obj or {
-                "instId": char_num_id,
+                "instId": new_inst_id,
                 "charId": base_char_id,
                 "favorPoint": 25570,
                 "potentialRank": 5,
@@ -552,11 +606,12 @@ def apply_custom_char(
                 "equip": {},
                 "starMark": 0,
             }
-            char_obj["instId"] = char_num_id
+            char_obj["instId"] = new_inst_id
             char_obj["charId"] = base_char_id
             char_obj["skin"] = f"{base_char_id}#{'2' if max_ev >= 2 else '1'}"
             char_obj["currentEquip"] = None
             char_obj["equip"] = {}
+            player_data["troop"]["curCharInstId"] = new_inst_id + 1
 
         char_obj["evolvePhase"] = max_ev
         char_obj["level"] = max_lvl
@@ -564,8 +619,12 @@ def apply_custom_char(
         char_obj["mainSkillLvl"] = 7
         char_obj["potentialRank"] = 5
         if grafted_skills:
-            char_obj["skills"] = _build_grafted_skills_list(grafted_skills)
+            grafted_list = _build_grafted_skills_list(grafted_skills)
+            char_obj["skills"] = grafted_list
             char_obj["defaultSkillIndex"] = 0
+            if isinstance(char_obj.get("tmpl"), dict) and char_obj.get("currentTmpl") in char_obj["tmpl"]:
+                char_obj["tmpl"][char_obj["currentTmpl"]]["skills"] = deepcopy(grafted_list)
+                char_obj["tmpl"][char_obj["currentTmpl"]]["defaultSkillIndex"] = 0
         troop_chars[char_key] = char_obj
         box_injected = True
 
@@ -578,8 +637,10 @@ def apply_custom_char(
         if isinstance(game_dict, dict) and game_dict:
             from ..bp.bp_rlv2 import build_special_rlv2_char_obj
 
-            char_num_id = _get_char_num_id(base_char_id)
-            if str(char_num_id) not in player_data["troop"]["chars"]:
+            found_key, _ = _find_troop_char_by_char_id(
+                player_data["troop"]["chars"], base_char_id
+            )
+            if found_key is None:
                 raise ValueError(
                     f"Operator {base_char_id} is not owned in player box; enable inject_box before inject_rlv2"
                 )

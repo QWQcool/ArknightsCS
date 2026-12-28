@@ -75,6 +75,7 @@ struct Rlv2ModuleSummary {
 struct Rlv2State {
     bool                       loaded = false;
     bool                       active = false;
+    uint64_t                   player_gen = 0;
     std::string                player_id;
     std::string                theme;
     std::string                theme_name;
@@ -188,6 +189,8 @@ void Shutdown();
 // Player selection
 void        SetSelectedPlayer(const std::string &playerId);
 std::string GetSelectedPlayer();
+uint64_t    GetPlayerGeneration();
+void        OnAdminUrlChanged();
 
 // Async API operations (all safe to call from ImGui render thread)
 void RefreshStatusAndConfig(bool quiet = false);

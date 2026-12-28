@@ -109,7 +109,9 @@ bool ResolveModSourceW(const AkConfig *cfg, wchar_t *outW, int cap)
     return false;
 }
 
-void UnloadCurrentInternal()
+typedef int (*AkModIsShutdownCleanFn)(void);
+
+bool UnloadCurrentInternal()
 {
     HMODULE oldMod = nullptr;
     AkModShutdownFn oldShutdown = nullptr;
@@ -132,7 +134,7 @@ void UnloadCurrentInternal()
     g_shadowPathA[0] = 0;
     ReleaseSRWLockExclusive(&g_rwLock);
 
-    if (!oldMod) return;
+    if (!oldMod) return true;
 
     // Step 2: Shut down and FreeLibrary OUTSIDE the render-thread lock so
     // the game never stutters while ak_mod cleans up threads/hooks.
@@ -140,6 +142,15 @@ void UnloadCurrentInternal()
     {
         LogRaw("[loader] Calling AkMod_Shutdown() (gen=%ld)...", (long)g_generation);
         oldShutdown();
+    }
+
+    // N-P0-2 / N-P0-3: Verify clean shutdown before unloading live code pages.
+    auto fnIsShutdownClean = (AkModIsShutdownCleanFn)GetProcAddress(oldMod, "AkMod_IsShutdownClean");
+    if (fnIsShutdownClean && fnIsShutdownClean() == 0)
+    {
+        SetErr("AkMod_IsShutdownClean() returned 0 for %p; skipping FreeLibrary & shadow delete to prevent UAF",
+               (void *)oldMod);
+        return false;
     }
 
     BOOL freed = FreeLibrary(oldMod);
@@ -151,6 +162,7 @@ void UnloadCurrentInternal()
         if (DeleteFileW(oldShadow))
             LogRaw("[loader] Deleted previous shadow copy: %ls", oldShadow);
     }
+    return true;
 }
 
 } // namespace
@@ -164,7 +176,11 @@ void ModLoader_Init(const AkBootApi *apiTemplate)
 
 bool ModLoader_LoadOrReload(const AkConfig *cfg)
 {
-    UnloadCurrentInternal();
+    if (!UnloadCurrentInternal())
+    {
+        LogRaw("[loader] ERROR: Previous ak_mod.dll did not shut down cleanly; aborting reload to prevent UAF");
+        return false;
+    }
     g_lastError[0] = 0;
 
     wchar_t srcW[MAX_PATH] = { 0 };
@@ -232,6 +248,12 @@ bool ModLoader_LoadOrReload(const AkConfig *cfg)
     {
         SetErr("AkMod_Init returned 0 (ABI mismatch or init failure)");
         fnShutdown();
+        auto fnIsShutdownClean = (AkModIsShutdownCleanFn)GetProcAddress(hMod, "AkMod_IsShutdownClean");
+        if (fnIsShutdownClean && fnIsShutdownClean() == 0)
+        {
+            SetErr("AkMod_Shutdown unclean after init failure for %p; keeping mapped to prevent UAF", (void *)hMod);
+            return false;
+        }
         FreeLibrary(hMod);
         DeleteFileW(dstW);
         return false;

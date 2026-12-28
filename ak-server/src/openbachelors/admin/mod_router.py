@@ -22,7 +22,7 @@ from .mod_sandbox import (
     set_mod_loader_enabled,
     upsert_operator_mod,
 )
-from .rlv2_gm import load_player_data
+from .rlv2_gm import load_player_data, locked_player_data
 
 router = APIRouter(prefix="/api/admin", tags=["admin-mods"])
 
@@ -145,17 +145,17 @@ async def admin_get_replay(
 
 @router.post("/replays/{stage_id}")
 async def admin_save_replay(stage_id: str, req: ReplaySaveReq):
-    pid, pd = await load_player_data(req.player_id)
-    try:
-        return await save_player_replay(
-            pid,
-            pd,
-            stage_id,
-            encoded=req.encoded,
-            decoded=req.decoded,
-        )
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
+    async with locked_player_data(req.player_id) as (pid, pd):
+        try:
+            return await save_player_replay(
+                pid,
+                pd,
+                stage_id,
+                encoded=req.encoded,
+                decoded=req.decoded,
+            )
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
 
 
 @router.delete("/replays/{stage_id}")
@@ -163,13 +163,13 @@ async def admin_delete_replay(
     stage_id: str,
     player_id: str | None = Query(default=None),
 ):
-    pid, pd = await load_player_data(player_id)
-    try:
-        return await delete_player_replay(pid, pd, stage_id)
-    except FileNotFoundError as e:
-        raise HTTPException(status_code=404, detail=str(e))
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
+    async with locked_player_data(player_id) as (pid, pd):
+        try:
+            return await delete_player_replay(pid, pd, stage_id)
+        except FileNotFoundError as e:
+            raise HTTPException(status_code=404, detail=str(e))
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
 
 
 # ---------------------------------------------------------------------------

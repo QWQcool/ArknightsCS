@@ -41,7 +41,26 @@ THEME_OFFICIAL_ZONES = {
 router = APIRouter()
 
 
-def build_profession_char_id_lst_dict():
+def _find_troop_char_by_char_id(player_data, char_id: str) -> dict | None:
+    """Locate an operator entry in player_data['troop']['chars'] by charId."""
+    chars = player_data["troop"]["chars"]
+    try:
+        fast_key = str(get_char_num_id(char_id))
+    except Exception:
+        fast_key = ""
+    if fast_key and fast_key in chars:
+        cand = chars[fast_key].copy()
+        if isinstance(cand, dict) and str(cand.get("charId") or "") == char_id:
+            return cand
+    chars_copy = chars.copy()
+    if isinstance(chars_copy, dict):
+        for cobj in chars_copy.values():
+            if isinstance(cobj, dict) and str(cobj.get("charId") or "") == char_id:
+                return cobj
+    return None
+
+
+def build_profession_char_id_lst_dict(player_data=None):
     profession_char_id_lst_dict = {}
 
     for i, profession in profession_lst:
@@ -49,7 +68,21 @@ def build_profession_char_id_lst_dict():
 
     character_table = const_json_loader[CHARACTER_TABLE]
 
+    owned_char_ids = None
+    if player_data is not None:
+        troop_chars = player_data["troop"]["chars"].copy()
+        if isinstance(troop_chars, dict):
+            owned_char_ids = {
+                str(cobj["charId"])
+                for cobj in troop_chars.values()
+                if isinstance(cobj, dict) and cobj.get("charId")
+            }
+        else:
+            owned_char_ids = set()
+
     for i, char_id in char_id_lst:
+        if owned_char_ids is not None and char_id not in owned_char_ids:
+            continue
         profession = character_table[char_id]["profession"]
 
         profession_char_id_lst_dict[profession].append(char_id)
@@ -1514,6 +1547,18 @@ class Rlv2BasicManager:
             }
         ]
 
+    def _should_defer_to_studio_endless(self, zone_idx, node_obj) -> bool:
+        try:
+            from ..admin import studio_roguelike
+
+            return bool(
+                studio_roguelike.should_defer_to_studio_endless(
+                    self.player_data, int(zone_idx), node_obj
+                )
+            )
+        except Exception:
+            return False
+
     def leave_node(self):
         zone_idx = self.player_data["rlv2"]["current"]["player"]["cursor"]["zone"]
         cursor_pos = self.player_data["rlv2"]["current"]["player"]["cursor"][
@@ -1618,11 +1663,23 @@ class Rlv2BasicManager:
         profession, upgrade_limited = self.get_ticket_info(ticket_item_id)
         ticket_char_obj_lst = []
 
+        if profession not in profession_char_id_lst_dict:
+            return ticket_char_obj_lst
+
+        owned_chars_by_id = {}
+        troop_chars = self.player_data["troop"]["chars"].copy()
+        if isinstance(troop_chars, dict):
+            for cobj in troop_chars.values():
+                if isinstance(cobj, dict) and cobj.get("charId"):
+                    owned_chars_by_id[str(cobj["charId"])] = cobj
+
         char_idx = 0
 
         for i, char_id in profession_char_id_lst_dict[profession]:
-            char_num_id = get_char_num_id(char_id)
-            char_obj = self.player_data["troop"]["chars"][str(char_num_id)].copy()
+            raw_char_obj = owned_chars_by_id.get(char_id)
+            if raw_char_obj is None:
+                continue
+            char_obj = deepcopy(raw_char_obj)
 
             if upgrade_limited:
                 self.degrade_char_obj_if_necessary(char_obj)
@@ -2659,6 +2716,8 @@ class Rlv2GridTemplateMixin:
             return
 
         if "zone_end" in node_obj and node_obj["zone_end"]:
+            if self._should_defer_to_studio_endless(zone_idx, node_obj):
+                return
             zone_num = zone_idx - 1000 + 1
             new_zone_idx = self.get_zone_idx(zone_num)
             if str(new_zone_idx) not in zones:
@@ -3659,6 +3718,8 @@ class Rlv2Theme4BasicManager(Rlv2BasicManager):
             return
 
         if "zone_end" in node_obj and node_obj["zone_end"]:
+            if self._should_defer_to_studio_endless(zone_idx, node_obj):
+                return
             zone_num = zone_idx - 1000 + 1
             new_zone_idx = self.get_zone_idx(zone_num)
             if str(new_zone_idx) not in zones:
@@ -4494,6 +4555,14 @@ class Rlv2Theme5BasicManager(Rlv2BasicManager):
         node_obj = zones[str(zone_idx)]["nodes"][node_idx]
 
         if "zone_end" in node_obj and node_obj["zone_end"]:
+            if self._should_defer_to_studio_endless(zone_idx, node_obj):
+                # Keep rogue_5 layer-transition copper draw pending if active;
+                # on_rlv2_finish_battle_reward will spawn the endless zone once pending clears.
+                draw_pending = self.copper_push_nextlevel_draw(with_exchange=true)
+                if draw_pending is not None:
+                    player["pending"] = player["pending"].copy() + [draw_pending]
+                    player["state"] = "PENDING"
+                return
             zone_num = zone_idx - 1000 + 1
             new_zone_idx = self.get_zone_idx(zone_num)
             if str(new_zone_idx) not in zones:
@@ -5341,6 +5410,8 @@ class Rlv2Theme6BasicManager(Rlv2BasicManager):
         node_obj = zones[str(zone_idx)]["nodes"][node_idx]
 
         if "zone_end" in node_obj and node_obj["zone_end"]:
+            if self._should_defer_to_studio_endless(zone_idx, node_obj):
+                return
             zone_num = zone_idx - 1000 + 1
             new_zone_idx = self.get_zone_idx(zone_num)
             if str(new_zone_idx) not in zones:
@@ -5649,8 +5720,10 @@ def _infer_battle_is_win(player_data, request_json) -> bool:
 
 def build_special_rlv2_char_obj(player_data, char_id: str, inst_id: str, free: bool = True) -> dict:
     """Build a fully maxed E2 rlv2 troop char entry for special/elite operators."""
-    char_num_id = get_char_num_id(char_id)
-    char_obj = player_data["troop"]["chars"][str(char_num_id)].copy()
+    char_obj = _find_troop_char_by_char_id(player_data, char_id)
+    if char_obj is None:
+        raise KeyError(f"Operator '{char_id}' not found in player troop.chars")
+    char_obj = deepcopy(char_obj)
     char_obj.update(
         {
             "instId": str(inst_id),
@@ -5769,6 +5842,12 @@ async def rlv2_copperConfirmDraw(player_data, request: Request):
     rlv2_manager = get_rlv2_manager(player_data, request_json, response)
     if hasattr(rlv2_manager, "rlv2_copperConfirmDraw"):
         rlv2_manager.rlv2_copperConfirmDraw()
+    try:
+        cur_game = player_data["rlv2"]["current"]["game"]
+        if cur_game is not None and "_studio_endless_pending" in cur_game and cur_game["_studio_endless_pending"]:
+            _invoke_studio_hook("on_rlv2_finish_battle_reward", player_data, rlv2_manager)
+    except Exception:
+        pass
     return response
 
 

@@ -76,25 +76,60 @@ export function studioStageTail(stageId) {
   return s.length <= 10 ? s : s.slice(-10);
 }
 
+export const STUDIO_NODE_TYPE_INT_TO_NAME = {
+  1: "BATTLE",
+  2: "ELITE",
+  4: "BOSS",
+  8: "SHOP",
+  16: "REST",
+  32: "ENCOUNTER",
+  64: "TREASURE",
+  512: "WISH",
+  1024: "SACRIFICE",
+  4096: "BATTLE_SHOP",
+  8192: "PORTAL",
+};
+
+export function studioNormalizeNodeType(rawType) {
+  if (typeof rawType === "number" && Number.isFinite(rawType)) {
+    return STUDIO_NODE_TYPE_INT_TO_NAME[rawType] || "BATTLE";
+  }
+  const str = String(rawType ?? "BATTLE").trim().toUpperCase();
+  if (STUDIO_NODE_TYPES[str]) return str;
+  if (/^\d+$/.test(str)) {
+    const num = Number(str);
+    if (STUDIO_NODE_TYPE_INT_TO_NAME[num]) return STUDIO_NODE_TYPE_INT_TO_NAME[num];
+  }
+  return "BATTLE";
+}
+
 export function studioNodeMeta(type) {
-  const key = String(type || "BATTLE").toUpperCase();
+  const key = studioNormalizeNodeType(type);
   return STUDIO_NODE_TYPES[key] || STUDIO_NODE_TYPES.BATTLE;
 }
 
 export function studioClonePack(raw) {
   const src = raw && typeof raw === "object" ? raw : {};
-  const bonus = src.start_bonus || {};
+  const bonus = src.start_bonus && typeof src.start_bonus === "object" ? src.start_bonus : {};
+  const bonusRelics = Array.isArray(bonus.relics)
+    ? bonus.relics.map((r) => String(r).trim()).filter(Boolean)
+    : [];
   const rawZones = Array.isArray(src.zones) ? src.zones : [];
   const zones = rawZones.length
     ? rawZones.map((z, idx) => {
         const zNodes = Array.isArray(z.nodes) ? z.nodes : [];
+        const coordToId = new Map();
+        const stagedNodes = zNodes.map((n) => {
+          const nx = Math.max(0, Math.min(STUDIO_GRID_COLS - 1, Math.round(safeNum(n.x ?? n.pos?.x, 0))));
+          const ny = Math.max(0, Math.min(STUDIO_GRID_ROWS - 1, Math.round(safeNum(n.y ?? n.pos?.y, 2))));
+          const nid = n.id != null && String(n.id) !== "" ? String(n.id) : studioNodeIdFor(nx, ny);
+          coordToId.set(`${nx},${ny}`, nid);
+          return { raw: n, nx, ny, nid };
+        });
         return {
-          zone_index: Number(z.zone_index ?? z.zone ?? z.index ?? idx + 1) || idx + 1,
+          zone_index: Math.max(1, Math.round(safeNum(z.zone_index ?? z.zone ?? z.index, idx + 1))),
           name: z.name || "",
-          nodes: zNodes.map((n) => {
-            const nx = Math.max(0, Math.min(STUDIO_GRID_COLS - 1, Math.round(safeNum(n.x ?? n.pos?.x, 0))));
-            const ny = Math.max(0, Math.min(STUDIO_GRID_ROWS - 1, Math.round(safeNum(n.y ?? n.pos?.y, 2))));
-            const nid = n.id != null && String(n.id) !== "" ? String(n.id) : studioNodeIdFor(nx, ny);
+          nodes: stagedNodes.map(({ raw: n, nx, ny, nid }) => {
             const nextRaw = Array.isArray(n.next) ? n.next : Array.isArray(n.edges) ? n.edges : [];
             const nextIds = nextRaw
               .map((e) => {
@@ -103,7 +138,7 @@ export function studioClonePack(raw) {
                   if (e.x != null && e.y != null) {
                     const ex = Math.max(0, Math.min(STUDIO_GRID_COLS - 1, Math.round(safeNum(e.x, 0))));
                     const ey = Math.max(0, Math.min(STUDIO_GRID_ROWS - 1, Math.round(safeNum(e.y, 0))));
-                    return studioNodeIdFor(ex, ey);
+                    return coordToId.get(`${ex},${ey}`) || studioNodeIdFor(ex, ey);
                   }
                   return "";
                 }
@@ -114,7 +149,7 @@ export function studioClonePack(raw) {
               id: nid,
               x: nx,
               y: ny,
-              type: STUDIO_NODE_TYPES[String(n.type || "BATTLE").toUpperCase()] ? String(n.type).toUpperCase() : "BATTLE",
+              type: studioNormalizeNodeType(n.type),
               zone_end: Boolean(n.zone_end ?? n.zoneEnd),
               stage: n.stage ?? n.stage_id ?? n.stageId ?? "",
               next: [...new Set(nextIds)],
@@ -130,10 +165,12 @@ export function studioClonePack(raw) {
     description: String(src.description ?? src.desc ?? ""),
     builtin: Boolean(src.builtin ?? src.is_builtin),
     start_bonus: {
+      ...bonus,
       gold: Math.max(0, Math.round(safeNum(bonus.gold, 0))),
       hope: Math.max(0, Math.round(safeNum(bonus.hope, 0))),
       hp: Math.max(0, Math.round(safeNum(bonus.hp, 0))),
       shield: Math.max(0, Math.round(safeNum(bonus.shield, 0))),
+      relics: bonusRelics,
     },
     zones,
   };
@@ -147,7 +184,7 @@ export function studioCreateStarterPack() {
     theme: "rogue_5",
     description: "自定义分层路线示例",
     builtin: false,
-    start_bonus: { gold: 20, hope: 6, hp: 5, shield: 3 },
+    start_bonus: { gold: 20, hope: 6, hp: 5, shield: 3, relics: [] },
     zones: [
       {
         zone_index: 1,
@@ -175,6 +212,25 @@ export function studioCurrentZone() {
   return state.studioPack.zones[idx];
 }
 
+export function studioUpdatePackDeleteBtn() {
+  const delBtn = $("btn-studio-delete-pack");
+  const p = state.studioPack;
+  if (!delBtn || !p) return;
+  const origId = state.studioPackOriginalId || "";
+  const curId = String(p.id || "").trim();
+  const canDelete = Boolean(origId && !p.builtin && curId === origId);
+  delBtn.disabled = !canDelete;
+  if (p.builtin) {
+    delBtn.title = "内置包不可删除，可修改 ID 后另存为自制包";
+  } else if (!origId) {
+    delBtn.title = "未保存的草稿不可删除";
+  } else if (curId !== origId) {
+    delBtn.title = `ID 已修改（原持久化对象为 ${origId}），恢复原 ID 后方可删除`;
+  } else {
+    delBtn.title = `删除当前自制包 (${origId})`;
+  }
+}
+
 export function studioSyncPackInputsFromState() {
   const p = state.studioPack;
   if (!p) return;
@@ -191,26 +247,31 @@ export function studioSyncPackInputsFromState() {
   modeTag.textContent = p.builtin ? "内置包 (只读模板)" : "自制包 (可编辑)";
   modeTag.className = p.builtin ? "tag tag-amber" : "tag tag-emerald";
 
-  const delBtn = $("btn-studio-delete-pack");
-  delBtn.disabled = Boolean(p.builtin);
-  delBtn.title = p.builtin ? "内置包不可删除，可修改 ID 后另存为自制包" : "删除当前自制包";
+  studioUpdatePackDeleteBtn();
 
   const totalNodes = p.zones.reduce((acc, z) => acc + (z.nodes ? z.nodes.length : 0), 0);
   $("studio-pack-stats-tag").textContent = `${p.zones.length} 层 · ${totalNodes} 节点`;
 }
 
-export function studioReadPackInputsToState() {
+export function studioReadPackInputsToState(markDirty = true) {
   if (!state.studioPack) return;
   state.studioPack.id = $("studio-pack-id").value.trim();
   state.studioPack.name = $("studio-pack-name").value.trim() || "未命名地图包";
   state.studioPack.theme = $("studio-pack-theme").value || "rogue_5";
   state.studioPack.description = $("studio-pack-desc").value.trim();
+  const prevBonus = state.studioPack.start_bonus && typeof state.studioPack.start_bonus === "object"
+    ? state.studioPack.start_bonus
+    : {};
   state.studioPack.start_bonus = {
+    ...prevBonus,
     gold: Math.max(0, Math.round(safeNum($("studio-bonus-gold").value, 0))),
     hope: Math.max(0, Math.round(safeNum($("studio-bonus-hope").value, 0))),
     hp: Math.max(0, Math.round(safeNum($("studio-bonus-hp").value, 0))),
     shield: Math.max(0, Math.round(safeNum($("studio-bonus-shield").value, 0))),
+    relics: Array.isArray(prevBonus.relics) ? prevBonus.relics.slice() : [],
   };
+  if (markDirty) state.studioDirty.pack = true;
+  studioUpdatePackDeleteBtn();
 }
 
 export function studioRenderLegend() {
@@ -227,7 +288,7 @@ export function studioRenderLegend() {
 export function studioRenderPackSelects() {
   const sel = $("studio-pack-select");
   const ruleSel = $("studio-rule-active-pack");
-  const curPackId = state.studioPack ? state.studioPack.id : "";
+  const curPackId = state.studioPackOriginalId || (state.studioPack ? state.studioPack.id : "");
   const curRulePack = state.studioRules ? String(state.studioRules.active_pack_id || "") : (ruleSel ? ruleSel.value : "");
 
   if (sel) {
@@ -273,7 +334,8 @@ export function studioRenderZoneTabs() {
     .map((z, idx) => {
       const active = idx === state.studioZoneIdx ? "active" : "";
       const cnt = z.nodes ? z.nodes.length : 0;
-      return `<button type="button" class="studio-zone-tab ${active}" data-zone-idx="${idx}">Zone ${idx + 1} (${cnt})</button>`;
+      const zNum = z.zone_index ?? idx + 1;
+      return `<button type="button" class="studio-zone-tab ${active}" data-zone-idx="${idx}">Zone ${esc(zNum)} (${cnt})</button>`;
     })
     .join("");
   bar.querySelectorAll("[data-zone-idx]").forEach((btn) => {
@@ -546,6 +608,7 @@ export function studioOnSvgPointerUp(ev) {
         }
         state.studioSelectedNodeId = newId;
         if (state.studioLinkSourceId === oldId) state.studioLinkSourceId = newId;
+        state.studioDirty.pack = true;
         toast(`节点已移动至 (${target.x}, ${target.y}) [ID: ${newId}]`, "ok");
       }
     }
@@ -584,6 +647,7 @@ export function studioHandleLinkClick(nodeId) {
     src.next.push(nodeId);
     toast(`已添加连线 ${src.id} → ${nodeId}`, "ok");
   }
+  state.studioDirty.pack = true;
   state.studioSelectedNodeId = src.id;
   state.studioLinkSourceId = "";
   $("studio-canvas-hint").textContent = "连线模式：点击源节点再点击目标节点";
@@ -627,6 +691,7 @@ export function studioRenderInspector() {
       btn.addEventListener("click", () => {
         const rmId = btn.dataset.rmEdge;
         node.next = (node.next || []).filter((e) => e !== rmId);
+        state.studioDirty.pack = true;
         studioRenderEditor();
       });
     });
@@ -661,6 +726,7 @@ export function studioAddNode() {
   const id = studioNodeIdFor(placed.x, placed.y);
   zone.nodes.push({ id, x: placed.x, y: placed.y, type: "BATTLE", zone_end: false, stage: "", next: [] });
   state.studioSelectedNodeId = id;
+  state.studioDirty.pack = true;
   studioRenderEditor();
   toast(`已添加节点 ${id} (${placed.x}, ${placed.y})`, "ok");
 }
@@ -678,6 +744,7 @@ export function studioDeleteSelectedNode() {
   });
   state.studioSelectedNodeId = "";
   if (state.studioLinkSourceId === targetId) state.studioLinkSourceId = "";
+  state.studioDirty.pack = true;
   studioRenderEditor();
   toast(`已删除节点 ${targetId}`, "ok");
 }
@@ -686,6 +753,11 @@ export function studioAutoLayout() {
   const zone = studioCurrentZone();
   if (!zone || !zone.nodes.length) return;
   const nodes = zone.nodes;
+  const maxSlots = STUDIO_GRID_COLS * STUDIO_GRID_ROWS;
+  if (nodes.length > maxSlots) {
+    toast(`当前层节点数 (${nodes.length}) 超过网格容量 (${maxSlots})，无法自动排版`, "err");
+    return;
+  }
   const nodeMap = new Map(nodes.map((n) => [n.id, n]));
   const inDeg = new Map(nodes.map((n) => [n.id, 0]));
   nodes.forEach((n) => {
@@ -720,6 +792,7 @@ export function studioAutoLayout() {
     cols[col].push(n);
   });
 
+  const placements = new Map();
   const idMap = new Map();
   const occupied = new Set();
   const rowOrders = {
@@ -730,26 +803,47 @@ export function studioAutoLayout() {
     5: [0, 1, 2, 3, 4],
   };
 
-  cols.forEach((colNodes, x) => {
+  const findFreeSlot = (prefX, prefRowOrder) => {
+    const colOrder = [prefX];
+    for (let d = 1; d < STUDIO_GRID_COLS; d++) {
+      if (prefX + d < STUDIO_GRID_COLS) colOrder.push(prefX + d);
+      if (prefX - d >= 0) colOrder.push(prefX - d);
+    }
+    for (const cx of colOrder) {
+      const rowsTry = cx === prefX ? prefRowOrder : [2, 1, 3, 0, 4];
+      for (const cy of rowsTry) {
+        if (!occupied.has(`${cx},${cy}`)) return { x: cx, y: cy };
+      }
+      for (let cy = 0; cy < STUDIO_GRID_ROWS; cy++) {
+        if (!occupied.has(`${cx},${cy}`)) return { x: cx, y: cy };
+      }
+    }
+    return null;
+  };
+
+  for (let x = 0; x < cols.length; x++) {
+    const colNodes = cols[x];
     colNodes.sort((a, b) => a.y - b.y);
     const preferred = rowOrders[colNodes.length] || [2, 1, 3, 0, 4];
-    colNodes.forEach((n, idx) => {
-      let tx = x;
-      let ty = preferred[idx] !== undefined ? preferred[idx] : idx % STUDIO_GRID_ROWS;
-      while (occupied.has(`${tx},${ty}`)) {
-        ty = (ty + 1) % STUDIO_GRID_ROWS;
-        if (ty === 0) tx = Math.min(STUDIO_GRID_COLS - 1, tx + 1);
-        if (occupied.has(`${tx},${ty}`) && tx === STUDIO_GRID_COLS - 1 && ty === STUDIO_GRID_ROWS - 1) break;
+    for (let idx = 0; idx < colNodes.length; idx++) {
+      const n = colNodes[idx];
+      const startRow = preferred[idx] !== undefined ? preferred[idx] : idx % STUDIO_GRID_ROWS;
+      const orderedRows = [startRow, ...preferred.filter((r) => r !== startRow)];
+      const slot = findFreeSlot(x, orderedRows);
+      if (!slot) {
+        toast("网格无足够空位完成自动排版", "err");
+        return;
       }
-      occupied.add(`${tx},${ty}`);
-      const newId = studioNodeIdFor(tx, ty);
-      idMap.set(n.id, newId);
-      n.x = tx;
-      n.y = ty;
-    });
-  });
+      occupied.add(`${slot.x},${slot.y}`);
+      placements.set(n, slot);
+      idMap.set(n.id, studioNodeIdFor(slot.x, slot.y));
+    }
+  }
 
   nodes.forEach((n) => {
+    const slot = placements.get(n);
+    n.x = slot.x;
+    n.y = slot.y;
     const mappedId = idMap.get(n.id) || n.id;
     n.next = [...new Set((n.next || []).map((eid) => idMap.get(eid) || eid).filter((eid) => eid !== mappedId))];
     n.id = mappedId;
@@ -760,17 +854,29 @@ export function studioAutoLayout() {
   if (state.studioLinkSourceId) {
     state.studioLinkSourceId = idMap.get(state.studioLinkSourceId) || "";
   }
+  state.studioDirty.pack = true;
   studioRenderEditor();
   toast("已完成拓扑自动排版", "ok");
 }
 
-export async function loadStudioPacks(silent = false, selectId = "") {
+export async function loadStudioPacks(silent = false, selectId = "", forceReload = false) {
   try {
     const data = await api("/api/admin/studio/packs");
     const list = Array.isArray(data) ? data : data.packs || data.items || [];
     state.studioPacks = list;
 
-    const wantedId = selectId || (state.studioPack && state.studioPack.id) || "";
+    if (!selectId && state.studioDirty.pack && state.studioPack) {
+      if (!forceReload) {
+        studioRenderPackSelects();
+        return;
+      }
+      if (!window.confirm("当前地图包草稿有未保存修改，刷新将丢弃未保存内容，是否继续？")) {
+        studioRenderPackSelects();
+        return;
+      }
+    }
+
+    const wantedId = selectId || state.studioPackOriginalId || (state.studioPack && state.studioPack.id) || "";
     let chosen = list.find((p) => String(p.id) === String(wantedId)) || list[0] || null;
 
     if (chosen) {
@@ -783,8 +889,12 @@ export async function loadStudioPacks(silent = false, selectId = "") {
         }
       }
       state.studioPack = studioClonePack(chosen);
+      state.studioPackOriginalId = String(state.studioPack.id || "");
+      state.studioDirty.pack = false;
     } else if (!state.studioPack) {
       state.studioPack = studioCreateStarterPack();
+      state.studioPackOriginalId = "";
+      state.studioDirty.pack = false;
     }
     state.studioZoneIdx = Math.min(state.studioZoneIdx, Math.max(0, state.studioPack.zones.length - 1));
     studioRenderPackSelects();
@@ -792,6 +902,7 @@ export async function loadStudioPacks(silent = false, selectId = "") {
   } catch (e) {
     if (!state.studioPack) {
       state.studioPack = studioCreateStarterPack();
+      state.studioPackOriginalId = "";
       studioRenderEditor();
     }
     if (!silent) toast(`加载肉鸽地图包失败: ${e.message}`, "err");
@@ -800,6 +911,12 @@ export async function loadStudioPacks(silent = false, selectId = "") {
 
 export async function selectStudioPack(packId) {
   if (!packId) return;
+  if (state.studioDirty.pack && state.studioPack && String(packId) !== String(state.studioPackOriginalId)) {
+    if (!window.confirm("当前地图包草稿有未保存修改，切换将丢弃未保存内容，是否继续？")) {
+      studioRenderPackSelects();
+      return;
+    }
+  }
   let found = state.studioPacks.find((p) => String(p.id) === String(packId));
   if (!found || !Array.isArray(found.zones)) {
     try {
@@ -811,6 +928,8 @@ export async function selectStudioPack(packId) {
     }
   }
   state.studioPack = studioClonePack(found);
+  state.studioPackOriginalId = String(state.studioPack.id || "");
+  state.studioDirty.pack = false;
   state.studioZoneIdx = 0;
   state.studioSelectedNodeId = "";
   state.studioLinkSourceId = "";
@@ -818,7 +937,7 @@ export async function selectStudioPack(packId) {
 }
 
 export async function saveStudioPack() {
-  studioReadPackInputsToState();
+  studioReadPackInputsToState(false);
   const p = state.studioPack;
   if (!p || !p.id) {
     toast("请填写包 ID (pack.id)", "err");
@@ -829,15 +948,18 @@ export async function saveStudioPack() {
     name: p.name,
     theme: p.theme,
     description: p.description,
-    start_bonus: p.start_bonus,
+    start_bonus: {
+      ...p.start_bonus,
+      relics: Array.isArray(p.start_bonus && p.start_bonus.relics) ? p.start_bonus.relics.slice() : [],
+    },
     zones: p.zones.map((z, idx) => ({
-      zone_index: idx + 1,
+      zone_index: Math.max(1, Math.round(safeNum(z.zone_index, idx + 1))),
       name: z.name || "",
       nodes: (z.nodes || []).map((n) => ({
         id: n.id,
         x: n.x,
         y: n.y,
-        type: n.type,
+        type: studioNormalizeNodeType(n.type),
         zone_end: Boolean(n.zone_end),
         stage: n.stage || "",
         next: Array.isArray(n.next) ? n.next : [],
@@ -847,33 +969,46 @@ export async function saveStudioPack() {
   try {
     const res = await api("/api/admin/studio/packs", { method: "POST", body: payload });
     const savedId = (res.pack && res.pack.id) || res.id || p.id;
+    state.studioPackOriginalId = String(savedId);
+    state.studioDirty.pack = false;
     toast(`已保存自制包: ${savedId}`, "ok");
-    await loadStudioPacks(true, savedId);
+    await loadStudioPacks(true, savedId, true);
   } catch (e) {
     toast(`保存地图包失败: ${e.message}`, "err");
   }
 }
 
 export async function deleteStudioPack() {
+  studioReadPackInputsToState(false);
   const p = state.studioPack;
-  if (!p || !p.id) return;
+  const origId = state.studioPackOriginalId || "";
+  if (!p || !origId) {
+    toast("当前地图包草稿尚未保存，无法删除", "err");
+    return;
+  }
   if (p.builtin) {
     toast("内置包不可删除，可修改 ID 后另存为自制包", "err");
     return;
   }
+  if (String(p.id || "").trim() !== origId) {
+    toast(`ID 已被修改（原对象: ${origId}），请先恢复原 ID 或重新选择后再删除`, "err");
+    return;
+  }
   try {
-    await api(`/api/admin/studio/packs/${encodeURIComponent(p.id)}`, { method: "DELETE" });
-    toast(`已删除地图包: ${p.id}`, "ok");
+    await api(`/api/admin/studio/packs/${encodeURIComponent(origId)}`, { method: "DELETE" });
+    toast(`已删除地图包: ${origId}`, "ok");
     state.studioPack = null;
+    state.studioPackOriginalId = "";
+    state.studioDirty.pack = false;
     state.studioSelectedNodeId = "";
-    await loadStudioPacks(true);
+    await loadStudioPacks(true, "", true);
   } catch (e) {
     toast(`删除地图包失败: ${e.message}`, "err");
   }
 }
 
 export function exportStudioPack() {
-  studioReadPackInputsToState();
+  studioReadPackInputsToState(false);
   const p = state.studioPack;
   if (!p) return;
   const data = {
@@ -906,6 +1041,8 @@ export function importStudioPackFile(file) {
       cloned.builtin = false;
       if (!cloned.id) cloned.id = `imported_${Date.now().toString(36).slice(-4)}`;
       state.studioPack = cloned;
+      state.studioPackOriginalId = "";
+      state.studioDirty.pack = true;
       state.studioZoneIdx = 0;
       state.studioSelectedNodeId = "";
       state.studioLinkSourceId = "";
@@ -919,14 +1056,20 @@ export function importStudioPackFile(file) {
 }
 
 export async function applyStudioPackToRun() {
-  studioReadPackInputsToState();
+  studioReadPackInputsToState(false);
   const p = state.studioPack;
-  if (!p || !p.id) {
-    toast("请先选择或保存一个地图包", "err");
+  const origId = state.studioPackOriginalId || "";
+  if (!p || !origId) {
+    toast("当前草稿尚未保存，请先点击「保存自制包」后再注入对局", "err");
     return;
   }
+  if (state.studioDirty.pack || String(p.id || "").trim() !== origId) {
+    if (!window.confirm(`当前地图包存在未保存修改，注入对局将使用服务器已保存版本 (${origId})。是否继续？`)) {
+      return;
+    }
+  }
   try {
-    await api(`/api/admin/studio/packs/${encodeURIComponent(p.id)}/apply`, {
+    await api(`/api/admin/studio/packs/${encodeURIComponent(origId)}/apply`, {
       method: "POST",
       body: { player_id: currentPlayer() },
     });
@@ -973,6 +1116,7 @@ export async function searchStudioStages() {
         }
         node.stage = sid;
         $("studio-ins-stage").value = sid;
+        state.studioDirty.pack = true;
         studioRenderSvg();
         toast(`已填入关卡: ${sid}`, "ok");
       });
@@ -1347,15 +1491,21 @@ export async function loadReports(silent = false) {
   }
 }
 
+let _reportDetailSeq = 0;
+
 export async function loadReportDetail(reportId, silent = false) {
   if (!reportId) return;
-  state.selectedReportId = String(reportId);
+  const targetId = String(reportId);
+  const reqSeq = ++_reportDetailSeq;
+  state.selectedReportId = targetId;
   renderReportsList();
   try {
-    const data = await api(`/api/admin/reports/${encodeURIComponent(reportId)}`);
+    const data = await api(`/api/admin/reports/${encodeURIComponent(targetId)}`);
+    if (reqSeq !== _reportDetailSeq || state.selectedReportId !== targetId) return;
     state.selectedReport = data.report || data;
     renderReportDetail();
   } catch (e) {
+    if (reqSeq !== _reportDetailSeq || state.selectedReportId !== targetId) return;
     if (!silent) toast(`读取战报详情失败: ${e.message}`, "err");
   }
 }

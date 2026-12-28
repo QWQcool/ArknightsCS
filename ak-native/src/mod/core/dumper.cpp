@@ -22,6 +22,7 @@
 #include "dumper.h"
 
 #include <windows.h>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 
@@ -60,6 +61,7 @@ struct DumperState
 };
 
 DumperState g_dmp = {};             // state=0 / phase=nullptr 都算"空闲"
+std::atomic<bool> g_cancelReq{false};
 
 const char *PhaseOf(int st)
 {
@@ -129,7 +131,7 @@ int WriteMethod(FILE *fcs, FILE *fjs, MethodInfo *m, uintptr_t base, uintptr_t i
     if (api.il2cpp_method_get_flags)
         flags = api.il2cpp_method_get_flags(m, nullptr);
     MethodMods(mods, sizeof(mods), flags);
-    if (!api.il2cpp_method_is_instance(m))
+    if (api.il2cpp_method_is_instance && !api.il2cpp_method_is_instance(m))
     {   // 某些版本 flags 的 static 位不干净，双保险
         if (!strstr(mods, "static ")) strcat_s(mods, sizeof(mods), "static ");
     }
@@ -141,7 +143,15 @@ int WriteMethod(FILE *fcs, FILE *fjs, MethodInfo *m, uintptr_t base, uintptr_t i
         if (api.il2cpp_method_get_return_type && api.il2cpp_type_get_name)
         {
             Il2CppType *rt = api.il2cpp_method_get_return_type(m);
-            if (rt) { const char *n = api.il2cpp_type_get_name(rt); if (n) { strncpy_s(ret, sizeof(ret), n, _TRUNCATE); api.il2cpp_free((void *)n); } }
+            if (rt)
+            {
+                const char *n = api.il2cpp_type_get_name(rt);
+                if (n)
+                {
+                    strncpy_s(ret, sizeof(ret), n, _TRUNCATE);
+                    if (api.il2cpp_free) api.il2cpp_free((void *)n);
+                }
+            }
         }
         if (!ret[0]) strncpy_s(ret, sizeof(ret), "void", _TRUNCATE);
 
@@ -157,7 +167,15 @@ int WriteMethod(FILE *fcs, FILE *fjs, MethodInfo *m, uintptr_t base, uintptr_t i
             if (api.il2cpp_method_get_param && api.il2cpp_type_get_name)
             {
                 Il2CppType *t = api.il2cpp_method_get_param(m, i);
-                if (t) { const char *n = api.il2cpp_type_get_name(t); if (n) { strncpy_s(pt, sizeof(pt), n, _TRUNCATE); api.il2cpp_free((void *)n); } }
+                if (t)
+                {
+                    const char *n = api.il2cpp_type_get_name(t);
+                    if (n)
+                    {
+                        strncpy_s(pt, sizeof(pt), n, _TRUNCATE);
+                        if (api.il2cpp_free) api.il2cpp_free((void *)n);
+                    }
+                }
             }
             const char *pn = api.il2cpp_method_get_param_name ? api.il2cpp_method_get_param_name(m, i) : nullptr;
             fprintf(fcs, "%s%s %s", i ? ", " : "", pt[0] ? pt : "?", pn ? pn : "arg");
@@ -236,6 +254,8 @@ void WriteClass(FILE *fcs, FILE *fjs, const ArkClassEntry *e, uintptr_t base, ui
         FieldInfo *f = nullptr;
         while ((f = api.il2cpp_class_get_fields(k, &iter)) != nullptr)
         {
+            if (g_cancelReq.load(std::memory_order_acquire))
+                return;
             const char *fn = api.il2cpp_field_get_name(f);
             if (!fn) continue;
             if (!any) { fprintf(fcs, "\t// Fields\n"); any = true; }
@@ -248,7 +268,15 @@ void WriteClass(FILE *fcs, FILE *fjs, const ArkClassEntry *e, uintptr_t base, ui
             if (api.il2cpp_field_get_type && api.il2cpp_type_get_name)
             {
                 Il2CppType *t = api.il2cpp_field_get_type(f);
-                if (t) { const char *n = api.il2cpp_type_get_name(t); if (n) { strncpy_s(ft, sizeof(ft), n, _TRUNCATE); api.il2cpp_free((void *)n); } }
+                if (t)
+                {
+                    const char *n = api.il2cpp_type_get_name(t);
+                    if (n)
+                    {
+                        strncpy_s(ft, sizeof(ft), n, _TRUNCATE);
+                        if (api.il2cpp_free) api.il2cpp_free((void *)n);
+                    }
+                }
             }
 
             const bool isStatic = (fflags & FA_STATIC) != 0;
@@ -272,6 +300,8 @@ void WriteClass(FILE *fcs, FILE *fjs, const ArkClassEntry *e, uintptr_t base, ui
         MethodInfo *m = nullptr;
         while ((m = api.il2cpp_class_get_methods(k, &iter)) != nullptr)
         {
+            if (g_cancelReq.load(std::memory_order_acquire))
+                return;
             if (WriteMethod(fcs, fjs, m, base, imageBase))
                 InterlockedIncrement(&g_dmp.methods);
         }
@@ -289,8 +319,12 @@ uintptr_t PreferredImageBase(HMODULE mod)
     const BYTE *p = (const BYTE *)mod;
     if (!p)
         return 0;
-    const IMAGE_DOS_HEADER    *dos = (const IMAGE_DOS_HEADER *)p;
-    const IMAGE_NT_HEADERS    *nt  = (const IMAGE_NT_HEADERS *)(p + dos->e_lfanew);
+    const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)p;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE)
+        return 0;
+    const IMAGE_NT_HEADERS *nt = (const IMAGE_NT_HEADERS *)(p + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE)
+        return 0;
     return (uintptr_t)nt->OptionalHeader.ImageBase;
 }
 
@@ -357,8 +391,14 @@ void DumpTask(void *ud)
 
     const int kProgressStep = 64;
     int done = 0;
+    bool cancelled = false;
     for (int i = 0; i < total; ++i)
     {
+        if (g_cancelReq.load(std::memory_order_acquire))
+        {
+            cancelled = true;
+            break;
+        }
         const ArkClassEntry *e = ArkReflectClassAt(i);
         if (e && e->klass)
             WriteClass(fcs, fjs, e, base, imageBase);
@@ -366,12 +406,29 @@ void DumpTask(void *ud)
         if (++done % kProgressStep == 0)
             InterlockedExchange(&g_dmp.permille, (LONG)(done * 1000 / total));
     }
+
+    if (cancelled)
+    {
+        (void)fflush(fcs);
+        (void)fclose(fcs);
+        (void)fflush(fjs);
+        (void)fclose(fjs);
+        g_dmp.phase = "已取消";
+        InterlockedExchange(&g_dmp.state, 3);
+        Log("[dump] 导出已取消（已完成 %d / %d 类）", done, total);
+        return;
+    }
+
     InterlockedExchange(&g_dmp.permille, 1000);
 
     fprintf(fjs, "],\"ScriptString\":[],\"ScriptMetadata\":null,\"ScriptMetadataMethod\":[],\"Addresses\":[]}\n");
 
-    const bool csOk = fflush(fcs) == 0 && fclose(fcs) == 0;
-    const bool jsOk = fflush(fjs) == 0 && fclose(fjs) == 0;
+    const int csFlush = fflush(fcs);
+    const int csClose = fclose(fcs);
+    const bool csOk = (csFlush == 0) && (csClose == 0);
+    const int jsFlush = fflush(fjs);
+    const int jsClose = fclose(fjs);
+    const bool jsOk = (jsFlush == 0) && (jsClose == 0);
 
     if (!csOk || !jsOk)
     {
@@ -400,11 +457,17 @@ bool ArkDumperStart()
     if (ArkReflectClassCount() <= 0)
         return false;                        // 没索引
 
+    g_cancelReq.store(false, std::memory_order_release);
     if (!ArkTaskPost(DumpTask, nullptr, "dump.run"))
         return false;
 
     InterlockedExchange(&g_dmp.state, 1);
     return true;
+}
+
+void ArkDumpRequestCancel()
+{
+    g_cancelReq.store(true, std::memory_order_release);
 }
 
 int         ArkDumperState()    { return InterlockedCompareExchange(&g_dmp.state, 0, 0); }

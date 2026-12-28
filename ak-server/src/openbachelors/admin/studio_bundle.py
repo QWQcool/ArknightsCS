@@ -5,10 +5,13 @@ from __future__ import annotations
 from copy import deepcopy
 import hashlib
 import json
+import math
+import os
 from pathlib import Path
 import sys
 import time
 from typing import Any
+from uuid import uuid4
 
 from ..const.filepath import (
     CHARACTER_TABLE,
@@ -26,16 +29,83 @@ OPERATOR_MODS_PATH = Path("save/operator_mods.json")
 MAX_BUNDLE_ITEMS = 200
 
 
+def _canonicalize_for_hash(value: Any) -> Any:
+    """Recursively normalize finite integer-valued floats to int for cross-language SHA256 stability."""
+    if isinstance(value, bool) or value is None:
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(f"Non-finite float not allowed in bundle: {value!r}")
+        if value.is_integer():
+            return int(value)  # also normalizes -0.0 -> 0
+        return value
+    if isinstance(value, dict):
+        return {k: _canonicalize_for_hash(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_canonicalize_for_hash(item) for item in value]
+    return value
+
+
 def compute_bundle_sha256(payload: dict[str, Any]) -> str:
     """Compute canonical SHA256 hex digest for a bundle payload dict."""
+    normalized = _canonicalize_for_hash(payload)
     canonical = json.dumps(
-        payload,
+        normalized,
         sort_keys=True,
         ensure_ascii=False,
         separators=(",", ":"),
         allow_nan=False,
     )
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _mods_store_path() -> Path:
+    if _use_mod_sandbox():
+        try:
+            from . import mod_sandbox
+
+            return Path(mod_sandbox.OPERATOR_MODS_PATH)
+        except Exception:
+            pass
+    return Path(OPERATOR_MODS_PATH)
+
+
+class _FileRollbackTxn:
+    """Track pre-existing and newly created target files and roll back atomically on failure."""
+
+    def __init__(self) -> None:
+        self._originals: dict[Path, bytes] = {}
+        self._created: list[Path] = []
+        self._tracked: set[Path] = set()
+
+    def track(self, path: str | Path) -> None:
+        target = Path(path)
+        key = target.resolve() if target.is_absolute() else target
+        if key in self._tracked:
+            return
+        self._tracked.add(key)
+        if target.is_file():
+            self._originals[target] = target.read_bytes()
+        else:
+            self._created.append(target)
+
+    def rollback(self) -> None:
+        for path in reversed(self._created):
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        for path, raw_bytes in self._originals.items():
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = path.parent / f".{path.name}.rb.{uuid4().hex[:6]}.tmp"
+                with open(tmp, "wb") as f:
+                    f.write(raw_bytes)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp, path)
+            except OSError:
+                pass
 
 
 def _use_mod_sandbox() -> bool:
@@ -89,11 +159,10 @@ def export_studio_bundle(
     include_rules: bool = True,
 ) -> dict[str, Any]:
     """Export Studio packs, stories, custom chars, mods, tech tree & rules as akbundle/v1."""
-    packs = [
-        p
-        for p in studio_roguelike.list_packs()["packs"]
-        if include_builtin or not p.get("builtin")
-    ]
+    if include_builtin:
+        packs = studio_roguelike.list_packs()["packs"]
+    else:
+        packs = studio_roguelike.list_user_packs()
     stories = [
         s
         for s in studio_stories.list_stories()["stories"]
@@ -110,36 +179,33 @@ def export_studio_bundle(
         if include_builtin or not lv.get("builtin")
     ]
 
-    mods_store = _load_mods_store() if include_mods else {"mods": {}}
-    operator_mods: dict[str, Any] = {}
+    payload: dict[str, Any] = {
+        "roguelike_packs": packs,
+        "story_packs": stories,
+        "custom_chars": chars,
+        "custom_levels": levels,
+    }
+
     if include_mods:
+        mods_store = _load_mods_store()
+        operator_mods: dict[str, Any] = {}
         for cid, raw_mod in sorted((mods_store.get("mods") or {}).items()):
             if isinstance(raw_mod, dict):
                 try:
                     operator_mods[str(cid)] = studio_chars._clamp_stats(raw_mod)
                 except ValueError:
                     continue
+        payload["operator_mods"] = operator_mods
 
-    tech_enabled_ids: list[str] = []
     if include_tech:
         tech = studio_roguelike.get_tech_tree()
-        tech_enabled_ids = sorted(
+        payload["tech_tree_enabled_ids"] = sorted(
             n["id"] for n in tech["nodes"] if n.get("enabled")
         )
 
-    runtime_rules: dict[str, Any] = (
-        studio_roguelike.get_studio_rules() if include_rules else {}
-    )
+    if include_rules:
+        payload["runtime_rules"] = studio_roguelike.get_studio_rules()
 
-    payload: dict[str, Any] = {
-        "roguelike_packs": packs,
-        "story_packs": stories,
-        "custom_chars": chars,
-        "custom_levels": levels,
-        "operator_mods": operator_mods,
-        "tech_tree_enabled_ids": tech_enabled_ids,
-        "runtime_rules": runtime_rules,
-    }
     return {
         "schema": "akbundle/v1",
         "name": str(name or "ArknightsCS Studio Bundle").strip(),
@@ -157,16 +223,14 @@ def _known_stage_ids() -> set[str] | None:
         if ROGUELIKE_TOPIC_TABLE in const_json_loader:
             details = const_json_loader[ROGUELIKE_TOPIC_TABLE]["details"]
             for _, t_obj in details:
-                stages = t_obj["stages"].copy()
-                if isinstance(stages, dict):
-                    known.update(str(k) for k in stages.keys())
+                stages = t_obj["stages"]
+                known.update(str(k) for k, _ in stages)
     except Exception:
         pass
     try:
         if STAGE_TABLE in const_json_loader:
-            stages = const_json_loader[STAGE_TABLE]["stages"].copy()
-            if isinstance(stages, dict):
-                known.update(str(k) for k in stages.keys())
+            stages = const_json_loader[STAGE_TABLE]["stages"]
+            known.update(str(k) for k, _ in stages)
     except Exception:
         pass
     return known if known else None
@@ -206,9 +270,10 @@ def _known_enemy_ids() -> set[str] | None:
     if ENEMY_HANDBOOK_TABLE not in const_json_loader:
         return None
     try:
-        ed = const_json_loader[ENEMY_HANDBOOK_TABLE]["enemyData"].copy()
-        if isinstance(ed, dict) and ed:
-            return {str(k) for k in ed.keys()}
+        ed = const_json_loader[ENEMY_HANDBOOK_TABLE]["enemyData"]
+        known = {str(k) for k, _ in ed}
+        if known:
+            return known
     except Exception:
         pass
     return None
@@ -538,117 +603,138 @@ def import_studio_bundle(
         "operator_mods": [],
     }
 
-    # 1. roguelike_packs
-    existing_packs = _existing_user_pack_ids()
-    for p_raw in payload.get("roguelike_packs") or []:
-        norm = studio_roguelike._normalize_pack(p_raw, builtin=False)
-        pid = norm["id"]
-        if pid in studio_roguelike.BUILTIN_PACK_IDS:
-            skipped["roguelike_packs"].append(pid)
-            continue
-        if pid in existing_packs and use_mode == "merge":
-            skipped["roguelike_packs"].append(pid)
-            continue
-        studio_roguelike.save_pack(norm)
-        existing_packs.add(pid)
-        imported["roguelike_packs"].append(pid)
-
-    # 2. story_packs
-    existing_stories = _existing_user_story_ids()
-    for s_raw in payload.get("story_packs") or []:
-        norm = studio_stories.validate_story_pack(s_raw)
-        sid = norm["id"]
-        if sid in studio_stories.BUILTIN_STORY_IDS:
-            skipped["story_packs"].append(sid)
-            continue
-        if sid in existing_stories and use_mode == "merge":
-            skipped["story_packs"].append(sid)
-            continue
-        studio_stories.save_story(norm)
-        existing_stories.add(sid)
-        imported["story_packs"].append(sid)
-
-    # 3. custom_chars
-    existing_chars = _existing_user_char_ids()
-    for c_raw in payload.get("custom_chars") or []:
-        norm = studio_chars.validate_custom_char_pack(c_raw)
-        cid_prof = norm["id"]
-        if cid_prof in studio_chars.BUILTIN_CHAR_IDS:
-            skipped["custom_chars"].append(cid_prof)
-            continue
-        if cid_prof in existing_chars and use_mode == "merge":
-            skipped["custom_chars"].append(cid_prof)
-            continue
-        # Persist validated profile directly (save_custom_char validates refs when tables loaded)
-        norm["builtin"] = False
-        norm["updated_at"] = int(time.time())
-        _atomic_write_json(studio_chars._char_file(cid_prof), norm)
-        existing_chars.add(cid_prof)
-        imported["custom_chars"].append(cid_prof)
-
-    # 3b. custom_levels
-    existing_levels = _existing_user_level_ids()
-    for lv_raw in payload.get("custom_levels") or []:
-        norm = studio_levels.validate_aklevel(lv_raw)
-        lid = norm["id"]
-        if lid in studio_levels.BUILTIN_LEVEL_IDS:
-            skipped["custom_levels"].append(lid)
-            continue
-        if lid in existing_levels and use_mode == "merge":
-            skipped["custom_levels"].append(lid)
-            continue
-        studio_levels.save_level(norm)
-        existing_levels.add(lid)
-        imported["custom_levels"].append(lid)
-
-    # 4. operator_mods
-    mods_raw = payload.get("operator_mods")
-    if isinstance(mods_raw, dict) and mods_raw:
-        store = _load_mods_store()
-        cur_mods = dict(store.get("mods") or {})
-        changed = False
-        for cid, raw_mod in mods_raw.items():
-            cid_s = str(cid)
-            if cid_s in cur_mods and use_mode == "merge":
-                skipped["operator_mods"].append(cid_s)
-                continue
-            cur_mods[cid_s] = studio_chars._clamp_stats(raw_mod)
-            imported["operator_mods"].append(cid_s)
-            changed = True
-        if changed:
-            store["mods"] = cur_mods
-            store["revision"] = int(store.get("revision") or 0) + 1
-            _save_mods_store(store)
-
-    # 5. tech_tree_enabled_ids
+    txn = _FileRollbackTxn()
     tech_imported = False
-    tech_raw = payload.get("tech_tree_enabled_ids")
-    if isinstance(tech_raw, list):
-        incoming_ids = {str(tid) for tid in tech_raw if str(tid) in studio_roguelike.TECH_NODE_IDS}
-        if use_mode == "overwrite":
-            studio_roguelike.update_tech_tree(enabled_ids=sorted(incoming_ids))
-        else:
-            existing_ids = studio_roguelike._load_enabled_tech_ids()
-            studio_roguelike.update_tech_tree(enabled_ids=sorted(existing_ids | incoming_ids))
-        tech_imported = True
-
-    # 6. runtime_rules
     rules_imported = False
-    rules_raw = payload.get("runtime_rules")
-    if isinstance(rules_raw, dict) and rules_raw:
-        patch = {
-            k: v
-            for k, v in rules_raw.items()
-            if k in studio_roguelike.DEFAULT_STUDIO_RULES
-        }
-        if patch:
+    try:
+        # 1. roguelike_packs
+        existing_packs = _existing_user_pack_ids()
+        for p_raw in payload.get("roguelike_packs") or []:
+            norm = studio_roguelike._normalize_pack(p_raw, builtin=False)
+            pid = norm["id"]
+            if pid in studio_roguelike.BUILTIN_PACK_IDS:
+                skipped["roguelike_packs"].append(pid)
+                continue
+            if pid in existing_packs and use_mode == "merge":
+                skipped["roguelike_packs"].append(pid)
+                continue
+            txn.track(studio_roguelike._pack_file(pid))
+            studio_roguelike.save_pack(norm)
+            existing_packs.add(pid)
+            imported["roguelike_packs"].append(pid)
+
+        # 2. story_packs
+        existing_stories = _existing_user_story_ids()
+        for s_raw in payload.get("story_packs") or []:
+            norm = studio_stories.validate_story_pack(s_raw)
+            sid = norm["id"]
+            if sid in studio_stories.BUILTIN_STORY_IDS:
+                skipped["story_packs"].append(sid)
+                continue
+            if sid in existing_stories and use_mode == "merge":
+                skipped["story_packs"].append(sid)
+                continue
+            txn.track(studio_stories._story_file(sid))
+            studio_stories.save_story(norm)
+            existing_stories.add(sid)
+            imported["story_packs"].append(sid)
+
+        # 3. custom_chars
+        existing_chars = _existing_user_char_ids()
+        for c_raw in payload.get("custom_chars") or []:
+            norm = studio_chars.validate_custom_char_pack(c_raw)
+            cid_prof = norm["id"]
+            if cid_prof in studio_chars.BUILTIN_CHAR_IDS:
+                skipped["custom_chars"].append(cid_prof)
+                continue
+            if cid_prof in existing_chars and use_mode == "merge":
+                skipped["custom_chars"].append(cid_prof)
+                continue
+            # Persist validated profile directly (save_custom_char validates refs when tables loaded)
+            norm["builtin"] = False
+            norm["updated_at"] = int(time.time())
+            char_path = studio_chars._char_file(cid_prof)
+            txn.track(char_path)
+            _atomic_write_json(char_path, norm)
+            existing_chars.add(cid_prof)
+            imported["custom_chars"].append(cid_prof)
+
+        # 3b. custom_levels
+        existing_levels = _existing_user_level_ids()
+        for lv_raw in payload.get("custom_levels") or []:
+            norm = studio_levels.validate_aklevel(lv_raw)
+            lid = norm["id"]
+            if lid in studio_levels.BUILTIN_LEVEL_IDS:
+                skipped["custom_levels"].append(lid)
+                continue
+            if lid in existing_levels and use_mode == "merge":
+                skipped["custom_levels"].append(lid)
+                continue
+            txn.track(studio_levels._level_file(lid))
+            studio_levels.save_level(norm)
+            existing_levels.add(lid)
+            imported["custom_levels"].append(lid)
+
+        # 4. operator_mods (skip when omitted from payload)
+        if "operator_mods" in payload and isinstance(payload["operator_mods"], dict):
+            mods_raw = payload["operator_mods"]
+            if mods_raw:
+                store = _load_mods_store()
+                cur_mods = dict(store.get("mods") or {})
+                changed = False
+                for cid, raw_mod in mods_raw.items():
+                    cid_s = str(cid)
+                    if cid_s in cur_mods and use_mode == "merge":
+                        skipped["operator_mods"].append(cid_s)
+                        continue
+                    cur_mods[cid_s] = studio_chars._clamp_stats(raw_mod)
+                    imported["operator_mods"].append(cid_s)
+                    changed = True
+                if changed:
+                    txn.track(_mods_store_path())
+                    store["mods"] = cur_mods
+                    store["revision"] = int(store.get("revision") or 0) + 1
+                    _save_mods_store(store)
+
+        # 5. tech_tree_enabled_ids (skip when omitted from payload)
+        if "tech_tree_enabled_ids" in payload and isinstance(
+            payload["tech_tree_enabled_ids"], list
+        ):
+            tech_raw = payload["tech_tree_enabled_ids"]
+            incoming_ids = {
+                str(tid) for tid in tech_raw if str(tid) in studio_roguelike.TECH_NODE_IDS
+            }
+            txn.track(studio_roguelike.TECH_TREE_PATH)
             if use_mode == "overwrite":
-                full = dict(studio_roguelike.DEFAULT_STUDIO_RULES)
-                full.update(patch)
-                studio_roguelike.update_studio_rules(full)
+                studio_roguelike.update_tech_tree(enabled_ids=sorted(incoming_ids))
             else:
-                studio_roguelike.update_studio_rules(patch)
-            rules_imported = True
+                existing_ids = studio_roguelike._load_enabled_tech_ids()
+                studio_roguelike.update_tech_tree(
+                    enabled_ids=sorted(existing_ids | incoming_ids)
+                )
+            tech_imported = True
+
+        # 6. runtime_rules (skip when omitted from payload)
+        if "runtime_rules" in payload and isinstance(payload["runtime_rules"], dict):
+            rules_raw = payload["runtime_rules"]
+            if rules_raw:
+                patch = {
+                    k: v
+                    for k, v in rules_raw.items()
+                    if k in studio_roguelike.DEFAULT_STUDIO_RULES
+                }
+                if patch:
+                    txn.track(studio_roguelike.STUDIO_RULES_PATH)
+                    if use_mode == "overwrite":
+                        full = dict(studio_roguelike.DEFAULT_STUDIO_RULES)
+                        full.update(patch)
+                        studio_roguelike.update_studio_rules(full)
+                    else:
+                        studio_roguelike.update_studio_rules(patch)
+                    rules_imported = True
+    except Exception:
+        txn.rollback()
+        raise
 
     reload_queued = False
     if trigger_reload:

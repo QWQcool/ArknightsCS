@@ -9,6 +9,8 @@ import {
   qp,
   fmtTime,
   clampStars,
+  bumpPlayerEpoch,
+  isStalePlayerEpoch,
 } from "./core.js";
 
 // -------------------------------------------------------------------------
@@ -25,8 +27,12 @@ export async function loadStatus() {
 
   const sel = $("player-select");
   const players = data.players && data.players.length ? data.players : [data.default_player || "default"];
+  const prevPlayerId = state.playerId;
   if (!state.playerId || !players.includes(state.playerId)) {
     state.playerId = data.default_player || players[0];
+    if (prevPlayerId && prevPlayerId !== state.playerId) {
+      bumpPlayerEpoch();
+    }
   }
   sel.innerHTML = players
     .map((p) => `<option value="${esc(p)}" ${p === state.playerId ? "selected" : ""}>${esc(p)}</option>`)
@@ -154,26 +160,78 @@ export async function saveConfig() {
 // -------------------------------------------------------------------------
 // Roguelike State & Builder
 // -------------------------------------------------------------------------
+const RLV2_PROP_INPUT_IDS = [
+  "prop-gold",
+  "prop-hope",
+  "prop-hp-cur",
+  "prop-hp-max",
+  "prop-shield",
+  "prop-capacity",
+  "prop-level",
+  "prop-exp",
+  "prop-grade",
+  "mod-dice",
+  "mod-sanity",
+  "mod-anti-inter",
+  "mod-chaos",
+  "mod-fragment",
+  "mod-inspiration",
+  "mod-copper",
+  "mod-ap",
+];
+
+export function clearRlv2Ui() {
+  state.rlv2 = null;
+  if ($("rlv2-inactive-banner")) $("rlv2-inactive-banner").classList.remove("hidden");
+  if ($("ov-run-theme")) $("ov-run-theme").textContent = "加载中...";
+  if ($("ov-run-meta")) $("ov-run-meta").textContent = `玩家 ${state.playerId || "--"} 切换中...`;
+  if ($("ov-gold")) $("ov-gold").textContent = "0";
+  if ($("ov-hope")) $("ov-hope").textContent = "0";
+  if ($("ov-hp-meta")) $("ov-hp-meta").textContent = "生命 0/0 · 护盾 0";
+  if ($("ov-relics")) $("ov-relics").textContent = "0";
+  if ($("ov-chars")) $("ov-chars").textContent = "0";
+  if ($("ov-zone-meta")) $("ov-zone-meta").textContent = "层数 Z0 · 编制 0 · 等级 Lv.1";
+  if ($("build-theme-badge")) $("build-theme-badge").textContent = "--";
+  RLV2_PROP_INPUT_IDS.forEach((id) => {
+    const el = $(id);
+    if (el) el.value = "";
+  });
+  if ($("mod-summary-raw")) $("mod-summary-raw").textContent = "当前模块摘要: --";
+  if ($("rlv2-squad-tbody")) {
+    $("rlv2-squad-tbody").innerHTML = '<tr><td colspan="6" class="empty-cell">当前肉鸽小队为空</td></tr>';
+  }
+  if ($("owned-relics-cnt")) $("owned-relics-cnt").textContent = "0 件";
+  if ($("owned-relics-list")) {
+    $("owned-relics-list").innerHTML = '<div class="empty-cell">当前对局尚未持有藏品</div>';
+  }
+  if ($("snap-list")) {
+    $("snap-list").innerHTML = '<div class="empty-cell">加载快照中...</div>';
+  }
+}
+
 export async function loadRlv2State() {
-  const data = await api(`/api/admin/rlv2/state${qp({ player_id: state.playerId })}`);
-  state.rlv2 = data;
+  const reqEpoch = state.playerEpoch;
+  const reqPlayer = state.playerId;
+  const data = await api(`/api/admin/rlv2/state${qp({ player_id: reqPlayer })}`);
+  if (isStalePlayerEpoch(reqEpoch, reqPlayer)) return;
   renderRlv2State(data);
 }
 
 export function renderRlv2State(r) {
+  state.rlv2 = r || null;
   const active = Boolean(r && r.active);
   $("rlv2-inactive-banner").classList.toggle("hidden", active);
 
   $("ov-run-theme").textContent = active ? `${r.theme_name} (${r.theme})` : "未开局";
   $("ov-run-meta").textContent = active
     ? `模式 ${r.mode} · 难度 N${r.modeGrade} · 状态 ${r.state}`
-    : `玩家 ${r.player_id} 当前无进行中肉鸽`;
-  $("ov-gold").textContent = r.gold || 0;
-  $("ov-hope").textContent = r.hope || 0;
-  $("ov-hp-meta").textContent = `生命 ${r.hp_current || 0}/${r.hp_max || 0} · 护盾 ${r.shield || 0}`;
-  $("ov-relics").textContent = (r.relics || []).length;
-  $("ov-chars").textContent = (r.troop_chars || []).length;
-  $("ov-zone-meta").textContent = `层数 Z${r.zone || 0} · 编制 ${r.capacity || 0} · 等级 Lv.${r.level || 1}`;
+    : `玩家 ${(r && r.player_id) || state.playerId || "--"} 当前无进行中肉鸽`;
+  $("ov-gold").textContent = (r && r.gold) || 0;
+  $("ov-hope").textContent = (r && r.hope) || 0;
+  $("ov-hp-meta").textContent = `生命 ${(r && r.hp_current) || 0}/${(r && r.hp_max) || 0} · 护盾 ${(r && r.shield) || 0}`;
+  $("ov-relics").textContent = ((r && r.relics) || []).length;
+  $("ov-chars").textContent = ((r && r.troop_chars) || []).length;
+  $("ov-zone-meta").textContent = `层数 Z${(r && r.zone) || 0} · 编制 ${(r && r.capacity) || 0} · 等级 Lv.${(r && r.level) || 1}`;
 
   $("build-theme-badge").textContent = active ? `${r.theme} / N${r.modeGrade}` : "NO RUN";
 
@@ -204,11 +262,15 @@ export function renderRlv2State(r) {
       $("relic-theme-select").value = r.theme;
     }
   } else {
+    RLV2_PROP_INPUT_IDS.forEach((id) => {
+      const el = $(id);
+      if (el) el.value = "";
+    });
     $("mod-summary-raw").textContent = "当前模块摘要: --";
   }
 
-  renderSquadTable(r.troop_chars || []);
-  renderOwnedRelics(r.relics || []);
+  renderSquadTable((r && r.troop_chars) || []);
+  renderOwnedRelics((r && r.relics) || []);
   const activeTheme = (r && r.theme) || state.relicTheme || "rogue_5";
   if (activeTheme !== state.endingsTheme) {
     const buildPanel = $("tab-rlv2-build");
@@ -242,14 +304,18 @@ export function renderSquadTable(chars) {
 
   tbody.querySelectorAll("[data-remove-inst]").forEach((btn) => {
     btn.addEventListener("click", async () => {
+      const reqEpoch = state.playerEpoch;
+      const reqPlayer = state.playerId;
       try {
         const res = await api("/api/admin/rlv2/troop", {
           method: "POST",
-          body: { player_id: state.playerId, action: "remove_char", inst_id: btn.dataset.removeInst },
+          body: { player_id: reqPlayer, action: "remove_char", inst_id: btn.dataset.removeInst },
         });
+        if (isStalePlayerEpoch(reqEpoch, reqPlayer)) return;
         renderRlv2State(res.state);
         toast(`已移出干员 #${btn.dataset.removeInst}`, "ok");
       } catch (e) {
+        if (isStalePlayerEpoch(reqEpoch, reqPlayer)) return;
         toast(e.message, "err");
       }
     });
@@ -257,29 +323,34 @@ export function renderSquadTable(chars) {
 }
 
 export async function applyProperties(overrideBody) {
+  const reqEpoch = state.playerEpoch;
+  const reqPlayer = state.playerId;
   try {
-    const body = overrideBody || {
-      player_id: state.playerId,
-      gold: parseInt($("prop-gold").value, 10),
-      hope: parseInt($("prop-hope").value, 10),
-      hp_current: parseInt($("prop-hp-cur").value, 10),
-      hp_max: parseInt($("prop-hp-max").value, 10),
-      shield: parseInt($("prop-shield").value, 10),
-      capacity: parseInt($("prop-capacity").value, 10),
-      level: parseInt($("prop-level").value, 10),
-      exp: parseInt($("prop-exp").value, 10),
-      mode_grade: parseInt($("prop-grade").value, 10),
-    };
+    const body = overrideBody
+      ? { ...overrideBody }
+      : {
+          player_id: reqPlayer,
+          gold: parseInt($("prop-gold").value, 10),
+          hope: parseInt($("prop-hope").value, 10),
+          hp_current: parseInt($("prop-hp-cur").value, 10),
+          hp_max: parseInt($("prop-hp-max").value, 10),
+          shield: parseInt($("prop-shield").value, 10),
+          capacity: parseInt($("prop-capacity").value, 10),
+          level: parseInt($("prop-level").value, 10),
+          exp: parseInt($("prop-exp").value, 10),
+          mode_grade: parseInt($("prop-grade").value, 10),
+        };
     // Drop NaN fields
     Object.keys(body).forEach((k) => {
       if (typeof body[k] === "number" && Number.isNaN(body[k])) delete body[k];
     });
-    body.player_id = state.playerId;
+    body.player_id = reqPlayer;
     const updated = await api("/api/admin/rlv2/property", { method: "POST", body });
-    state.rlv2 = updated;
+    if (isStalePlayerEpoch(reqEpoch, reqPlayer)) return;
     renderRlv2State(updated);
     toast("肉鸽属性已更新", "ok");
   } catch (e) {
+    if (isStalePlayerEpoch(reqEpoch, reqPlayer)) return;
     toast(`修改失败: ${e.message}`, "err");
   }
 }
@@ -308,24 +379,30 @@ export async function applyModuleProperties() {
 }
 
 export async function maxAllSquad() {
+  const reqEpoch = state.playerEpoch;
+  const reqPlayer = state.playerId;
   try {
     const res = await api("/api/admin/rlv2/troop", {
       method: "POST",
-      body: { player_id: state.playerId, action: "max_all" },
+      body: { player_id: reqPlayer, action: "max_all" },
     });
+    if (isStalePlayerEpoch(reqEpoch, reqPlayer)) return;
     renderRlv2State(res.state);
     toast(`已升级 ${res.upgraded} 名干员至精二满级专三满模组`, "ok");
   } catch (e) {
+    if (isStalePlayerEpoch(reqEpoch, reqPlayer)) return;
     toast(e.message, "err");
   }
 }
 
 export async function grantTickets() {
+  const reqEpoch = state.playerEpoch;
+  const reqPlayer = state.playerId;
   try {
     const res = await api("/api/admin/rlv2/tickets", {
       method: "POST",
       body: {
-        player_id: state.playerId,
+        player_id: reqPlayer,
         action: "grant",
         profession: $("ticket-prof").value,
         count: parseInt($("ticket-count").value, 10) || 1,
@@ -334,22 +411,28 @@ export async function grantTickets() {
         push_pending: $("ticket-pending").checked,
       },
     });
+    if (isStalePlayerEpoch(reqEpoch, reqPlayer)) return;
     renderRlv2State(res.state);
     toast(`已发放 ${res.granted_ticket_ids.length} 张招募券 (${res.ticket_item_id})`, "ok");
   } catch (e) {
+    if (isStalePlayerEpoch(reqEpoch, reqPlayer)) return;
     toast(e.message, "err");
   }
 }
 
 export async function freeShopRefresh() {
+  const reqEpoch = state.playerEpoch;
+  const reqPlayer = state.playerId;
   try {
     const res = await api("/api/admin/rlv2/tickets", {
       method: "POST",
-      body: { player_id: state.playerId, action: "free_shop_refresh", discount: 0.0 },
+      body: { player_id: reqPlayer, action: "free_shop_refresh", discount: 0.0 },
     });
+    if (isStalePlayerEpoch(reqEpoch, reqPlayer)) return;
     renderRlv2State(res.state);
     toast(`商店已刷新（${res.goods_count} 件商品，0 锭特惠）`, "ok");
   } catch (e) {
+    if (isStalePlayerEpoch(reqEpoch, reqPlayer)) return;
     toast(e.message, "err");
   }
 }
@@ -371,7 +454,7 @@ export async function loadRlv2Endings(themeOverride) {
     grid.innerHTML = endings
       .map((ed) => {
         const eid = ed.ending_id || ed.id || "";
-        const triggers = ed.trigger_relics || ed.relic_ids || ed.relics || [];
+        const triggers = ed.recommended_relics || ed.trigger_relics || ed.relic_ids || ed.relics || [];
         const triggerChips = triggers
           .map((t) => {
             const label = typeof t === "string" ? t : (t.name || t.id || "");
@@ -395,16 +478,19 @@ export async function loadRlv2Endings(themeOverride) {
 
     grid.querySelectorAll("[data-lock-ending]").forEach((btn) => {
       btn.addEventListener("click", async () => {
+        const reqEpoch = state.playerEpoch;
+        const reqPlayer = state.playerId;
         try {
           const grantTriggers = Boolean($("ending-grant-triggers") && $("ending-grant-triggers").checked);
           const res = await api("/api/admin/rlv2/ending", {
             method: "POST",
             body: {
-              player_id: state.playerId,
+              player_id: reqPlayer,
               ending_id: btn.dataset.lockEnding,
               grant_trigger_relics: grantTriggers,
             },
           });
+          if (isStalePlayerEpoch(reqEpoch, reqPlayer)) return;
           if (res.state) {
             renderRlv2State(res.state);
           } else {
@@ -412,6 +498,7 @@ export async function loadRlv2Endings(themeOverride) {
           }
           toast(`已锁定结局: ${btn.dataset.lockEnding}`, "ok");
         } catch (e) {
+          if (isStalePlayerEpoch(reqEpoch, reqPlayer)) return;
           toast(`锁定结局失败: ${e.message}`, "err");
         }
       });
@@ -447,14 +534,18 @@ export async function loadPresets() {
 
     grid.querySelectorAll("[data-apply-preset]").forEach((btn) => {
       btn.addEventListener("click", async () => {
+        const reqEpoch = state.playerEpoch;
+        const reqPlayer = state.playerId;
         try {
           const res = await api("/api/admin/rlv2/relics", {
             method: "POST",
-            body: { player_id: state.playerId, action: "apply_preset", preset_id: btn.dataset.applyPreset },
+            body: { player_id: reqPlayer, action: "apply_preset", preset_id: btn.dataset.applyPreset },
           });
+          if (isStalePlayerEpoch(reqEpoch, reqPlayer)) return;
           renderRlv2State(res.state);
           toast(`套装已装备，新增 ${res.added.length} 件藏品`, "ok");
         } catch (e) {
+          if (isStalePlayerEpoch(reqEpoch, reqPlayer)) return;
           toast(e.message, "err");
         }
       });
@@ -506,11 +597,14 @@ export async function loadCustomPresets() {
 
     grid.querySelectorAll("[data-apply-custom-preset]").forEach((btn) => {
       btn.addEventListener("click", async () => {
+        const reqEpoch = state.playerEpoch;
+        const reqPlayer = state.playerId;
         try {
           const res = await api(
             `/api/admin/rlv2/custom-presets/${encodeURIComponent(btn.dataset.applyCustomPreset)}/apply`,
-            { method: "POST", body: { player_id: state.playerId } }
+            { method: "POST", body: { player_id: reqPlayer } }
           );
+          if (isStalePlayerEpoch(reqEpoch, reqPlayer)) return;
           if (res.state) {
             renderRlv2State(res.state);
           } else {
@@ -519,6 +613,7 @@ export async function loadCustomPresets() {
           const addedLen = Array.isArray(res.added) ? res.added.length : null;
           toast(addedLen !== null ? `已应用自定义预设，新增 ${addedLen} 件藏品` : "已应用自定义预设", "ok");
         } catch (e) {
+          if (isStalePlayerEpoch(reqEpoch, reqPlayer)) return;
           toast(`应用预设失败: ${e.message}`, "err");
         }
       });
@@ -591,8 +686,20 @@ export async function searchCatalog() {
       return;
     }
     list.innerHTML = data.items
-      .map(
-        (it) => `
+      .map((it) => {
+        const itemType = String(it.type || "").toUpperCase();
+        const isRelic = itemType === "RELIC" || (!itemType && kind === "relic");
+        const isRecruitTicket =
+          itemType === "RECRUIT_TICKET" || (!itemType && (kind === "ticket" || kind === "tickets"));
+        let actionBtn;
+        if (isRelic) {
+          actionBtn = `<button class="btn btn-cyan btn-sm" data-add-item="${esc(it.id)}" data-add-kind="relic">+ 添加</button>`;
+        } else if (isRecruitTicket) {
+          actionBtn = `<button class="btn btn-amber btn-sm" data-add-item="${esc(it.id)}" data-add-kind="ticket">+ 发放招募券</button>`;
+        } else {
+          actionBtn = `<button class="btn btn-ghost btn-sm" disabled title="类型 ${esc(itemType || kind)} 暂不支持直接注入">暂不支持</button>`;
+        }
+        return `
       <div class="item-row">
         <div class="item-row-main">
           <div class="item-title">
@@ -602,21 +709,44 @@ export async function searchCatalog() {
           </div>
           <div class="item-sub">${esc(it.usage || it.desc || "")}</div>
         </div>
-        <button class="btn btn-cyan btn-sm" data-add-relic="${esc(it.id)}">+ 添加</button>
-      </div>`
-      )
+        ${actionBtn}
+      </div>`;
+      })
       .join("");
 
-    list.querySelectorAll("[data-add-relic]").forEach((btn) => {
+    list.querySelectorAll("[data-add-item]").forEach((btn) => {
       btn.addEventListener("click", async () => {
+        const reqEpoch = state.playerEpoch;
+        const reqPlayer = state.playerId;
+        const itemId = btn.dataset.addItem;
+        const addKind = btn.dataset.addKind;
         try {
-          const res = await api("/api/admin/rlv2/relics", {
-            method: "POST",
-            body: { player_id: state.playerId, action: "add", relic_id: btn.dataset.addRelic, count: 1 },
-          });
-          renderRlv2State(res.state);
-          toast(`已添加藏品 ${btn.dataset.addRelic}`, "ok");
+          if (addKind === "ticket") {
+            const res = await api("/api/admin/rlv2/tickets", {
+              method: "POST",
+              body: {
+                player_id: reqPlayer,
+                action: "grant",
+                ticket_id: itemId,
+                count: 1,
+                free: true,
+                push_pending: true,
+              },
+            });
+            if (isStalePlayerEpoch(reqEpoch, reqPlayer)) return;
+            renderRlv2State(res.state);
+            toast(`已发放招募券 ${res.ticket_item_id || itemId}`, "ok");
+          } else {
+            const res = await api("/api/admin/rlv2/relics", {
+              method: "POST",
+              body: { player_id: reqPlayer, action: "add", relic_id: itemId, count: 1 },
+            });
+            if (isStalePlayerEpoch(reqEpoch, reqPlayer)) return;
+            renderRlv2State(res.state);
+            toast(`已添加藏品 ${itemId}`, "ok");
+          }
         } catch (e) {
+          if (isStalePlayerEpoch(reqEpoch, reqPlayer)) return;
           toast(e.message, "err");
         }
       });
@@ -646,7 +776,7 @@ export function renderOwnedRelics(relics) {
         <div class="item-sub">${esc(r.usage || r.id)}</div>
       </div>
       <div class="inline-group">
-        <button class="btn btn-ghost btn-sm" data-layer-relic="${esc(r.id)}" data-cur-layer="${r.layer}">设层数</button>
+        <button class="btn btn-ghost btn-sm" data-layer-relic="${esc(r.index || r.id)}" data-cur-layer="${r.layer}">设层数</button>
         <button class="btn btn-rose btn-sm" data-del-relic="${esc(r.index)}">移除</button>
       </div>
     </div>`
@@ -655,14 +785,18 @@ export function renderOwnedRelics(relics) {
 
   list.querySelectorAll("[data-del-relic]").forEach((btn) => {
     btn.addEventListener("click", async () => {
+      const reqEpoch = state.playerEpoch;
+      const reqPlayer = state.playerId;
       try {
         const res = await api("/api/admin/rlv2/relics", {
           method: "POST",
-          body: { player_id: state.playerId, action: "remove", relic_id: btn.dataset.delRelic },
+          body: { player_id: reqPlayer, action: "remove", relic_id: btn.dataset.delRelic },
         });
+        if (isStalePlayerEpoch(reqEpoch, reqPlayer)) return;
         renderRlv2State(res.state);
         toast(`已移除藏品 ${btn.dataset.delRelic}`, "ok");
       } catch (e) {
+        if (isStalePlayerEpoch(reqEpoch, reqPlayer)) return;
         toast(e.message, "err");
       }
     });
@@ -674,14 +808,18 @@ export function renderOwnedRelics(relics) {
       if (!raw) return;
       const layer = parseInt(raw, 10);
       if (Number.isNaN(layer) || layer < 1) return;
+      const reqEpoch = state.playerEpoch;
+      const reqPlayer = state.playerId;
       try {
         const res = await api("/api/admin/rlv2/relics", {
           method: "POST",
-          body: { player_id: state.playerId, action: "set_layer", relic_id: btn.dataset.layerRelic, layer },
+          body: { player_id: reqPlayer, action: "set_layer", relic_id: btn.dataset.layerRelic, layer },
         });
+        if (isStalePlayerEpoch(reqEpoch, reqPlayer)) return;
         renderRlv2State(res.state);
         toast(`已设置藏品层数为 ${layer}`, "ok");
       } catch (e) {
+        if (isStalePlayerEpoch(reqEpoch, reqPlayer)) return;
         toast(e.message, "err");
       }
     });
@@ -692,8 +830,11 @@ export function renderOwnedRelics(relics) {
 // SL Snapshots
 // -------------------------------------------------------------------------
 export async function loadSnapshots() {
+  const reqEpoch = state.playerEpoch;
+  const reqPlayer = state.playerId;
   try {
-    const data = await api(`/api/admin/rlv2/snapshots${qp({ player_id: state.playerId })}`);
+    const data = await api(`/api/admin/rlv2/snapshots${qp({ player_id: reqPlayer })}`);
+    if (isStalePlayerEpoch(reqEpoch, reqPlayer)) return;
     const list = $("snap-list");
     const snaps = data.snapshots || [];
     if (!snaps.length) {
@@ -729,14 +870,18 @@ export async function loadSnapshots() {
 
     list.querySelectorAll("[data-restore-snap]").forEach((btn) => {
       btn.addEventListener("click", async () => {
+        const restoreEpoch = state.playerEpoch;
+        const restorePlayer = state.playerId;
         try {
           const res = await api(
             `/api/admin/rlv2/snapshots/${encodeURIComponent(btn.dataset.restoreSnap)}/restore`,
-            { method: "POST", body: { player_id: state.playerId } }
+            { method: "POST", body: { player_id: restorePlayer } }
           );
+          if (isStalePlayerEpoch(restoreEpoch, restorePlayer)) return;
           renderRlv2State(res.state);
           toast(`已恢复快照: ${res.restored.name}`, "ok");
         } catch (e) {
+          if (isStalePlayerEpoch(restoreEpoch, restorePlayer)) return;
           toast(`恢复失败: ${e.message}`, "err");
         }
       });
@@ -744,19 +889,24 @@ export async function loadSnapshots() {
 
     list.querySelectorAll("[data-delete-snap]").forEach((btn) => {
       btn.addEventListener("click", async () => {
+        const delEpoch = state.playerEpoch;
+        const delPlayer = state.playerId;
         try {
           await api(
-            `/api/admin/rlv2/snapshots/${encodeURIComponent(btn.dataset.deleteSnap)}${qp({ player_id: state.playerId })}`,
+            `/api/admin/rlv2/snapshots/${encodeURIComponent(btn.dataset.deleteSnap)}${qp({ player_id: delPlayer })}`,
             { method: "DELETE" }
           );
+          if (isStalePlayerEpoch(delEpoch, delPlayer)) return;
           toast("快照已删除", "ok");
           loadSnapshots();
         } catch (e) {
+          if (isStalePlayerEpoch(delEpoch, delPlayer)) return;
           toast(`删除失败: ${e.message}`, "err");
         }
       });
     });
   } catch (e) {
+    if (isStalePlayerEpoch(reqEpoch, reqPlayer)) return;
     toast(`加载快照失败: ${e.message}`, "err");
   }
 }

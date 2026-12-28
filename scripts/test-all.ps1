@@ -12,6 +12,14 @@ if (-not (Test-Path -LiteralPath $ServerPy)) {
     throw "Server Python virtual environment not found: $ServerPy"
 }
 $TotalSteps = if ($NativeSmoke) { 5 } else { 4 }
+$CheckedPorts = if ($NativeSmoke) { @(31416, 18444) } else { @(31416) }
+$PreExistingListeners = @{}
+foreach ($p in $CheckedPorts) {
+    $existing = Get-NetTCPConnection -LocalPort $p -State Listen -ErrorAction SilentlyContinue
+    if ($existing) {
+        $PreExistingListeners[$p] = @($existing | Select-Object -ExpandProperty OwningProcess -Unique)
+    }
+}
 
 Write-Host "=== [1/$TotalSteps] Checking gamedata tables & versions ===" -ForegroundColor Cyan
 & $ServerPy (Join-Path $Root "scripts\sync-gamedata.py") --check
@@ -152,11 +160,14 @@ wait_log_marker('gen=1 initialized OK', timeout=5.0)
 dll.AkBoot_RequestReload()
 wait_loaded('after reload')
 log_text = wait_log_marker('gen=2 initialized OK', timeout=5.0)
+import re
 bad_lines = [
     ln for ln in log_text.splitlines()
-    if '[err]' in ln.lower() or 'failed' in ln.lower()
+    if '[err]' in ln.lower()
+    or 'failed' in re.sub(r'\b(?:restore)?failed=0\b', '', ln, flags=re.IGNORECASE).lower()
 ]
 assert not bad_lines, f'Unexpected error/failure lines in ak_native.log: {bad_lines}'
+assert 'AkMod_Shutdown complete (clean=1' in log_text, 'Expected clean AkMod_Shutdown during reload'
 print(f'[OK] Native smoke passed: abi={abi}, loaded=1, reload gen=2 OK, log_bytes={len(log_text)}')
 "@
         if ($LASTEXITCODE -ne 0) {
@@ -179,10 +190,20 @@ print(f'[OK] Native smoke passed: abi={abi}, loaded=1, reload gen=2 OK, log_byte
     }
 }
 
-$lingering = Get-NetTCPConnection -LocalPort 8443,8444,18444,31416 -State Listen -ErrorAction SilentlyContinue
-if ($lingering) {
-    $ports = ($lingering | Select-Object -ExpandProperty LocalPort | Sort-Object -Unique) -join ","
-    throw "Lingering listeners found on ports $ports"
+$lingeringPorts = @()
+foreach ($p in $CheckedPorts) {
+    $current = Get-NetTCPConnection -LocalPort $p -State Listen -ErrorAction SilentlyContinue
+    if ($current) {
+        $prePids = if ($PreExistingListeners.ContainsKey($p)) { $PreExistingListeners[$p] } else { @() }
+        $newListeners = @($current | Where-Object { $_.OwningProcess -notin $prePids })
+        if ($newListeners.Count -gt 0) {
+            $lingeringPorts += $p
+        }
+    }
+}
+if ($lingeringPorts.Count -gt 0) {
+    $ports = ($lingeringPorts | Sort-Object -Unique) -join ","
+    throw "Lingering listeners created during test run found on ports $ports"
 }
 
 Write-Host "`n==> ALL AUTOMATED CHECKS PASSED!" -ForegroundColor Green

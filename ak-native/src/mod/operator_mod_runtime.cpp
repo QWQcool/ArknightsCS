@@ -79,6 +79,7 @@ MethodInfo  *g_miAttrOverwriteRaw    = nullptr;
 MethodInfo  *g_miAttrMarkDirty       = nullptr;
 
 // Optional cached Deck.Card -> characterId reflection handles
+std::mutex        g_cardProbeMu;
 std::atomic<bool> g_cardLookupProbed{false};
 MethodInfo       *g_miCardGetCharId  = nullptr;
 MethodInfo       *g_miCardGetData    = nullptr;
@@ -520,44 +521,54 @@ bool WriteAttrValue(Il2CppObject *attrs, int32_t attrType, double newVal)
 
 void ProbeCardCharIdReflection(Il2CppObject *card)
 {
-    if (g_cardLookupProbed.exchange(true, std::memory_order_acq_rel) || !card)
+    if (!card || g_cardLookupProbed.load(std::memory_order_acquire))
         return;
+
+    std::lock_guard<std::mutex> lk(g_cardProbeMu);
+    if (g_cardLookupProbed.load(std::memory_order_relaxed))
+        return;
+
     Il2CppApi &api = ir::Api();
-    if (!api.il2cpp_object_get_class) return;
-
-    Il2CppClass *cardCls = api.il2cpp_object_get_class(card);
-    if (!cardCls) return;
-
-    g_miCardGetCharId = FindConcreteMethod(cardCls, "get_characterId", 0);
-    if (!g_miCardGetCharId)
-        g_miCardGetCharId = FindConcreteMethod(cardCls, "get_charId", 0);
-    if (g_miCardGetCharId)
-        return;
-
-    g_miCardGetData = FindConcreteMethod(cardCls, "get_data", 0);
-    if (!g_miCardGetData)
-        g_miCardGetData = FindConcreteMethod(cardCls, "get_cardData", 0);
-    if (g_miCardGetData && api.il2cpp_method_get_return_type && api.il2cpp_class_from_type)
+    if (api.il2cpp_object_get_class)
     {
-        if (Il2CppType *rt = api.il2cpp_method_get_return_type(g_miCardGetData))
+        if (Il2CppClass *cardCls = api.il2cpp_object_get_class(card))
         {
-            if (Il2CppClass *dataCls = api.il2cpp_class_from_type(rt))
+            g_miCardGetCharId = FindConcreteMethod(cardCls, "get_characterId", 0);
+            if (!g_miCardGetCharId)
+                g_miCardGetCharId = FindConcreteMethod(cardCls, "get_charId", 0);
+
+            if (!g_miCardGetCharId)
             {
-                g_clsCardData = dataCls;
-                g_miCardDataGetId = FindConcreteMethod(dataCls, "get_charId", 0);
-                if (!g_miCardDataGetId)
-                    g_miCardDataGetId = FindConcreteMethod(dataCls, "get_characterId", 0);
-                if (!g_miCardDataGetId)
+                g_miCardGetData = FindConcreteMethod(cardCls, "get_data", 0);
+                if (!g_miCardGetData)
+                    g_miCardGetData = FindConcreteMethod(cardCls, "get_cardData", 0);
+                if (g_miCardGetData && api.il2cpp_method_get_return_type && api.il2cpp_class_from_type)
                 {
-                    FieldInfo *fi = ir::ClassField(dataCls, "charId");
-                    if (!fi)
-                        fi = ir::ClassField(dataCls, "characterId");
-                    if (fi && IsInstanceStringField(fi))
-                        g_fiCardDataCharId = fi;
+                    if (Il2CppType *rt = api.il2cpp_method_get_return_type(g_miCardGetData))
+                    {
+                        if (Il2CppClass *dataCls = api.il2cpp_class_from_type(rt))
+                        {
+                            g_clsCardData = dataCls;
+                            g_miCardDataGetId = FindConcreteMethod(dataCls, "get_charId", 0);
+                            if (!g_miCardDataGetId)
+                                g_miCardDataGetId = FindConcreteMethod(dataCls, "get_characterId", 0);
+                            if (!g_miCardDataGetId)
+                            {
+                                FieldInfo *fi = ir::ClassField(dataCls, "charId");
+                                if (!fi)
+                                    fi = ir::ClassField(dataCls, "characterId");
+                                if (fi && IsInstanceStringField(fi))
+                                    g_fiCardDataCharId = fi;
+                            }
+                        }
+                    }
                 }
             }
         }
     }
+
+    // Publish probed flag with release semantics strictly AFTER all reflection pointers are populated.
+    g_cardLookupProbed.store(true, std::memory_order_release);
 
     if (!g_miCardGetCharId && !g_miCardDataGetId && !g_fiCardDataCharId &&
         !g_loggedCardMiss.exchange(true))
@@ -727,13 +738,16 @@ void OnIl2CppReady(int64_t fpOneRaw)
         g_setHpArgKind = DetectNumKind(api.il2cpp_method_get_param(g_miEntSetHpDirectly, 0));
 
     g_attrs = ResolveAttributeTypes();
-    g_cardLookupProbed.store(false, std::memory_order_release);
-    g_loggedCardMiss.store(false, std::memory_order_release);
-    g_miCardGetCharId  = nullptr;
-    g_miCardGetData    = nullptr;
-    g_miCardDataGetId  = nullptr;
-    g_clsCardData      = nullptr;
-    g_fiCardDataCharId = nullptr;
+    {
+        std::lock_guard<std::mutex> clk(g_cardProbeMu);
+        g_cardLookupProbed.store(false, std::memory_order_release);
+        g_loggedCardMiss.store(false, std::memory_order_release);
+        g_miCardGetCharId  = nullptr;
+        g_miCardGetData    = nullptr;
+        g_miCardDataGetId  = nullptr;
+        g_clsCardData      = nullptr;
+        g_fiCardDataCharId = nullptr;
+    }
 
     bool ready = (g_clsCharacter && g_miCharGetId && g_miEntGetAttributes &&
                   miRead && g_miAttrOverwriteRaw &&
@@ -759,9 +773,9 @@ void OnIl2CppReady(int64_t fpOneRaw)
 
 void OnUnitBorn(Il2CppObject *unit)
 {
-    if (g_activeCount.load(std::memory_order_relaxed) == 0 || !unit)
+    if (g_activeCount.load(std::memory_order_acquire) == 0 || !unit)
         return;
-    if (!g_il2cppReady.load(std::memory_order_relaxed))
+    if (!g_il2cppReady.load(std::memory_order_acquire))
         return;
     if (!IsInstanceOf(unit, g_clsCharacter))
         return;
@@ -916,7 +930,9 @@ void OnUnitBorn(Il2CppObject *unit)
 
 int32_t AdjustCardCost(Il2CppObject *card, int32_t origCost)
 {
-    if (g_activeCount.load(std::memory_order_relaxed) == 0 || !card)
+    if (g_activeCount.load(std::memory_order_acquire) == 0 || !card)
+        return origCost;
+    if (!g_il2cppReady.load(std::memory_order_acquire))
         return origCost;
     std::string charId = TryGetCardCharId(card);
     OperatorModRule rule;
@@ -927,7 +943,9 @@ int32_t AdjustCardCost(Il2CppObject *card, int32_t origCost)
 
 int64_t AdjustCardRespawnFp(Il2CppObject *card, int64_t origFp)
 {
-    if (g_activeCount.load(std::memory_order_relaxed) == 0 || !card || origFp <= 0)
+    if (g_activeCount.load(std::memory_order_acquire) == 0 || !card || origFp <= 0)
+        return origFp;
+    if (!g_il2cppReady.load(std::memory_order_acquire))
         return origFp;
     std::string charId = TryGetCardCharId(card);
     OperatorModRule rule;
@@ -957,8 +975,16 @@ void Shutdown()
     g_il2cppReady.store(false, std::memory_order_release);
     g_activeCount.store(0, std::memory_order_release);
     g_injectedUnitCount.store(0, std::memory_order_release);
-    g_cardLookupProbed.store(false, std::memory_order_release);
-    g_loggedCardMiss.store(false, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> clk(g_cardProbeMu);
+        g_cardLookupProbed.store(false, std::memory_order_release);
+        g_loggedCardMiss.store(false, std::memory_order_release);
+        g_miCardGetCharId    = nullptr;
+        g_miCardGetData      = nullptr;
+        g_miCardDataGetId    = nullptr;
+        g_clsCardData        = nullptr;
+        g_fiCardDataCharId   = nullptr;
+    }
 
     g_clsCharacter       = nullptr;
     g_miCharGetId        = nullptr;
@@ -973,11 +999,6 @@ void Shutdown()
     g_miAttrGetValue     = nullptr;
     g_miAttrOverwriteRaw = nullptr;
     g_miAttrMarkDirty    = nullptr;
-    g_miCardGetCharId    = nullptr;
-    g_miCardGetData      = nullptr;
-    g_miCardDataGetId    = nullptr;
-    g_clsCardData        = nullptr;
-    g_fiCardDataCharId   = nullptr;
     g_entIdKind          = EntityIdKind::None;
     g_attrReadKind       = NumKind::Unknown;
     g_attrWriteValKind   = NumKind::Unknown;

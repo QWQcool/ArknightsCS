@@ -638,3 +638,242 @@ def test_subprocess_blocks_heavy_3p_deps(tmp_path):
     )
     assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
     assert "NO_HEAVY_DEPS_OK" in proc.stdout
+
+
+def test_bundle_sha256_canonicalizes_integer_floats():
+    """S-P1-11: Python 1.0/-1.0/-0.0 and browser JSON 1/-1/0 must hash identically."""
+    py_payload = {
+        "roguelike_packs": [],
+        "story_packs": [],
+        "custom_chars": [],
+        "custom_levels": [
+            {
+                "id": "lv_hash_test",
+                "options": {"cost_increase_time": 1.0, "init_dp": 10.0, "offset": -1.0, "zero": -0.0},
+                "spawns": [{"hp_ratio": 1.0, "atk_ratio": 1.5}],
+            }
+        ],
+    }
+    js_payload = {
+        "roguelike_packs": [],
+        "story_packs": [],
+        "custom_chars": [],
+        "custom_levels": [
+            {
+                "id": "lv_hash_test",
+                "options": {"cost_increase_time": 1, "init_dp": 10, "offset": -1, "zero": 0},
+                "spawns": [{"hp_ratio": 1, "atk_ratio": 1.5}],
+            }
+        ],
+    }
+    assert sb_mod.compute_bundle_sha256(py_payload) == sb_mod.compute_bundle_sha256(js_payload)
+    with pytest.raises(ValueError):
+        sb_mod.compute_bundle_sha256({"bad": float("inf")})
+
+
+def test_bundle_selective_export_omits_unselected_and_skips_on_overwrite(tmp_path, monkeypatch):
+    """S-P2-18: Unselected sections are omitted from export payload and skipped on overwrite import."""
+    monkeypatch.setattr(sr_mod, "STUDIO_PACKS_DIR", tmp_path / "packs")
+    monkeypatch.setattr(sr_mod, "TECH_TREE_PATH", tmp_path / "tech_tree.json")
+    monkeypatch.setattr(sr_mod, "STUDIO_RULES_PATH", tmp_path / "runtime_rules.json")
+    monkeypatch.setattr(ss_mod, "STUDIO_STORIES_DIR", tmp_path / "stories")
+    monkeypatch.setattr(ss_mod, "STORY_STATE_PATH", tmp_path / "story_state.json")
+    monkeypatch.setattr(sc_mod, "STUDIO_CHARS_DIR", tmp_path / "chars")
+    monkeypatch.setattr(sl_mod, "STUDIO_LEVELS_DIR", tmp_path / "levels")
+    monkeypatch.setattr(sb_mod, "OPERATOR_MODS_PATH", tmp_path / "operator_mods.json")
+
+    sr_mod.update_tech_tree(enabled_ids=["eco_start_gold_30", "cmb_start_shield_10"])
+    sr_mod.update_studio_rules({"endless_mode": True, "custom_seed": "keep_me"})
+
+    bundle = sb_mod.export_studio_bundle(
+        name="Selective Export",
+        include_builtin=False,
+        include_mods=False,
+        include_tech=False,
+        include_rules=False,
+    )
+    payload = bundle["payload"]
+    assert "operator_mods" not in payload
+    assert "tech_tree_enabled_ids" not in payload
+    assert "runtime_rules" not in payload
+    assert sb_mod.validate_studio_bundle(bundle)["ok"] is True
+
+    # Overwrite import MUST NOT clear existing tech tree or runtime rules when sections were omitted
+    imp = sb_mod.import_studio_bundle(bundle, mode="overwrite", trigger_reload=False)
+    assert imp["ok"] is True
+    assert imp["imported"]["tech_tree_updated"] is False
+    assert imp["imported"]["runtime_rules_updated"] is False
+    assert sr_mod._load_enabled_tech_ids() == {"eco_start_gold_30", "cmb_start_shield_10"}
+    assert sr_mod.get_studio_rules()["endless_mode"] is True
+    assert sr_mod.get_studio_rules()["custom_seed"] == "keep_me"
+
+
+def test_bundle_import_cross_file_rollback_on_failure(tmp_path, monkeypatch):
+    """S-P1-12: Failure mid-import restores overwritten files and unlinks newly created files."""
+    monkeypatch.setattr(sr_mod, "STUDIO_PACKS_DIR", tmp_path / "packs")
+    monkeypatch.setattr(sr_mod, "TECH_TREE_PATH", tmp_path / "tech_tree.json")
+    monkeypatch.setattr(sr_mod, "STUDIO_RULES_PATH", tmp_path / "runtime_rules.json")
+    monkeypatch.setattr(ss_mod, "STUDIO_STORIES_DIR", tmp_path / "stories")
+    monkeypatch.setattr(ss_mod, "STORY_STATE_PATH", tmp_path / "story_state.json")
+    monkeypatch.setattr(sc_mod, "STUDIO_CHARS_DIR", tmp_path / "chars")
+    monkeypatch.setattr(sl_mod, "STUDIO_LEVELS_DIR", tmp_path / "levels")
+    monkeypatch.setattr(sb_mod, "OPERATOR_MODS_PATH", tmp_path / "operator_mods.json")
+
+    orig_pack = sr_mod.save_pack(
+        {
+            "id": "rb_pack",
+            "name": "Original Pack V1",
+            "theme": "rogue_5",
+            "zones": [
+                {
+                    "zone_index": 1,
+                    "name": "Z1",
+                    "nodes": [{"x": 0, "y": 0, "type": "SHOP", "next": [], "zone_end": True}],
+                }
+            ],
+        }
+    )
+    updated_pack = copy.deepcopy(orig_pack)
+    updated_pack["name"] = "Overwritten Pack V2"
+
+    new_pack = copy.deepcopy(orig_pack)
+    new_pack["id"] = "rb_pack_new"
+    new_pack["name"] = "Brand New Pack"
+
+    new_story = {
+        "schema": "akstory/v1",
+        "id": "rb_story_fail",
+        "name": "Story That Fails Write",
+        "theme": "rogue_5",
+        "scenes": [
+            {
+                "scene_id": "s0",
+                "title": "t",
+                "body": "b",
+                "choices": [{"choice_id": "c0", "label": "ok"}],
+            }
+        ],
+    }
+
+    payload = {
+        "roguelike_packs": [updated_pack, new_pack],
+        "story_packs": [new_story],
+        "custom_chars": [],
+        "custom_levels": [],
+    }
+    bundle = {
+        "schema": "akbundle/v1",
+        "name": "Rollback Test",
+        "exported_at": 1700000000,
+        "sha256": sb_mod.compute_bundle_sha256(payload),
+        "payload": payload,
+    }
+
+    def _boom_save_story(_story):
+        raise OSError("Simulated disk full during story write")
+
+    monkeypatch.setattr(ss_mod, "save_story", _boom_save_story)
+
+    with pytest.raises(OSError, match="Simulated disk full"):
+        sb_mod.import_studio_bundle(bundle, mode="overwrite", trigger_reload=False)
+
+    # Pre-existing pack must be rolled back to V1, and newly created pack must be removed
+    assert sr_mod.get_pack("rb_pack")["name"] == "Original Pack V1"
+    assert not sr_mod._pack_file("rb_pack_new").exists()
+    assert not ss_mod._story_file("rb_story_fail").exists()
+
+
+def test_battle_reports_reject_non_finite_overflow(tmp_path, monkeypatch):
+    """S-P2-6: Overflowing derived totals/DPS must raise ValueError instead of writing Infinity."""
+    from openbachelors.admin import battle_reports as br_mod
+
+    monkeypatch.setattr(br_mod, "BATTLE_REPORTS_DIR", tmp_path / "battle_reports")
+
+    # Two 1e308 entries overflow total_damage -> Infinity
+    with pytest.raises(ValueError, match="Non-finite"):
+        br_mod.save_battle_report(
+            {
+                "stage_id": "main_01-07",
+                "duration_sec": 10.0,
+                "operators": [
+                    {"char_id": "char_002_amiya", "phys_dmg": 1e308},
+                    {"char_id": "char_103_angel", "phys_dmg": 1e308},
+                ],
+            }
+        )
+
+    # 1e308 / 0.1 overflows dps -> Infinity
+    with pytest.raises(ValueError, match="Non-finite"):
+        br_mod.save_battle_report(
+            {
+                "stage_id": "main_01-07",
+                "duration_sec": 0.0,
+                "operators": [{"char_id": "char_002_amiya", "phys_dmg": 1e308}],
+            }
+        )
+
+    assert list((tmp_path / "battle_reports").glob("*.json")) == []
+
+
+def test_subprocess_offline_export_bundle_and_summary_without_res_excel(tmp_path):
+    """S-P2-23: Real export_studio_bundle & get_studio_summary work without res/excel or heavy 3P deps."""
+    conf_dir = tmp_path / "conf"
+    conf_dir.mkdir(parents=True, exist_ok=True)
+    (conf_dir / "config.json").write_text('{"debug": false}', encoding="utf-8")
+
+    repo_src = str((Path(__file__).resolve().parents[1] / "src").resolve())
+    env = dict(os.environ)
+    env["PYTHONPATH"] = repo_src
+    env["PROD_FLAG"] = "1"
+    code = (
+        "import sys\n"
+        "from pathlib import Path\n"
+        "BLOCKED = ('pathvalidate', 'Crypto', 'aiofiles', 'httpx', 'fastapi', 'pydantic', 'psycopg')\n"
+        "class _Blocker:\n"
+        "    def find_spec(self, fullname, path, target=None):\n"
+        "        if fullname.split('.')[0] in BLOCKED:\n"
+        "            raise ImportError(f'Blocked heavy 3P dep: {fullname}')\n"
+        "        return None\n"
+        "sys.meta_path.insert(0, _Blocker())\n"
+        "from openbachelors.util import save_lock\n"
+        "from openbachelors.admin import studio_roguelike, studio_stories, studio_chars, studio_levels, studio_bundle, battle_reports\n"
+        "base = Path.cwd() / 'studio_offline'\n"
+        "studio_roguelike.STUDIO_PACKS_DIR = base / 'packs'\n"
+        "studio_roguelike.TECH_TREE_PATH = base / 'tech.json'\n"
+        "studio_roguelike.STUDIO_RULES_PATH = base / 'rules.json'\n"
+        "studio_stories.STUDIO_STORIES_DIR = base / 'stories'\n"
+        "studio_stories.STORY_STATE_PATH = base / 'story_state.json'\n"
+        "studio_chars.STUDIO_CHARS_DIR = base / 'chars'\n"
+        "studio_levels.STUDIO_LEVELS_DIR = base / 'levels'\n"
+        "studio_levels.LEVEL_RUNTIME_PATH = base / 'level_runtime.json'\n"
+        "studio_bundle.OPERATOR_MODS_PATH = base / 'operator_mods.json'\n"
+        "battle_reports.BATTLE_REPORTS_DIR = base / 'reports'\n"
+        "studio_roguelike.save_pack({\n"
+        "    'id': 'offline_custom_pack',\n"
+        "    'name': 'Offline Pack',\n"
+        "    'theme': 'rogue_5',\n"
+        "    'zones': [{'zone_index': 1, 'name': 'Z1', 'nodes': [{'x': 0, 'y': 0, 'type': 'SHOP', 'next': [], 'zone_end': True}]}],\n"
+        "})\n"
+        "b_user = studio_bundle.export_studio_bundle(name='OfflineUser', include_builtin=False)\n"
+        "assert b_user['schema'] == 'akbundle/v1'\n"
+        "assert [p['id'] for p in b_user['payload']['roguelike_packs']] == ['offline_custom_pack']\n"
+        "assert studio_bundle.validate_studio_bundle(b_user)['ok'] is True\n"
+        "b_all = studio_bundle.export_studio_bundle(name='OfflineAll', include_builtin=True)\n"
+        "assert studio_bundle.validate_studio_bundle(b_all)['ok'] is True\n"
+        "summary = studio_bundle.get_studio_summary()\n"
+        "assert summary['ok'] is True and summary['packs_count'] == 1\n"
+        "with save_lock.player_save_lock('offline_u1', lock_dir=base / 'locks'):\n"
+        "    with save_lock.player_save_lock('offline_u1', lock_dir=base / 'locks'):\n"
+        "        pass\n"
+        "print('OFFLINE_EXPORT_SUMMARY_OK')\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=str(tmp_path),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    assert "OFFLINE_EXPORT_SUMMARY_OK" in proc.stdout

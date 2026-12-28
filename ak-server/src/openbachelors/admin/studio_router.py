@@ -14,7 +14,7 @@ from .battle_reports import (
     list_battle_reports,
     save_battle_report,
 )
-from .rlv2_gm import load_player_data
+from .rlv2_gm import load_player_data, locked_player_data
 from .studio_bundle import (
     export_studio_bundle,
     get_studio_runtime_payload,
@@ -314,22 +314,22 @@ async def studio_delete_pack(pack_id: str):
 
 @router.post("/studio/packs/{pack_id}/apply")
 async def studio_apply_pack(pack_id: str, req: StudioPackApplyReq):
-    pid, pd = await load_player_data(req.player_id)
-    try:
-        pack, zone_count, node_count = apply_pack_to_player_data(pd, pack_id)
-        await pd.save()
-        return {
-            "ok": True,
-            "player_id": pid,
-            "pack_id": pack["id"],
-            "zone_count": zone_count,
-            "node_count": node_count,
-            "pack": pack,
-        }
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    except KeyError as e:
-        raise HTTPException(status_code=404, detail=str(e))
+    async with locked_player_data(req.player_id) as (pid, pd):
+        try:
+            pack, zone_count, node_count = apply_pack_to_player_data(pd, pack_id)
+            await pd.save()
+            return {
+                "ok": True,
+                "player_id": pid,
+                "pack_id": pack["id"],
+                "zone_count": zone_count,
+                "node_count": node_count,
+                "pack": pack,
+            }
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        except KeyError as e:
+            raise HTTPException(status_code=404, detail=str(e))
 
 
 @router.get("/studio/tech-tree")
@@ -488,24 +488,29 @@ async def studio_apply_char(
     req: StudioCharApplyReq | None = None,
 ):
     body = req or StudioCharApplyReq()
-    pid = None
-    pd = None
-    if body.inject_box or body.inject_rlv2:
-        pid, pd = await load_player_data(body.player_id)
     try:
-        result = apply_custom_char(
+        if body.inject_box or body.inject_rlv2:
+            async with locked_player_data(body.player_id) as (pid, pd):
+                result = apply_custom_char(
+                    profile_id,
+                    player_data=pd,
+                    sync_mods=body.sync_mods,
+                    bind_illust=body.bind_illust,
+                    inject_box=body.inject_box,
+                    inject_rlv2=body.inject_rlv2,
+                )
+                if result.get("box_injected") or result.get("rlv2_injected"):
+                    await pd.save()
+                result["player_id"] = pid
+                return result
+        return apply_custom_char(
             profile_id,
-            player_data=pd,
+            player_data=None,
             sync_mods=body.sync_mods,
             bind_illust=body.bind_illust,
-            inject_box=body.inject_box,
-            inject_rlv2=body.inject_rlv2,
+            inject_box=False,
+            inject_rlv2=False,
         )
-        if pd is not None and (result.get("box_injected") or result.get("rlv2_injected")):
-            await pd.save()
-        if pid is not None:
-            result["player_id"] = pid
-        return result
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except KeyError as e:

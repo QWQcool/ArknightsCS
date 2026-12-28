@@ -204,6 +204,45 @@ function Test-DllContainsAscii([string]$FilePath, [string]$Needle) {
     return $text.Contains($Needle)
 }
 
+function Test-ValidPe64Dll([string]$FilePath) {
+    if (-not (Test-Path -LiteralPath $FilePath -PathType Leaf)) {
+        return $false
+    }
+    $fs = $null
+    try {
+        $info = Get-Item -LiteralPath $FilePath -ErrorAction Stop
+        if ($info.Length -lt 4096) {
+            return $false
+        }
+        $fs = [System.IO.File]::Open($FilePath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+        $dos = New-Object byte[] 64
+        if ($fs.Read($dos, 0, 64) -lt 64) {
+            return $false
+        }
+        if ($dos[0] -ne 0x4D -or $dos[1] -ne 0x5A) {
+            return $false
+        }
+        $eLfanew = [System.BitConverter]::ToInt32($dos, 0x3C)
+        if ($eLfanew -lt 0x40 -or ($eLfanew + 24) -gt $info.Length) {
+            return $false
+        }
+        [void]$fs.Seek($eLfanew, [System.IO.SeekOrigin]::Begin)
+        $peHdr = New-Object byte[] 6
+        if ($fs.Read($peHdr, 0, 6) -lt 6) {
+            return $false
+        }
+        if ($peHdr[0] -ne 0x50 -or $peHdr[1] -ne 0x45 -or $peHdr[2] -ne 0x00 -or $peHdr[3] -ne 0x00) {
+            return $false
+        }
+        $machine = [System.BitConverter]::ToUInt16($peHdr, 4)
+        return ($machine -eq 0x8664)
+    } catch {
+        return $false
+    } finally {
+        if ($fs) { $fs.Dispose() }
+    }
+}
+
 function Test-DirectoryWritable([string]$DirPath) {
     $probe = Join-Path $DirPath (".akcs_write_test_" + [guid]::NewGuid().ToString("N") + ".tmp")
     try {
@@ -266,7 +305,8 @@ function Test-AdminReady([int]$TargetPort) {
         }
         $reader = New-Object System.IO.StreamReader($resp.GetResponseStream(), [System.Text.Encoding]::UTF8)
         $body = $reader.ReadToEnd()
-        return $body.Contains('"server"')
+        $obj = $body | ConvertFrom-Json
+        return (($obj.ok -eq $true) -and ($null -ne $obj.admin_port))
     } catch {
         return $false
     } finally {
@@ -364,6 +404,9 @@ function Resolve-ActiveServerTarget([string]$TargetHost, [int]$ConfiguredPort, [
 
 function Resolve-ActiveAdminTarget([int]$ConfiguredAdminPort, [bool]$ExplicitAdminPort, [int]$AvoidPort) {
     if ($ExplicitAdminPort) {
+        if ($ConfiguredAdminPort -eq $AvoidPort) {
+            return @{ State = "CONFLICT"; Port = $ConfiguredAdminPort; ConflictPort = $ConfiguredAdminPort; ConflictOwner = "与游戏端口 $AvoidPort 重叠" }
+        }
         if (Test-AdminReady -TargetPort $ConfiguredAdminPort) {
             return @{ State = "REUSE"; Port = $ConfiguredAdminPort; ConflictPort = 0; ConflictOwner = "" }
         }
@@ -406,6 +449,7 @@ function Resolve-ServerEndpoint {
     $resolvedHost = $HostAddr
     $resolvedPort = $Port
     $resolvedAdminPort = $AdminPort
+    $resolvedAdminHost = ""
 
     foreach ($cfgFile in @($ServerConfigFile, $ClientConfigFile)) {
         if (-not (Test-Path -LiteralPath $cfgFile -PathType Leaf)) { continue }
@@ -420,6 +464,9 @@ function Resolve-ServerEndpoint {
             if ($resolvedAdminPort -le 0 -and $cfg.admin_port -gt 0) {
                 $resolvedAdminPort = [int]$cfg.admin_port
             }
+            if ([string]::IsNullOrWhiteSpace($resolvedAdminHost) -and -not [string]::IsNullOrWhiteSpace([string]$cfg.admin_host)) {
+                $resolvedAdminHost = [string]$cfg.admin_host
+            }
         } catch {
             Write-Warning "读取 $cfgFile 失败，将回退默认端口。"
         }
@@ -428,23 +475,76 @@ function Resolve-ServerEndpoint {
     if ([string]::IsNullOrWhiteSpace($resolvedHost)) { $resolvedHost = "127.0.0.1" }
     if ($resolvedPort -le 0) { $resolvedPort = 8443 }
     if ($resolvedAdminPort -le 0) { $resolvedAdminPort = 8444 }
+    if ([string]::IsNullOrWhiteSpace($resolvedAdminHost)) { $resolvedAdminHost = "127.0.0.1" }
 
-    return @{ Host = $resolvedHost; Port = $resolvedPort; AdminPort = $resolvedAdminPort }
+    return @{ Host = $resolvedHost; Port = $resolvedPort; AdminPort = $resolvedAdminPort; AdminHost = $resolvedAdminHost }
 }
 
-function Sync-NativeIniEndpoints([string]$IniPath, [string]$GameUrl, [string]$AdminUrl) {
-    if (-not (Test-Path -LiteralPath $IniPath -PathType Leaf)) { return }
-    try {
-        $text = Get-Content -LiteralPath $IniPath -Raw -Encoding UTF8
-        $updated = [regex]::Replace($text, '(?m)^server_url=.*$', "server_url=$GameUrl")
-        $updated = [regex]::Replace($updated, '(?m)^admin_url=.*$', "admin_url=$AdminUrl")
-        if ($updated -ne $text) {
-            [System.IO.File]::WriteAllText($IniPath, $updated, (New-Object System.Text.UTF8Encoding($false)))
-            Write-Host "[OK] 已同步 ak_native.ini 端口 -> game=$GameUrl, admin=$AdminUrl" -ForegroundColor DarkCyan
+function Invoke-SetupPcWithOptionalElevation([string]$TargetExe, [string]$GameDirPath, [string]$GameUrl, [string]$AdminUrl, [switch]$SyncIniOnly) {
+    $currentPsExe = (Get-Process -Id $PID).Path
+    if (-not (Test-DirectoryWritable $GameDirPath) -and -not (Test-IsElevated)) {
+        $actionLabel = if ($SyncIniOnly) { "同步 ak_native.ini 端口" } else { "执行 setup-pc.ps1" }
+        Write-Host "==> 游戏目录需要管理员权限，正在请求 UAC 提权$actionLabel..." -ForegroundColor Yellow
+        $elevArgs = @(
+            "-NoProfile",
+            "-ExecutionPolicy", "Bypass",
+            "-File", "`"$SetupPcScript`"",
+            "-ExePath", "`"$TargetExe`"",
+            "-Mode", $Mode,
+            "-ServerUrl", "`"$GameUrl`"",
+            "-AdminUrl", "`"$AdminUrl`""
+        )
+        if ($DisableImgui) { $elevArgs += "-DisableImgui" }
+        if ($SyncIniOnly) { $elevArgs += "-SyncIniOnly" }
+        $elevProc = Start-Process -FilePath $currentPsExe -Verb RunAs -Wait -PassThru -ArgumentList $elevArgs
+        if ($elevProc.ExitCode -ne 0) {
+            throw "提权执行 setup-pc.ps1 失败 (exit=$($elevProc.ExitCode))"
         }
-    } catch {
-        Write-Warning "无法更新 $IniPath 的端口配置（可能缺少写入权限）: $_"
+    } else {
+        $setupPcArgs = @{
+            ExePath = $TargetExe
+            Mode = $Mode
+            ServerUrl = $GameUrl
+            AdminUrl = $AdminUrl
+        }
+        if ($DisableImgui) { $setupPcArgs.DisableImgui = $true }
+        if ($SyncIniOnly) { $setupPcArgs.SyncIniOnly = $true }
+        & $SetupPcScript @setupPcArgs
+        if ($LASTEXITCODE -ne 0) {
+            throw "setup-pc.ps1 执行失败 (exit=$LASTEXITCODE)"
+        }
     }
+}
+
+function Sync-NativeIniEndpoints([string]$IniPath, [string]$GameUrl, [string]$AdminUrl, [string]$TargetExe, [string]$GameDirPath) {
+    if (-not (Test-Path -LiteralPath $IniPath -PathType Leaf)) {
+        throw "缺少 $IniPath，无法同步端口配置。"
+    }
+    $text = Get-Content -LiteralPath $IniPath -Raw -Encoding UTF8
+    $updated = [regex]::Replace($text, '(?m)^server_url=.*$', "server_url=$GameUrl")
+    $updated = [regex]::Replace($updated, '(?m)^admin_url=.*$', "admin_url=$AdminUrl")
+    if ($updated -eq $text) {
+        return
+    }
+    if (-not (Test-DirectoryWritable $GameDirPath) -and -not (Test-IsElevated)) {
+        Invoke-SetupPcWithOptionalElevation -TargetExe $TargetExe -GameDirPath $GameDirPath -GameUrl $GameUrl -AdminUrl $AdminUrl -SyncIniOnly
+    } else {
+        $tmpIni = Join-Path $GameDirPath (".ak_native.ini." + $PID + ".tmp")
+        try {
+            [System.IO.File]::WriteAllText($tmpIni, $updated, (New-Object System.Text.UTF8Encoding($false)))
+            [System.IO.File]::Replace($tmpIni, $IniPath, $null)
+        } finally {
+            if (Test-Path -LiteralPath $tmpIni -PathType Leaf) {
+                Remove-Item -LiteralPath $tmpIni -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
+    $verifyText = Get-Content -LiteralPath $IniPath -Raw -Encoding UTF8
+    if (($verifyText -notmatch "(?m)^server_url=$([regex]::Escape($GameUrl))\s*$") -or
+        ($verifyText -notmatch "(?m)^admin_url=$([regex]::Escape($AdminUrl))\s*$")) {
+        throw "同步 $IniPath 端口配置校验失败（期望 game=$GameUrl, admin=$AdminUrl）。"
+    }
+    Write-Host "[OK] 已同步 ak_native.ini 端口 -> game=$GameUrl, admin=$AdminUrl" -ForegroundColor DarkCyan
 }
 
 Write-Host "=== ArknightsCS PC 智能启动器 (Mode=$Mode) ===" -ForegroundColor Cyan
@@ -509,7 +609,36 @@ if (-not $SkipSetupCheck) {
     Write-Host "[SKIP] 已跳过数据表与原生构建检查 (-SkipSetupCheck)" -ForegroundColor DarkGray
 }
 
-# Step 3: Auto-detect Arknights.exe
+# Step 3: Resolve game & admin ports BEFORE patching/elevation
+$endpoint = Resolve-ServerEndpoint
+$ResolvedHost = $endpoint.Host
+$ConnectHost = if ($ResolvedHost -in @("0.0.0.0", "::", "*")) { "127.0.0.1" } else { $ResolvedHost }
+$ConfiguredPort = $endpoint.Port
+$ConfiguredAdminPort = $endpoint.AdminPort
+$ResolvedAdminHost = $endpoint.AdminHost
+$ExplicitPort = ($Port -gt 0)
+$ExplicitAdminPort = ($AdminPort -gt 0)
+
+if ((-not $NoAdmin) -and $ExplicitPort -and $ExplicitAdminPort -and ($Port -eq $AdminPort)) {
+    throw "显式指定的游戏端口 ($Port) 与管理端口 ($AdminPort) 不能相同。"
+}
+
+$target = Resolve-ActiveServerTarget -TargetHost $ConnectHost -ConfiguredPort $ConfiguredPort -ExplicitPort $ExplicitPort
+$ActivePort = [int]$target.Port
+
+$adminTarget = $null
+$ActiveAdminPort = $ConfiguredAdminPort
+if (-not $NoAdmin) {
+    $adminTarget = Resolve-ActiveAdminTarget -ConfiguredAdminPort $ConfiguredAdminPort -ExplicitAdminPort $ExplicitAdminPort -AvoidPort $ActivePort
+    $ActiveAdminPort = [int]$adminTarget.Port
+    if ($ActiveAdminPort -eq $ActivePort) {
+        $adminTarget = @{ State = "CONFLICT"; Port = $ActiveAdminPort; ConflictPort = $ActiveAdminPort; ConflictOwner = "与游戏端口 $ActivePort 重叠" }
+    }
+}
+$TargetGameUrl = "http://${ConnectHost}:${ActivePort}"
+$TargetAdminUrl = "http://127.0.0.1:${ActiveAdminPort}"
+
+# Step 4: Auto-detect Arknights.exe
 $exeInfo = Find-ArknightsExe -ExplicitPath $ExePath
 if ($null -eq $exeInfo) {
     if ($CheckOnly) {
@@ -517,7 +646,7 @@ if ($null -eq $exeInfo) {
         exit 1
     }
     Write-Host "==> 未能自动定位 Arknights.exe，将弹出窗口选择路径并安装补丁..." -ForegroundColor Yellow
-    $setupPcArgs = @{ Mode = $Mode }
+    $setupPcArgs = @{ Mode = $Mode; ServerUrl = $TargetGameUrl; AdminUrl = $TargetAdminUrl }
     if ($DisableImgui) { $setupPcArgs.DisableImgui = $true }
     & $SetupPcScript @setupPcArgs
     if ($LASTEXITCODE -ne 0) {
@@ -565,11 +694,18 @@ if (-not (Test-Path -LiteralPath $VictimDllPath -PathType Leaf)) {
 
 function Test-PcPatchStatus {
     $issues = @()
-    $hasFridaImport = Test-DllContainsAscii -FilePath $VictimDllPath -Needle $FridaDllName
-    $hasNativeImport = Test-DllContainsAscii -FilePath $VictimDllPath -Needle "ak_bootstrap.dll"
+    $victimValidPe = Test-ValidPe64Dll -FilePath $VictimDllPath
     $bakPresent = Test-Path -LiteralPath $VictimBakPath -PathType Leaf
+    $bakValidPe = Test-ValidPe64Dll -FilePath $VictimBakPath
+    $hasFridaImport = $victimValidPe -and (Test-DllContainsAscii -FilePath $VictimDllPath -Needle $FridaDllName)
+    $hasNativeImport = $victimValidPe -and (Test-DllContainsAscii -FilePath $VictimDllPath -Needle "ak_bootstrap.dll")
 
-    if (-not $bakPresent) { $issues += "缺少备份 $VictimDllName.bak" }
+    if (-not $victimValidPe) { $issues += "$VictimDllName 不是有效的 x64 PE DLL" }
+    if (-not $bakPresent) {
+        $issues += "缺少备份 $VictimDllName.bak"
+    } elseif (-not $bakValidPe) {
+        $issues += "备份 $VictimDllName.bak 不是有效的 x64 PE DLL"
+    }
 
     if ($NeedFrida) {
         if (-not $hasFridaImport) { $issues += "$VictimDllName 未导入 $FridaDllName" }
@@ -617,7 +753,9 @@ function Test-PcPatchStatus {
         Complete = ($issues.Count -eq 0)
         Issues = $issues
         AnyPatchedImport = ($hasFridaImport -or $hasNativeImport)
+        VictimValidPe = $victimValidPe
         BakPresent = $bakPresent
+        BakValidPe = $bakValidPe
     }
 }
 
@@ -639,39 +777,23 @@ if ($patchStatus.Complete) {
 
         Write-Host "==> 需要安装/修复 PC 客户端补丁 (Mode=$Mode): $issueText" -ForegroundColor Yellow
 
-        # Client update guard: refresh stale .bak ONLY if current DLL is unpatched and differs from .bak
+        # Backup refresh, PE patching, and INI endpoint sync all happen inside setup-pc.ps1 (elevated if needed).
+        # Pre-check PE validity so we surface clear diagnostics before elevation.
         if ((-not $patchStatus.AnyPatchedImport) -and $patchStatus.BakPresent) {
-            $curHash = (Get-FileHash -LiteralPath $VictimDllPath -Algorithm SHA256).Hash
-            $bakHash = (Get-FileHash -LiteralPath $VictimBakPath -Algorithm SHA256).Hash
-            if ($curHash -ne $bakHash) {
-                Write-Host "==> 检测到游戏可能已更新（$VictimDllName 与旧备份不一致），正在刷新 $VictimDllName.bak..." -ForegroundColor Yellow
-                Copy-Item -LiteralPath $VictimDllPath -Destination $VictimBakPath -Force
+            if ($patchStatus.VictimValidPe) {
+                $curHash = (Get-FileHash -LiteralPath $VictimDllPath -Algorithm SHA256).Hash
+                $bakHash = (Get-FileHash -LiteralPath $VictimBakPath -Algorithm SHA256).Hash
+                if ($curHash -ne $bakHash) {
+                    Write-Host "==> 检测到游戏可能已更新（$VictimDllName 与旧备份不一致），将在补丁流程中保留 .bak.prev 并刷新 $VictimDllName.bak..." -ForegroundColor Yellow
+                }
+            } elseif ($patchStatus.BakValidPe) {
+                Write-Host "==> 当前 $VictimDllName 已损坏但有效备份 $VictimDllName.bak 完好，将从备份重新生成补丁（保留原备份）..." -ForegroundColor Yellow
+            } else {
+                throw "$VictimDllName 与 $VictimDllName.bak 均未通过 x64 PE 校验，无法安全修补。"
             }
         }
 
-        $currentPsExe = (Get-Process -Id $PID).Path
-        if (-not (Test-DirectoryWritable $GameDir) -and -not (Test-IsElevated)) {
-            Write-Host "==> 游戏目录需要管理员权限，正在请求 UAC 提权执行 setup-pc.ps1..." -ForegroundColor Yellow
-            $elevArgs = @(
-                "-NoProfile",
-                "-ExecutionPolicy", "Bypass",
-                "-File", "`"$SetupPcScript`"",
-                "-ExePath", "`"$DetectedExe`"",
-                "-Mode", $Mode
-            )
-            if ($DisableImgui) { $elevArgs += "-DisableImgui" }
-            $elevProc = Start-Process -FilePath $currentPsExe -Verb RunAs -Wait -PassThru -ArgumentList $elevArgs
-            if ($elevProc.ExitCode -ne 0) {
-                throw "提权执行 setup-pc.ps1 失败 (exit=$($elevProc.ExitCode))"
-            }
-        } else {
-            $setupPcArgs = @{ ExePath = $DetectedExe; Mode = $Mode }
-            if ($DisableImgui) { $setupPcArgs.DisableImgui = $true }
-            & $SetupPcScript @setupPcArgs
-            if ($LASTEXITCODE -ne 0) {
-                throw "setup-pc.ps1 执行失败 (exit=$LASTEXITCODE)"
-            }
-        }
+        Invoke-SetupPcWithOptionalElevation -TargetExe $DetectedExe -GameDirPath $GameDir -GameUrl $TargetGameUrl -AdminUrl $TargetAdminUrl
 
         $patchStatus = Test-PcPatchStatus
         if (-not $patchStatus.Complete) {
@@ -681,36 +803,18 @@ if ($patchStatus.Complete) {
     }
 }
 
-# Step 5: Resolve game & admin ports and check health
-$endpoint = Resolve-ServerEndpoint
-$ResolvedHost = $endpoint.Host
-$ConfiguredPort = $endpoint.Port
-$ConfiguredAdminPort = $endpoint.AdminPort
-$ExplicitPort = ($Port -gt 0)
-$ExplicitAdminPort = ($AdminPort -gt 0)
-
-$target = Resolve-ActiveServerTarget -TargetHost $ResolvedHost -ConfiguredPort $ConfiguredPort -ExplicitPort $ExplicitPort
-$ActivePort = [int]$target.Port
-
-$adminTarget = $null
-$ActiveAdminPort = $ConfiguredAdminPort
-if (-not $NoAdmin) {
-    $adminTarget = Resolve-ActiveAdminTarget -ConfiguredAdminPort $ConfiguredAdminPort -ExplicitAdminPort $ExplicitAdminPort -AvoidPort $ActivePort
-    $ActiveAdminPort = [int]$adminTarget.Port
-}
-
 $gameProc = Get-Process -Name "Arknights" -ErrorAction SilentlyContinue
 
 if ($CheckOnly) {
     if ($target.State -eq "REUSE") {
-        Write-Host "[OK] 游戏服务端 (http://${ResolvedHost}:${ActivePort}): RUNNING" -ForegroundColor Green
+        Write-Host "[OK] 游戏服务端 (http://${ConnectHost}:${ActivePort}): RUNNING" -ForegroundColor Green
     } elseif ($target.State -eq "FALLBACK_START") {
-        Write-Host "[WARN] 默认游戏端口 ${ResolvedHost}:$($target.ConflictPort) 已被 $($target.ConflictOwner) 占用" -ForegroundColor Yellow
-        Write-Host "[OK] 启动时将自动切换至空闲游戏端口: http://${ResolvedHost}:${ActivePort}" -ForegroundColor Green
+        Write-Host "[WARN] 默认游戏端口 ${ConnectHost}:$($target.ConflictPort) 已被 $($target.ConflictOwner) 占用" -ForegroundColor Yellow
+        Write-Host "[OK] 启动时将自动切换至空闲游戏端口: http://${ConnectHost}:${ActivePort}" -ForegroundColor Green
     } elseif ($target.State -eq "START") {
-        Write-Host "[INFO] 游戏服务端 (http://${ResolvedHost}:${ActivePort}): STOPPED" -ForegroundColor DarkGray
+        Write-Host "[INFO] 游戏服务端 (http://${ConnectHost}:${ActivePort}): STOPPED" -ForegroundColor DarkGray
     } else {
-        Write-Host "[ERROR] 游戏端口 ${ResolvedHost}:${ActivePort} 已被 $($target.ConflictOwner) 占用" -ForegroundColor Red
+        Write-Host "[ERROR] 游戏端口 ${ConnectHost}:${ActivePort} 已被 $($target.ConflictOwner) 占用" -ForegroundColor Red
     }
 
     if ($NoAdmin) {
@@ -733,16 +837,17 @@ if ($CheckOnly) {
         Write-Host "[INFO] Arknights.exe 状态: STOPPED" -ForegroundColor DarkGray
     }
 
-    if ($target.State -eq "CONFLICT" -or ((-not $NoAdmin) -and $adminTarget.State -eq "CONFLICT")) {
+    if ((-not $patchStatus.Complete) -or $target.State -eq "CONFLICT" -or ((-not $NoAdmin) -and $adminTarget.State -eq "CONFLICT")) {
         exit 1
     }
     exit 0
 }
 
 $spawnedServer = $null
+$spawnedAdmin = $null
 try {
     if ($target.State -eq "CONFLICT") {
-        throw "游戏端口 ${ResolvedHost}:${ActivePort} 已被 $($target.ConflictOwner) 占用，请关闭该程序或指定其他空闲端口。"
+        throw "游戏端口 ${ConnectHost}:${ActivePort} 已被 $($target.ConflictOwner) 占用，请关闭该程序或指定其他空闲端口。"
     }
     if ((-not $NoAdmin) -and $adminTarget.State -eq "CONFLICT") {
         throw "管理端口 127.0.0.1:${ActiveAdminPort} 已被 $($adminTarget.ConflictOwner) 占用，请关闭该程序或传 -AdminPort / -NoAdmin。"
@@ -750,17 +855,37 @@ try {
 
     $needStartServer = ($target.State -ne "REUSE")
     if (-not $needStartServer) {
-        Write-Host "[OK] 复用已运行的 ak-server 游戏服: http://${ResolvedHost}:${ActivePort}" -ForegroundColor Green
+        Write-Host "[OK] 复用已运行的 ak-server 游戏服: http://${ConnectHost}:${ActivePort}" -ForegroundColor Green
         if (-not $NoAdmin) {
             if ($adminTarget.State -eq "REUSE") {
                 Write-Host "[OK] 复用已运行的隔离 Web GM: http://127.0.0.1:${ActiveAdminPort}" -ForegroundColor Green
             } else {
-                Write-Host "[INFO] 隔离 Web GM 当前未运行；如需使用请重启服务端或单独运行 openbachelors.admin_app" -ForegroundColor DarkYellow
+                if ($adminTarget.State -eq "FALLBACK_START") {
+                    Write-Host "[WARN] 默认管理端口 127.0.0.1:$($adminTarget.ConflictPort) 已被 $($adminTarget.ConflictOwner) 占用，自动切换至 127.0.0.1:${ActiveAdminPort}" -ForegroundColor Yellow
+                }
+                $adminProcArgs = @("-m", "uvicorn", "openbachelors.admin_app:app", "--host", $ResolvedAdminHost, "--port", "$ActiveAdminPort")
+                if ($Reload) { $adminProcArgs += "--reload" }
+                Write-Host "==> 游戏服已运行但 Web GM 未就绪，正在启动隔离 Web GM (${ResolvedAdminHost}:${ActiveAdminPort})..." -ForegroundColor Cyan
+                $spawnedAdmin = Start-Process -FilePath $ServerPy -ArgumentList $adminProcArgs -WorkingDirectory $ServerDir -PassThru
+                $adminWait = (Get-Date).AddSeconds(15)
+                $adminOk = $false
+                while ((Get-Date) -lt $adminWait) {
+                    if ($spawnedAdmin.HasExited) {
+                        throw "隔离 Web GM 进程提前退出 (exit=$($spawnedAdmin.ExitCode))。"
+                    }
+                    if (Test-AdminReady -TargetPort $ActiveAdminPort) { $adminOk = $true; break }
+                    Start-Sleep -Milliseconds 200
+                }
+                if ($adminOk) {
+                    Write-Host "[OK] 隔离 Web GM 控制台已就绪: http://127.0.0.1:${ActiveAdminPort}" -ForegroundColor Green
+                } else {
+                    throw "等待隔离 Web GM 就绪超时 (15s): http://127.0.0.1:${ActiveAdminPort}/api/admin/status"
+                }
             }
         }
     } else {
         if ($target.State -eq "FALLBACK_START") {
-            Write-Host "[WARN] 默认游戏端口 ${ResolvedHost}:$($target.ConflictPort) 已被 $($target.ConflictOwner) 占用，自动切换至 ${ResolvedHost}:${ActivePort}" -ForegroundColor Yellow
+            Write-Host "[WARN] 默认游戏端口 ${ConnectHost}:$($target.ConflictPort) 已被 $($target.ConflictOwner) 占用，自动切换至 ${ConnectHost}:${ActivePort}" -ForegroundColor Yellow
         }
         if ((-not $NoAdmin) -and $adminTarget.State -eq "FALLBACK_START") {
             Write-Host "[WARN] 默认管理端口 127.0.0.1:$($adminTarget.ConflictPort) 已被 $($adminTarget.ConflictOwner) 占用，自动切换至 127.0.0.1:${ActiveAdminPort}" -ForegroundColor Yellow
@@ -773,13 +898,14 @@ try {
             "-File", "`"$StartServerScript`"",
             "-HostAddr", $ResolvedHost,
             "-Port", "$ActivePort",
+            "-AdminHost", $ResolvedAdminHost,
             "-AdminPort", "$ActiveAdminPort"
         )
         if ($Reload) { $serverArgs += "-Reload" }
         if ($NoAdmin -or ($adminTarget.State -eq "REUSE")) { $serverArgs += "-NoAdmin" }
 
         $gmLabel = if (-not $NoAdmin) { "Web GM: http://127.0.0.1:${ActiveAdminPort}" } else { "Web GM: disabled" }
-        Write-Host "==> 正在新窗口启动 ak-server (游戏: http://${ResolvedHost}:${ActivePort} | $gmLabel)..." -ForegroundColor Cyan
+        Write-Host "==> 正在新窗口启动 ak-server (游戏: http://${ConnectHost}:${ActivePort} | $gmLabel)..." -ForegroundColor Cyan
         $spawnedServer = Start-Process -FilePath $psExe -ArgumentList $serverArgs -WorkingDirectory $Root -PassThru
 
         $ready = $false
@@ -788,18 +914,18 @@ try {
             if ($spawnedServer.HasExited) {
                 throw "本地服务端窗口已提前退出 (exit=$($spawnedServer.ExitCode))。"
             }
-            if (Test-ServerReady -TargetHost $ResolvedHost -TargetPort $ActivePort) {
+            if (Test-ServerReady -TargetHost $ConnectHost -TargetPort $ActivePort) {
                 $ready = $true
                 break
             }
             Start-Sleep -Milliseconds 300
         }
         if (-not $ready) {
-            throw "等待本地服务端就绪超时 (30s): http://${ResolvedHost}:${ActivePort}/openapi.json"
+            throw "等待本地服务端就绪超时 (30s): http://${ConnectHost}:${ActivePort}/openapi.json"
         }
-        Write-Host "[OK] 游戏服务端已就绪: http://${ResolvedHost}:${ActivePort} (Swagger: /docs)" -ForegroundColor Green
+        Write-Host "[OK] 游戏服务端已就绪: http://${ConnectHost}:${ActivePort} (Swagger: /docs)" -ForegroundColor Green
         if (-not $NoAdmin) {
-            $adminWait = (Get-Date).AddSeconds(5)
+            $adminWait = (Get-Date).AddSeconds(10)
             $adminOk = $false
             while ((Get-Date) -lt $adminWait) {
                 if (Test-AdminReady -TargetPort $ActiveAdminPort) { $adminOk = $true; break }
@@ -813,9 +939,9 @@ try {
         }
     }
 
-    # Sync ak_native.ini if ports fell back or changed
+    # Sync ak_native.ini if ports fell back or changed (fails fast if write fails)
     if ($NeedNative) {
-        Sync-NativeIniEndpoints -IniPath $GameIniPath -GameUrl "http://${ResolvedHost}:${ActivePort}" -AdminUrl "http://127.0.0.1:${ActiveAdminPort}"
+        Sync-NativeIniEndpoints -IniPath $GameIniPath -GameUrl $TargetGameUrl -AdminUrl $TargetAdminUrl -TargetExe $DetectedExe -GameDirPath $GameDir
     }
 
     # Step 6: Check running Arknights.exe & launch client
@@ -839,7 +965,7 @@ try {
         $launched.WaitForExit()
     } else {
         $clientParams = @{
-            ServerHost = $ResolvedHost
+            ServerHost = $ConnectHost
             ServerPort = $ActivePort
         }
         if ($NoProxy) { $clientParams.NoProxy = $true }
@@ -856,6 +982,10 @@ try {
     }
 } finally {
     # Step 7: Cleanup spawned server process tree unless -KeepServer
+    if ($spawnedAdmin -and (-not $KeepServer) -and (-not $spawnedAdmin.HasExited)) {
+        Write-Host "==> 正在关闭本次启动的隔离 Web GM 进程..." -ForegroundColor DarkGray
+        & taskkill /PID $spawnedAdmin.Id /T /F 2>$null | Out-Null
+    }
     if ($spawnedServer -and (-not $KeepServer) -and (-not $spawnedServer.HasExited)) {
         Write-Host "==> 正在关闭本次启动的本地服务端窗口 (含隔离 Web GM)..." -ForegroundColor DarkGray
         & taskkill /PID $spawnedServer.Id /T /F 2>$null | Out-Null

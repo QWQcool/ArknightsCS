@@ -6,7 +6,7 @@ from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
-from .rlv2_gm import load_player_data
+from .rlv2_gm import locked_player_data, resolve_actual_player_id
 from .slots_and_illusts import (
     activate_profile_slot,
     create_preset_slot,
@@ -74,23 +74,23 @@ class IllustConfigUpdateReq(BaseModel):
 
 @router.get("/slots")
 async def admin_slots_list(player_id: str | None = Query(default=None)):
-    pid, _ = await load_player_data(player_id)
+    pid = resolve_actual_player_id(player_id)
     return {"ok": True, "player_id": pid, "slots": list_profile_slots(pid)}
 
 
 @router.post("/slots")
 async def admin_slots_create(req: SlotCreateReq):
-    pid, pd = await load_player_data(req.player_id)
-    try:
-        slot = create_profile_slot(pid, pd, name=req.name, note=req.note)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
-    return {"ok": True, "player_id": pid, "slot": slot}
+    async with locked_player_data(req.player_id) as (pid, pd):
+        try:
+            slot = create_profile_slot(pid, pd, name=req.name, note=req.note)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        return {"ok": True, "player_id": pid, "slot": slot}
 
 
 @router.post("/slots/preset")
 async def admin_slots_preset(req: SlotPresetReq):
-    pid, _ = await load_player_data(req.player_id)
+    pid = resolve_actual_player_id(req.player_id)
     try:
         slot = create_preset_slot(pid, preset=req.preset, name=req.name)
     except ValueError as exc:
@@ -121,7 +121,7 @@ async def admin_slots_delete(
     slot_id: str,
     player_id: str | None = Query(default=None),
 ):
-    pid, _ = await load_player_data(player_id)
+    pid = resolve_actual_player_id(player_id)
     try:
         deleted = delete_profile_slot(pid, slot_id)
     except ValueError as exc:

@@ -290,8 +290,10 @@ def test_gacha_pools_pull_pity_apply_to_box_and_reset(gm_app, test_player_id, mo
 
         async def _read_char_pot(cid: str):
             pd = await PlayerData.create(player_id=test_player_id)
-            ck = str(get_char_num_id(cid))
-            return pd["troop"]["chars"][ck]["potentialRank"]
+            for cobj in pd["troop"]["chars"].copy().values():
+                if isinstance(cobj, dict) and cobj.get("charId") == cid:
+                    return cobj["potentialRank"]
+            raise KeyError(cid)
 
         assert asyncio.run(_read_char_pot(up_cid)) == 1
 

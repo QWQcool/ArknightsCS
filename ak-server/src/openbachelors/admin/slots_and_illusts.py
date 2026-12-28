@@ -24,7 +24,8 @@ from ..util.const_json_loader import const_json_loader
 from ..util.extra_save import ExtraSave
 from ..util.helper import get_char_num_id, is_char_id
 from ..util.player_data import player_data_template
-from .rlv2_gm import load_player_data
+from ..util.save_lock import async_player_save_lock, atomic_write_json as _fsync_write_json
+from .rlv2_gm import load_player_data, resolve_player_token_and_id
 from .save_importer import (
     _atomic_write_json,
     _clamp_single_char_obj,
@@ -173,18 +174,24 @@ def _slot_meta_from_payload(
     }
 
 
-def _normalize_delta_obj(obj: Any) -> dict[str, dict[str, Any]]:
+def _normalize_delta_obj(obj: Any, label: str = "delta") -> dict[str, dict[str, Any]]:
     if not isinstance(obj, dict):
-        return {"modified": {}, "deleted": {}}
-    mod = obj.get("modified")
-    dele = obj.get("deleted")
+        raise ValueError(f"Invalid slot {label}: expected JSON object")
+    if "modified" not in obj or "deleted" not in obj:
+        raise ValueError(f"Invalid slot {label}: missing 'modified' or 'deleted'")
+    mod = obj["modified"]
+    dele = obj["deleted"]
+    if not isinstance(mod, dict) or not isinstance(dele, dict):
+        raise ValueError(f"Invalid slot {label}: 'modified' and 'deleted' must be objects")
     return {
-        "modified": deepcopy(mod) if isinstance(mod, dict) else {},
-        "deleted": deepcopy(dele) if isinstance(dele, dict) else {},
+        "modified": deepcopy(mod),
+        "deleted": deepcopy(dele),
     }
 
 
 def _normalize_extra_obj(obj: Any) -> dict[str, Any]:
+    if obj is not None and not isinstance(obj, dict):
+        raise ValueError("Invalid slot extra: expected JSON object")
     base = ExtraSave.get_default_save_obj()
     if isinstance(obj, dict):
         base.update(deepcopy(obj))
@@ -437,51 +444,65 @@ async def activate_profile_slot(
     slot_id: str,
     create_backup: bool = True,
 ) -> dict[str, Any]:
-    pid, pd = await load_player_data(player_id)
-    slot_path = _resolve_slot_path(pid, slot_id)
-    if not slot_path.is_file():
-        raise FileNotFoundError(f"Profile slot '{slot_id}' not found")
+    _, actual_pid = resolve_player_token_and_id(player_id)
+    async with async_player_save_lock(actual_pid):
+        slot_path = _resolve_slot_path(actual_pid, slot_id)
+        if not slot_path.is_file():
+            raise FileNotFoundError(f"Profile slot '{slot_id}' not found")
 
-    with open(slot_path, "r", encoding="utf-8") as f:
-        slot_data = json.load(f)
-    if not isinstance(slot_data, dict):
-        raise ValueError("Profile slot payload is corrupted")
+        try:
+            with open(slot_path, "r", encoding="utf-8") as f:
+                slot_data = json.load(f)
+        except (json.JSONDecodeError, OSError) as exc:
+            raise ValueError(f"Profile slot JSON is corrupted: {exc}") from exc
 
-    backup_id: str | None = None
-    if create_backup:
-        bak_meta = create_import_backup(pid, pd, reason=f"before_slot_{slot_id}")
-        backup_id = str(bak_meta["id"])
+        if not isinstance(slot_data, dict):
+            raise ValueError("Profile slot payload is corrupted")
+        if "delta" not in slot_data:
+            raise ValueError("Profile slot payload is missing required 'delta' object")
 
-    delta = _normalize_delta_obj(slot_data.get("delta"))
-    pending_delta = _normalize_delta_obj(slot_data.get("pending_delta"))
-    extra = _normalize_extra_obj(slot_data.get("extra"))
+        delta = _normalize_delta_obj(slot_data["delta"], label="delta")
+        if "pending_delta" in slot_data:
+            pending_delta = _normalize_delta_obj(
+                slot_data["pending_delta"], label="pending_delta"
+            )
+        else:
+            pending_delta = {"modified": {}, "deleted": {}}
+        extra = _normalize_extra_obj(slot_data.get("extra"))
 
-    delta_path = getattr(pd.sav_delta_json, "path", None)
-    pending_path = getattr(pd.sav_pending_delta_json, "path", None)
-    extra_path = getattr(pd.extra_save, "filepath", None)
+        pid, pd = await load_player_data(actual_pid)
 
-    if delta_path and pending_path and extra_path:
-        # Write raw JSON atomically so deleted maps are preserved verbatim.
-        _atomic_write_json(Path(delta_path), delta)
-        _atomic_write_json(Path(pending_path), pending_delta)
-        _atomic_write_json(Path(extra_path), extra)
-    else:
-        pd.sav_delta_json.modified_dict = deepcopy(delta["modified"])
-        pd.sav_delta_json.deleted_dict = deepcopy(delta["deleted"])
-        pd.sav_pending_delta_json.modified_dict = deepcopy(pending_delta["modified"])
-        pd.sav_pending_delta_json.deleted_dict = deepcopy(pending_delta["deleted"])
-        pd.extra_save.save_obj = deepcopy(extra)
-        await pd.save()
+        backup_id: str | None = None
+        if create_backup:
+            bak_meta = create_import_backup(pid, pd, reason=f"before_slot_{slot_id}")
+            backup_id = str(bak_meta["id"])
 
-    # Reload PlayerData to ensure written files parse cleanly
-    await load_player_data(player_id)
+        delta_path = getattr(pd.sav_delta_json, "path", None)
+        pending_path = getattr(pd.sav_pending_delta_json, "path", None)
+        extra_path = getattr(pd.extra_save, "filepath", None)
 
-    return {
-        "ok": True,
-        "player_id": pid,
-        "activated_slot_id": slot_id,
-        "backup_id": backup_id,
-    }
+        if delta_path and pending_path and extra_path:
+            # Write raw JSON atomically with fsync so deleted maps are preserved verbatim.
+            _fsync_write_json(Path(delta_path), delta)
+            _fsync_write_json(Path(pending_path), pending_delta)
+            _fsync_write_json(Path(extra_path), extra)
+        else:
+            pd.sav_delta_json.modified_dict = deepcopy(delta["modified"])
+            pd.sav_delta_json.deleted_dict = deepcopy(delta["deleted"])
+            pd.sav_pending_delta_json.modified_dict = deepcopy(pending_delta["modified"])
+            pd.sav_pending_delta_json.deleted_dict = deepcopy(pending_delta["deleted"])
+            pd.extra_save.save_obj = deepcopy(extra)
+            await pd.save()
+
+        # Reload PlayerData to ensure written files parse cleanly
+        await load_player_data(actual_pid)
+
+        return {
+            "ok": True,
+            "player_id": pid,
+            "activated_slot_id": slot_id,
+            "backup_id": backup_id,
+        }
 
 
 def delete_profile_slot(player_id: str, slot_id: str) -> bool:

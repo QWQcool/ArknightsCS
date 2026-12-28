@@ -25,6 +25,7 @@ struct Status {
 };
 
 bool   Init(const AkConfig *cfg);
+int    InFlightCount();
 void   Shutdown();
 void   SetEnabled(bool enabled);
 void   SetRedirectAsset(bool enabled);

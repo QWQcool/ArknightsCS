@@ -17,6 +17,8 @@ namespace ak::admin_client {
 namespace {
 
 struct PendingReq {
+    std::string      baseUrl;
+    uint64_t         generation = 0;
     std::string      method;
     std::string      path;
     std::string      body;
@@ -27,8 +29,9 @@ std::mutex              g_mu;
 std::condition_variable g_cv;
 std::deque<PendingReq>  g_queue;
 HANDLE                  g_workerHandle = nullptr;
-HINTERNET               g_activeReq = nullptr;
 std::atomic<bool>       g_running{false};
+uint64_t                g_urlGen = 1;
+bool                    g_workerBusy = false;
 
 ClientStatus            g_status;
 
@@ -44,9 +47,15 @@ std::wstring Utf8ToWide(const std::string &s)
 
 HttpResponse ExecuteRequest(const std::string &baseUrl, const std::string &method,
                             const std::string &path, const std::string &jsonBody,
-                            bool trackForAbort)
+                            bool abortOnStop)
 {
     HttpResponse res;
+
+    if (abortOnStop && !g_running.load(std::memory_order_acquire))
+    {
+        res.error = "aborted during shutdown";
+        return res;
+    }
 
     std::string fullUrl = baseUrl;
     while (!fullUrl.empty() && fullUrl.back() == '/') fullUrl.pop_back();
@@ -90,7 +99,9 @@ HttpResponse ExecuteRequest(const std::string &baseUrl, const std::string &metho
         return res;
     }
 
-    WinHttpSetTimeouts(hSession, 1500, 1500, 3000, 5000);
+    // Bounded timeouts ensure synchronous WinHTTP calls exit promptly during shutdown
+    // without illegal cross-thread WinHttpCloseHandle().
+    WinHttpSetTimeouts(hSession, 1500, 1500, 2000, 2000);
 
     HINTERNET hConnect = WinHttpConnect(hSession, hostBuf, comps.nPort, 0);
     if (!hConnect)
@@ -114,18 +125,13 @@ HttpResponse ExecuteRequest(const std::string &baseUrl, const std::string &metho
         return res;
     }
 
-    if (trackForAbort)
+    if (abortOnStop && !g_running.load(std::memory_order_acquire))
     {
-        std::lock_guard<std::mutex> lk(g_mu);
-        if (!g_running.load(std::memory_order_acquire))
-        {
-            WinHttpCloseHandle(hReq);
-            WinHttpCloseHandle(hConnect);
-            WinHttpCloseHandle(hSession);
-            res.error = "aborted during shutdown";
-            return res;
-        }
-        g_activeReq = hReq;
+        WinHttpCloseHandle(hReq);
+        WinHttpCloseHandle(hConnect);
+        WinHttpCloseHandle(hSession);
+        res.error = "aborted during shutdown";
+        return res;
     }
 
     const bool hasBody = (method == "POST" || method == "PUT" || method == "PATCH");
@@ -155,37 +161,61 @@ HttpResponse ExecuteRequest(const std::string &baseUrl, const std::string &metho
             res.status_code = (int)statusCode;
         }
 
+        constexpr size_t kMaxRespBytes = 4 * 1024 * 1024;
+        bool readOk = true;
+        std::string readErr;
         std::string respBody;
         for (;;)
         {
-            DWORD avail = 0;
-            if (!WinHttpQueryDataAvailable(hReq, &avail) || avail == 0)
+            if (abortOnStop && !g_running.load(std::memory_order_acquire))
+            {
+                readOk = false;
+                readErr = "aborted during shutdown";
                 break;
+            }
+            DWORD avail = 0;
+            if (!WinHttpQueryDataAvailable(hReq, &avail))
+            {
+                readOk = false;
+                readErr = "WinHttpQueryDataAvailable failed (err=" + std::to_string(GetLastError()) + ")";
+                break;
+            }
+            if (avail == 0)
+                break;
+            if (respBody.size() + (size_t)avail > kMaxRespBytes)
+            {
+                readOk = false;
+                readErr = "HTTP response exceeded 4 MiB limit";
+                break;
+            }
             std::vector<char> chunk(avail);
             DWORD readBytes = 0;
-            if (!WinHttpReadData(hReq, chunk.data(), avail, &readBytes) || readBytes == 0)
+            if (!WinHttpReadData(hReq, chunk.data(), avail, &readBytes))
+            {
+                readOk = false;
+                readErr = "WinHttpReadData failed (err=" + std::to_string(GetLastError()) + ")";
+                break;
+            }
+            if (readBytes == 0)
                 break;
             respBody.append(chunk.data(), readBytes);
-            if (respBody.size() > 4 * 1024 * 1024) // cap at 4MB
-                break;
         }
         res.body = std::move(respBody);
-        res.ok = (res.status_code >= 200 && res.status_code < 300);
-        if (!res.ok && res.error.empty())
-            res.error = "HTTP " + std::to_string(res.status_code);
+        if (!readOk)
+        {
+            res.ok = false;
+            res.error = std::move(readErr);
+        }
+        else
+        {
+            res.ok = (res.status_code >= 200 && res.status_code < 300);
+            if (!res.ok && res.error.empty())
+                res.error = "HTTP " + std::to_string(res.status_code);
+        }
     }
 
-    bool closeReq = true;
-    if (trackForAbort)
-    {
-        std::lock_guard<std::mutex> lk(g_mu);
-        if (g_activeReq == hReq)
-            g_activeReq = nullptr;
-        else
-            closeReq = false; // Shutdown() already took ownership and closed hReq.
-    }
-    if (closeReq)
-        WinHttpCloseHandle(hReq);
+    // All WinHTTP handles are owned and closed strictly on the executing thread.
+    WinHttpCloseHandle(hReq);
     WinHttpCloseHandle(hConnect);
     WinHttpCloseHandle(hSession);
     return res;
@@ -193,34 +223,60 @@ HttpResponse ExecuteRequest(const std::string &baseUrl, const std::string &metho
 
 void WorkerLoop()
 {
-    while (g_running.load())
+    while (g_running.load(std::memory_order_acquire))
     {
         PendingReq req;
-        std::string baseUrl;
+        bool staleBeforeSend = false;
         {
             std::unique_lock<std::mutex> lk(g_mu);
-            g_cv.wait(lk, []() { return !g_running.load() || !g_queue.empty(); });
-            if (!g_running.load()) break;
+            g_cv.wait(lk, []() { return !g_running.load(std::memory_order_acquire) || !g_queue.empty(); });
+            if (!g_running.load(std::memory_order_acquire)) break;
             req = std::move(g_queue.front());
             g_queue.pop_front();
-            baseUrl = g_status.admin_url;
-            g_status.busy = true;
-            g_status.last_method = req.method;
-            g_status.last_endpoint = req.path;
+            if (req.generation != g_urlGen)
+            {
+                staleBeforeSend = true;
+                g_status.busy = !g_queue.empty();
+            }
+            else
+            {
+                g_workerBusy = true;
+                g_status.busy = true;
+                g_status.last_method = req.method;
+                g_status.last_endpoint = req.path;
+            }
         }
 
-        HttpResponse resp = ExecuteRequest(baseUrl, req.method, req.path, req.body, true);
+        if (staleBeforeSend)
+        {
+            if (req.cb && g_running.load(std::memory_order_acquire))
+            {
+                HttpResponse fail;
+                fail.ok = false;
+                fail.error = "cancelled: admin URL changed";
+                req.cb(fail);
+            }
+            continue;
+        }
 
+        HttpResponse resp = ExecuteRequest(req.baseUrl, req.method, req.path, req.body, true);
+
+        bool staleAfterRecv = false;
         {
             std::lock_guard<std::mutex> lk(g_mu);
+            g_workerBusy = false;
             g_status.busy = !g_queue.empty();
-            g_status.last_ok = resp.ok;
-            g_status.last_status_code = resp.status_code;
-            g_status.last_body = resp.body.size() > 2048 ? resp.body.substr(0, 2048) : resp.body;
-            g_status.last_error = resp.error;
+            staleAfterRecv = (req.generation != g_urlGen);
+            if (!staleAfterRecv)
+            {
+                g_status.last_ok = resp.ok;
+                g_status.last_status_code = resp.status_code;
+                g_status.last_body = resp.body.size() > 2048 ? resp.body.substr(0, 2048) : resp.body;
+                g_status.last_error = resp.error;
+            }
         }
 
-        if (req.cb && g_running.load())
+        if (!staleAfterRecv && req.cb && g_running.load(std::memory_order_acquire))
             req.cb(resp);
     }
 }
@@ -258,6 +314,12 @@ std::string UrlEncode(const std::string &utf8)
 bool Init(const std::string &adminUrl)
 {
     Shutdown();
+    if (!IsShutdownClean())
+    {
+        Log("[admin_client] ERROR: previous worker thread still running; refusing Init");
+        return false;
+    }
+
     std::string initUrl;
     {
         std::lock_guard<std::mutex> lk(g_mu);
@@ -266,56 +328,112 @@ bool Init(const std::string &adminUrl)
         while (!g_status.admin_url.empty() && g_status.admin_url.back() == '/')
             g_status.admin_url.pop_back();
         initUrl = g_status.admin_url;
+        ++g_urlGen;
+        g_workerBusy = false;
         g_queue.clear();
     }
     g_running.store(true, std::memory_order_release);
     HANDLE th = CreateThread(nullptr, 0, WorkerThreadProc, nullptr, 0, nullptr);
+    if (!th)
+    {
+        g_running.store(false, std::memory_order_release);
+        Log("[admin_client] ERROR: failed to spawn worker thread (err=%lu)", (unsigned long)GetLastError());
+        return false;
+    }
     {
         std::lock_guard<std::mutex> lk(g_mu);
         g_workerHandle = th;
     }
     Log("[admin_client] initialized (url=%s)", initUrl.c_str());
-    return th != nullptr;
+    return true;
 }
 
 void Shutdown()
 {
     g_running.store(false, std::memory_order_release);
-    HINTERNET reqToClose = nullptr;
     HANDLE workerToJoin = nullptr;
     {
         std::lock_guard<std::mutex> lk(g_mu);
         g_queue.clear();
-        reqToClose = g_activeReq;
-        g_activeReq = nullptr;
+        g_status.busy = g_workerBusy;
         workerToJoin = g_workerHandle;
-        g_workerHandle = nullptr;
     }
-    if (reqToClose)
-        WinHttpCloseHandle(reqToClose);
     g_cv.notify_all();
     if (workerToJoin)
     {
         if (GetCurrentThreadId() != GetThreadId(workerToJoin))
         {
             DWORD wr = WaitForSingleObject(workerToJoin, 5000);
-            if (wr != WAIT_OBJECT_0)
+            if (wr == WAIT_OBJECT_0)
             {
-                Log("[admin_client] WARN: worker thread did not exit within 5000ms (wait=%lu)",
+                std::lock_guard<std::mutex> lk(g_mu);
+                if (g_workerHandle == workerToJoin)
+                {
+                    CloseHandle(g_workerHandle);
+                    g_workerHandle = nullptr;
+                    g_workerBusy = false;
+                    g_status.busy = false;
+                }
+                Log("[admin_client] shutdown");
+            }
+            else
+            {
+                Log("[admin_client] WARN: worker thread did not exit within 5000ms (wait=%lu); keeping handle",
                     (unsigned long)wr);
             }
         }
-        CloseHandle(workerToJoin);
-        Log("[admin_client] shutdown");
+        else
+        {
+            Log("[admin_client] WARN: Shutdown called on worker thread itself; keeping handle");
+        }
     }
+}
+
+bool IsShutdownClean()
+{
+    std::lock_guard<std::mutex> lk(g_mu);
+    if (!g_workerHandle)
+        return true;
+    if (GetCurrentThreadId() != GetThreadId(g_workerHandle) &&
+        WaitForSingleObject(g_workerHandle, 0) == WAIT_OBJECT_0)
+    {
+        CloseHandle(g_workerHandle);
+        g_workerHandle = nullptr;
+        g_workerBusy = false;
+        g_status.busy = false;
+        return true;
+    }
+    return false;
 }
 
 void SetAdminUrl(const std::string &adminUrl)
 {
-    std::lock_guard<std::mutex> lk(g_mu);
-    g_status.admin_url = adminUrl;
-    while (!g_status.admin_url.empty() && g_status.admin_url.back() == '/')
-        g_status.admin_url.pop_back();
+    std::string normalized = adminUrl;
+    while (!normalized.empty() && normalized.back() == '/')
+        normalized.pop_back();
+
+    std::deque<PendingReq> cancelled;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        if (normalized == g_status.admin_url)
+            return;
+        g_status.admin_url = normalized;
+        ++g_urlGen;
+        cancelled.swap(g_queue);
+        g_status.busy = g_workerBusy;
+    }
+
+    if (!cancelled.empty())
+    {
+        HttpResponse fail;
+        fail.ok = false;
+        fail.error = "cancelled: admin URL changed";
+        for (auto &req : cancelled)
+        {
+            if (req.cb)
+                req.cb(fail);
+        }
+    }
 }
 
 std::string GetAdminUrl()
@@ -358,7 +476,7 @@ void RequestAsync(const std::string &method, const std::string &path,
             rejectErr = "queue full";
         else
         {
-            g_queue.push_back(PendingReq{method, path, jsonBody, std::move(cb)});
+            g_queue.push_back(PendingReq{g_status.admin_url, g_urlGen, method, path, jsonBody, std::move(cb)});
             g_status.busy = true;
         }
     }

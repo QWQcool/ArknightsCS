@@ -24,6 +24,7 @@ import httpx
 
 from ..const.filepath import TMP_DIRPATH
 from ..const.region import GAME_REGION, GameRegion
+from .save_lock import atomic_write_json
 
 
 def is_char_id(char_id: str) -> bool:
@@ -130,11 +131,10 @@ async def load_delta_json_obj(path: str):
 
 
 async def save_delta_json_obj(path: str, modified: dict, deleted: dict):
-    dirpath = os.path.dirname(path)
-    os.makedirs(dirpath, exist_ok=True)
     json_obj = {"modified": modified, "deleted": deleted}
-    async with aiofiles.open(path, "w", encoding="utf-8") as f:
-        return await f.write(json.dumps(json_obj, indent=4, ensure_ascii=False))
+    return await asyncio.to_thread(
+        atomic_write_json, path, json_obj, indent=4, ensure_ascii=False
+    )
 
 
 def remove_aria2_tmpfile(tmp_filename):

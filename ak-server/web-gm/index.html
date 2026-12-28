@@ -513,6 +513,7 @@
               <label><input type="checkbox" data-import-sec="inventory" />仓库物品</label>
               <label><input type="checkbox" data-import-sec="rlv2" />肉鸽进度</label>
             </div>
+            <div id="import-full-only-notice" class="note-box hidden" style="margin-top:0;margin-bottom:10px;border-left-color:#f59e0b;color:#fde68a;"></div>
             <div class="card-actions" style="margin-bottom:10px;">
               <button class="btn btn-cyan btn-sm" id="btn-export-save">导出当前存档</button>
               <label class="btn btn-ghost btn-sm file-btn">
@@ -683,7 +684,11 @@
                 </div>
                 <div class="field-row">
                   <label for="sb-in-explore-mode">探索模式 (explore_mode)</label>
-                  <input type="text" id="sb-in-explore-mode" class="input mono" placeholder="如：NONE / NORMAL / EASY" />
+                  <select id="sb-in-explore-mode" class="input mono">
+                    <option value="">(不修改)</option>
+                    <option value="true">开启 (true)</option>
+                    <option value="false">关闭 (false)</option>
+                  </select>
                 </div>
               </div>
               <div class="card-actions">

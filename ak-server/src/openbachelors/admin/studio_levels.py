@@ -1414,6 +1414,8 @@ def search_studio_enemies(
     safe_limit = max(1, min(int(limit or 60), 200))
     q_norm = str(q or "").strip().lower()
     lt_norm = str(level_type or "").strip().upper()
+    if lt_norm == "ALL":
+        lt_norm = ""
 
     if ENEMY_HANDBOOK_TABLE not in const_json_loader:
         return {"ok": True, "total": 0, "enemies": []}

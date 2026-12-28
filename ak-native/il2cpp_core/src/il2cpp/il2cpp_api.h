@@ -47,5 +47,7 @@ static_assert(sizeof(Il2CppApi) == IL2CPP_API_MEMBER_COUNT_2026_10_10 * sizeof(v
 
 // 从已打开的模块句柄解析全部导出；逐个可空（版本差异），返回成功解析的数量。
 int il2cpp_api_resolve(Il2CppApi *api, void *module_handle);
+// 校验运行时必需的核心导出是否齐全（domain_get / domain_assembly_open / thread_*）。
+bool il2cpp_api_has_required_exports(const Il2CppApi *api);
 // 全部置空。
 void il2cpp_api_reset(Il2CppApi *api);

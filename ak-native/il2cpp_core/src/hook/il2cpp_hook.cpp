@@ -143,12 +143,14 @@ int InsnLen(const BYTE *c, int i, bool *rel)
     return -1;
 }
 
-// 指令分类：返回 rsp 净变化（push=-8 / pop=+8 / sub rsp,imm=+imm / add rsp,imm=-imm / 其他=0）；
+// 指令分类：返回 rsp 净变化（push=-8 / pop=+8 / sub rsp,imm=-imm / add rsp,imm=+imm / 其他=0）；
 // 不可钩（ret / call-indirect）返回 INT_MIN 哨兵。
-int ClassifyInsn(const BYTE *c, int i, int *lenOut)
+// ★ 绝不返回或覆盖指令长度：真实指令长度统一由 InsnLen 计算（N-P1-1）。
+int ClassifyInsn(const BYTE *c, int i)
 {
+    const int LIM = 15;
     int k = i;
-    for (;;)
+    while (k < i + LIM)
     {
         BYTE p = c[k];
         if (p == 0xF0 || p == 0xF2 || p == 0xF3 || p == 0x2E || p == 0x36 || p == 0x3E || p == 0x26 ||
@@ -159,12 +161,20 @@ int ClassifyInsn(const BYTE *c, int i, int *lenOut)
         }
         break;
     }
+    if (k >= i + LIM)
+        return 0;
+    BYTE rex = 0;
     if (c[k] >= 0x40 && c[k] <= 0x4F)
+    {
+        rex = c[k];
         k++; // REX
+    }
+    if (k >= i + LIM)
+        return 0;
     BYTE op = c[k];
-    if (op >= 0x50 && op <= 0x57) { *lenOut = k + 1 - i; return -8; }   // push
-    if (op >= 0x58 && op <= 0x5F) { *lenOut = k + 1 - i; return 8; }    // pop
-    if (op == 0xE8) { *lenOut = k + 5 - i; return 0; }                  // call rel32（克隆时重定位）
+    if (op >= 0x50 && op <= 0x57) return -8;   // push
+    if (op >= 0x58 && op <= 0x5F) return 8;    // pop
+    if (op == 0xE8) return 0;                  // call rel32（仅允许出现在搬运区末尾）
     if (op == 0xC3 || op == 0xC2 || op == 0xCA || op == 0xCB) return INT_MIN;
     if (op == 0xFF && (((c[k + 1] >> 3) & 7) == 2)) return INT_MIN;     // call-indirect
     if (op == 0x83 || op == 0x81)                                       // add/sub rsp,imm
@@ -174,27 +184,38 @@ int ClassifyInsn(const BYTE *c, int i, int *lenOut)
         if (reg == 0 || reg == 5)
         {
             int mod = m >> 6, rm = m & 7;
-            bool isRsp = false;
-            if (rm == 4)
-            {
-                if (mod == 3)
-                    isRsp = true;                                    // mod=3,rm=4 -> rsp 寄存器
-                else
-                {
-                    BYTE sib = c[k + 2];
-                    isRsp = ((sib & 7) == 4);                        // SIB base=rsp
-                }
-            }
-            if (isRsp)
+            // 仅寄存器直接寻址 (mod == 3) 且目标确为 RSP (rm == 4 且 REX.B == 0；REX.B=1 为 R12)
+            if (mod == 3 && rm == 4 && ((rex & 1) == 0))
             {
                 bool is32 = (op == 0x81);
-                *lenOut = k + 1 + (is32 ? 5 : 2) - i;
-                int imm = is32 ? *(int *)(c + k + 2) : (signed char)c[k + 2];
-                return (reg == 5) ? -imm : imm;                      // sub rsp -> rsp 减少
+                bool has66 = false;
+                for (int t = i; t < k; ++t)
+                    if (c[t] == 0x66)
+                        has66 = true;
+                int imm = 0;
+                if (is32)
+                {
+                    if (has66 && !(rex & 8))
+                    {
+                        int16_t v16 = 0;
+                        memcpy(&v16, c + k + 2, sizeof(v16));
+                        imm = (int)v16;
+                    }
+                    else
+                    {
+                        int32_t v32 = 0;
+                        memcpy(&v32, c + k + 2, sizeof(v32));
+                        imm = (int)v32;
+                    }
+                }
+                else
+                {
+                    imm = (int)(signed char)c[k + 2];
+                }
+                return (reg == 5) ? -imm : imm; // sub rsp -> rsp 减少
             }
         }
     }
-    *lenOut = 0;                                                        // 其他无 rsp 副作用
     return 0;
 }
 
@@ -309,15 +330,17 @@ struct SavedPatch
 static constexpr int kMaxSavedPatches = 64;
 SavedPatch g_saved[kMaxSavedPatches] = {};
 CRITICAL_SECTION g_savedLock;
-bool g_savedLockReady = false;
+volatile LONG g_savedLockState = 0; // 0=uninit, 1=initing, 2=ready
 
 CRITICAL_SECTION *SavedLock()
 {
-    if (!g_savedLockReady)
+    if (InterlockedCompareExchange(&g_savedLockState, 1, 0) == 0)
     {
         InitializeCriticalSection(&g_savedLock);
-        g_savedLockReady = true;
+        InterlockedExchange(&g_savedLockState, 2);
     }
+    while (InterlockedCompareExchange(&g_savedLockState, 2, 2) != 2)
+        Sleep(0);
     return &g_savedLock;
 }
 
@@ -332,33 +355,77 @@ SavedPatch *FindSaved(void *target, void *detour)
 
 } // namespace
 
+} // namespace
+
 bool InstallDetour(void *target, void *detour, void **outTramp)
 {
+    if (!target || !detour)
+    {
+        if (outTramp)
+            InterlockedExchangePointer(outTramp, nullptr);
+        return false;
+    }
+
+    CRITICAL_SECTION *lk = SavedLock();
+    EnterCriticalSection(lk);
+
+    // N-P1-4: 必须在解码、分配跳板或写目标字节之前拒绝重复安装，防止覆盖原始字节。
+    if (FindSaved(target, nullptr) != nullptr)
+    {
+        LeaveCriticalSection(lk);
+        HLog("detour already installed for target=%p; abort duplicate", target);
+        return false;
+    }
+
+    SavedPatch *sp = nullptr;
+    for (int idx = 0; idx < kMaxSavedPatches; ++idx)
+    {
+        if (!g_saved[idx].used)
+        {
+            sp = &g_saved[idx];
+            break;
+        }
+    }
+    if (!sp)
+    {
+        LeaveCriticalSection(lk);
+        HLog("saved-patch table full; abort detour (target=%p)", target);
+        return false;
+    }
+
     BYTE *src = (BYTE *)target;
     int i = 0, netRsp = 0, nInsn = 0;
     while (i < 16)
     {
         bool rel = false;
         int L = InsnLen(src, i, &rel);
-        if (L < 0)
+        if (L <= 0)
         {
+            LeaveCriticalSection(lk);
             HLog("undecodable insn @%d; abort detour", i);
             return false;
         }
         if (rel && !(L == 5 && (src[i] == 0xE8 || src[i] == 0xE9)))
         {
+            LeaveCriticalSection(lk);
             HLog("rel insn @%d without reloc support; abort detour", i);
             return false;
         }
-        int L2 = 0;
-        int delta = ClassifyInsn(src, i, &L2);
+        // N-P1-2: 若 CALL rel32 (0xE8) 后面还有待搬运指令（i + L < 12 必有 i + L < kLen），
+        // 伪返回地址 src+kLen 会跳过后续被搬运指令导致栈破坏，直接拒绝安装。
+        if (rel && L == 5 && src[i] == 0xE8 && (i + L) < 12)
+        {
+            LeaveCriticalSection(lk);
+            HLog("mid-prologue call rel32 @+%d; abort detour", i);
+            return false;
+        }
+        int delta = ClassifyInsn(src, i);
         if (delta == INT_MIN)
         {
+            LeaveCriticalSection(lk);
             HLog("ret/call-indirect @%d; abort detour", i);
             return false;
         }
-        if (L2)
-            L = L2;
         netRsp += delta;
         i += L;
         nInsn++;
@@ -367,11 +434,13 @@ bool InstallDetour(void *target, void *detour, void **outTramp)
     }
     if (i < 12)
     {
+        LeaveCriticalSection(lk);
         HLog("prologue too short (%d bytes); abort detour", i);
         return false;
     }
     if (i > 32)
     {
+        LeaveCriticalSection(lk);
         HLog("prologue too long (%d bytes); abort detour", i);
         return false;
     }
@@ -387,6 +456,7 @@ bool InstallDetour(void *target, void *detour, void **outTramp)
         tramp = (BYTE *)VirtualAlloc(NULL, 512, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
     if (!tramp)
     {
+        LeaveCriticalSection(lk);
         HLog("VirtualAlloc for trampoline failed");
         return false;
     }
@@ -399,13 +469,31 @@ bool InstallDetour(void *target, void *detour, void **outTramp)
     {
         bool rel = false;
         int L = InsnLen(src, p, &rel);
-        int L2 = 0;
-        ClassifyInsn(src, p, &L2);
-        if (L2)
-            L = L2;
+        if (L <= 0 || p + L > kLen)
+        {
+            LeaveCriticalSection(lk);
+            VirtualFree(tramp, 0, MEM_RELEASE);
+            HLog("re-decode mismatch @+%d (L=%d kLen=%d); abort detour", p, L, kLen);
+            return false;
+        }
         if (rel && L == 5 && src[p] == 0xE8)
         {
-            int64_t tgt = (int64_t)(src + p + 5) + (int32_t)(*(int32_t *)(src + p + 1));
+            // N-P1-2 双重防线：禁止任何非末尾相对 CALL
+            if (p + L < kLen)
+            {
+                LeaveCriticalSection(lk);
+                VirtualFree(tramp, 0, MEM_RELEASE);
+                HLog("mid-prologue call rel32 @+%d (kLen=%d); abort detour", p, kLen);
+                return false;
+            }
+            if (off + 32 + 14 > 512)
+            {
+                LeaveCriticalSection(lk);
+                VirtualFree(tramp, 0, MEM_RELEASE);
+                HLog("trampoline buffer overflow; abort detour");
+                return false;
+            }
+            int64_t tgt = (int64_t)(src + p + 5) + (int32_t)(*(const int32_t *)(src + p + 1));
             // push qword [rip+10] ; jmp qword [rip+12] ; 4B pad ; 伪返回地址 ; 目标地址
             tramp[off] = 0xFF; tramp[off + 1] = 0x35; *(int32_t *)(tramp + off + 2) = 10;
             tramp[off + 6] = 0xFF; tramp[off + 7] = 0x25; *(int32_t *)(tramp + off + 8) = 12;
@@ -419,26 +507,41 @@ bool InstallDetour(void *target, void *detour, void **outTramp)
         }
         else if (rel && L == 5 && src[p] == 0xE9)
         {
-            int64_t tgt = (int64_t)(src + p + 5) + (int32_t)(*(int32_t *)(src + p + 1));
+            if (off + 14 + 14 > 512)
+            {
+                LeaveCriticalSection(lk);
+                VirtualFree(tramp, 0, MEM_RELEASE);
+                HLog("trampoline buffer overflow; abort detour");
+                return false;
+            }
+            int64_t tgt = (int64_t)(src + p + 5) + (int32_t)(*(const int32_t *)(src + p + 1));
             tramp[off] = 0xFF; tramp[off + 1] = 0x25; *(int32_t *)(tramp + off + 2) = 0;
             *(UINT64 *)(tramp + off + 6) = (UINT64)tgt;
             off += 14;
         }
         else
         {
-            memcpy(tramp + off, src + p, L);
+            if (off + L + 14 > 512)
+            {
+                LeaveCriticalSection(lk);
+                VirtualFree(tramp, 0, MEM_RELEASE);
+                HLog("trampoline buffer overflow; abort detour");
+                return false;
+            }
+            memcpy(tramp + off, src + p, (size_t)L);
             // ★ RIP 相对内存操作数必须重定位：克隆到别处后 [rip+disp] 会指向错误地址。
             //   保持「有效地址不变」：new = old + (src+p) - (tramp+off)
             int d = RipRelDispOff(src, p);
             if (d >= 0 && d + 4 <= L)
             {
-                int64_t oldDisp = (int32_t)(*(int32_t *)(src + p + d));
+                int64_t oldDisp = (int32_t)(*(const int32_t *)(src + p + d));
                 int64_t delta = (int64_t)(src + p) - (int64_t)(tramp + off);
                 int64_t newDisp = oldDisp + delta;
                 if (newDisp < INT_MIN || newDisp > INT_MAX)
                 {
-                    HLog("rip-rel disp overflow (near=%d) at +%d; abort detour", (int)trampNear, p);
+                    LeaveCriticalSection(lk);
                     VirtualFree(tramp, 0, MEM_RELEASE);
+                    HLog("rip-rel disp overflow (near=%d) at +%d; abort detour", (int)trampNear, p);
                     return false;
                 }
                 *(int32_t *)(tramp + off + d) = (int32_t)newDisp;
@@ -453,51 +556,48 @@ bool InstallDetour(void *target, void *detour, void **outTramp)
     tramp[off] = 0xFF; tramp[off + 1] = 0x25; *(int32_t *)(tramp + off + 2) = 0;
     *(UINT64 *)(tramp + off + 6) = (UINT64)(src + kLen);
     off += 14;
+    FlushInstructionCache(GetCurrentProcess(), tramp, (size_t)off);
 
-    // 安装跳板
+    // N-P1-5: 写入目标代码页前必须检查 VirtualProtect 返回值。
     DWORD old = 0;
-    // ---- 先存下原始字节（供RemoveDetour 还原）----
+    if (!VirtualProtect(src, (size_t)kLen, PAGE_EXECUTE_READWRITE, &old))
     {
-        CRITICAL_SECTION *lk = SavedLock();
-        EnterCriticalSection(lk);
-        SavedPatch *sp = FindSaved(target, nullptr);
-        if (!sp)
-        {
-            for (int i = 0; i < kMaxSavedPatches; ++i)
-                if (!g_saved[i].used) { sp = &g_saved[i]; break; }
-        }
-        if (!sp)
-        {
-            // 表满：宁可不装，也不要留下无法还原的补丁
-            LeaveCriticalSection(lk);
-            HLog("saved-patch table full; abort detour (target=%p)", target);
-            VirtualFree(tramp, 0, MEM_RELEASE);   // 没装上，跳板也别留着
-            return false;
-        }
-        sp->target = target;
-        sp->len    = kLen;
-        sp->detour = detour;
-        sp->tramp  = tramp;
-        memcpy(sp->orig, src, kLen);
-        sp->used   = true;
+        DWORD err = GetLastError();
         LeaveCriticalSection(lk);
+        VirtualFree(tramp, 0, MEM_RELEASE);
+        HLog("InstallDetour: VirtualProtect failed (target=%p err=%lu); abort detour",
+             target, (unsigned long)err);
+        return false;
     }
 
-    VirtualProtect(src, kLen, PAGE_EXECUTE_READWRITE, &old);
+    // 登记原始字节（仅在确定具备写权限后再占用表槽）
+    sp->target = target;
+    sp->len    = kLen;
+    sp->detour = detour;
+    sp->tramp  = tramp;
+    memcpy(sp->orig, src, (size_t)kLen);
+    sp->used   = true;
+
+    // N-P1-3: 必须在写入跳转补丁并刷新指令缓存之前发布 *outTramp 并施加内存屏障，
+    // 确保并发进入 detour 的任意线程都能读到有效且已刷新指令缓存的 trampoline。
+    if (outTramp)
+        InterlockedExchangePointer(outTramp, (void *)tramp);
+    MemoryBarrier();
+
     src[0] = 0x48; src[1] = 0xB8; *(UINT64 *)(src + 2) = (UINT64)detour;   // mov rax, detour
     src[10] = 0xFF; src[11] = 0xE0;                                        // jmp rax
     for (int t = 12; t < kLen; ++t)
         src[t] = 0x90;                                                     // NOP 填充
-    VirtualProtect(src, kLen, old, &old);
-    FlushInstructionCache(GetCurrentProcess(), src, kLen);
+    DWORD dummyOld = 0;
+    VirtualProtect(src, (size_t)kLen, old, &dummyOld);
+    FlushInstructionCache(GetCurrentProcess(), src, (size_t)kLen);
+
+    LeaveCriticalSection(lk);
 
     HLog("detour installed: target=%p kLen=%d insns=%d netRsp=%d tramp=%p", target, kLen, nInsn, netRsp,
          (void *)tramp);
-    *outTramp = (void *)tramp;
     return true;
 }
-
-} // namespace
 
 // 按 "命名空间.类名" 解析类。刻意只用定长 C 缓冲 + il2cpp 导出表，不碰 std::string/std::vector：
 // 一旦依赖 libstdc++ 的 STL，链接器会连带拉入 EH/emutls 目标文件，而 libgcc 的 emutls 又引用
@@ -546,9 +646,12 @@ void SetLogger(LogFn fn)
     g_log = fn;
 }
 
-static bool RestorePatch(void *target, void **outTramp)
+static bool RestorePatch(void *target, void **outTramp, bool *outFound = nullptr)
 {
     if (outTramp) *outTramp = nullptr;
+    if (outFound) *outFound = false;
+    if (!target) return false;
+
     CRITICAL_SECTION *lk = SavedLock();
     EnterCriticalSection(lk);
     SavedPatch *sp = FindSaved(target, nullptr);
@@ -557,25 +660,94 @@ static bool RestorePatch(void *target, void **outTramp)
         LeaveCriticalSection(lk);
         return false;
     }
-    int kLen = sp->len;
-    BYTE orig[32];
-    memcpy(orig, sp->orig, kLen);
-    void *tramp = sp->tramp;
-    sp->used = false;                       // 先释放记录，避免还原失败时卡在表里
-    LeaveCriticalSection(lk);
+    if (outFound) *outFound = true;
 
+    int kLen = sp->len;
+    void *tramp = sp->tramp;
     DWORD old = 0;
-    if (!VirtualProtect(target, kLen, PAGE_EXECUTE_READWRITE, &old))
+    if (!VirtualProtect(target, (size_t)kLen, PAGE_EXECUTE_READWRITE, &old))
     {
-        HLog("RemoveDetour: VirtualProtect failed (target=%p err=%lu)", target, GetLastError());
+        DWORD err = GetLastError();
+        // N-P1-5: VirtualProtect 失败时绝不能清掉 sp->used，否则记录丢失且目标仍指向 detour。
+        LeaveCriticalSection(lk);
+        HLog("RestorePatch: VirtualProtect failed (target=%p err=%lu)", target, (unsigned long)err);
         return false;
     }
-    memcpy(target, orig, kLen);
-    VirtualProtect(target, kLen, old, &old);
-    FlushInstructionCache(GetCurrentProcess(), target, kLen);
+    memcpy(target, sp->orig, (size_t)kLen);
+    DWORD dummyOld = 0;
+    VirtualProtect(target, (size_t)kLen, old, &dummyOld);
+    FlushInstructionCache(GetCurrentProcess(), target, (size_t)kLen);
+
+    // 仅在 VirtualProtect + memcpy 成功后释放记录
+    sp->used = false;
+    sp->target = nullptr;
+    sp->detour = nullptr;
+    sp->tramp = nullptr;
+    sp->len = 0;
+    LeaveCriticalSection(lk);
+
     if (outTramp) *outTramp = tramp;
-    HLog("RemoveDetour: restored %d bytes at %p (tramp %p deferred)", kLen, target, tramp);
+    HLog("RestorePatch: restored %d bytes at %p (tramp %p deferred)", kLen, target, tramp);
     return true;
+}
+
+int RestoreAllDetours(void **outTramps, int maxTramps, int *outTrampCount, int *outFailed)
+{
+    if (outTrampCount) *outTrampCount = 0;
+    if (outFailed) *outFailed = 0;
+
+    void *targets[kMaxSavedPatches] = {};
+    int targetCount = 0;
+    {
+        CRITICAL_SECTION *lk = SavedLock();
+        EnterCriticalSection(lk);
+        for (int i = 0; i < kMaxSavedPatches; ++i)
+        {
+            if (g_saved[i].used && targetCount < kMaxSavedPatches)
+                targets[targetCount++] = g_saved[i].target;
+        }
+        LeaveCriticalSection(lk);
+    }
+
+    int trampCount = 0;
+    int restored = 0;
+    int failed = 0;
+    for (int i = 0; i < targetCount; ++i)
+    {
+        void *tramp = nullptr;
+        bool found = false;
+        if (RestorePatch(targets[i], &tramp, &found))
+        {
+            ++restored;
+            if (tramp)
+            {
+                if (outTramps && trampCount < maxTramps)
+                    outTramps[trampCount++] = tramp;
+                else
+                    HLog("RestoreAllDetours: outTramps full (max=%d), deferring leak of %p to avoid UAF",
+                         maxTramps, tramp);
+            }
+        }
+        else if (found)
+        {
+            ++failed;
+        }
+    }
+
+    if (outTrampCount) *outTrampCount = trampCount;
+    if (outFailed) *outFailed = failed;
+    return restored;
+}
+
+void FreeRestoredTrampolines(void *const *tramps, int count)
+{
+    if (!tramps || count <= 0)
+        return;
+    for (int i = 0; i < count; ++i)
+    {
+        if (tramps[i])
+            VirtualFree(tramps[i], 0, MEM_RELEASE);
+    }
 }
 
 // 还原某个函数体的原始字节（撤掉 detour）。成功返回 true。
@@ -597,38 +769,14 @@ bool RemoveDetour(void *target)
 
 int RemoveAllDetours()
 {
-    void *targets[kMaxSavedPatches] = {};
-    int targetCount = 0;
-    {
-        CRITICAL_SECTION *lk = SavedLock();
-        EnterCriticalSection(lk);
-        for (int i = 0; i < kMaxSavedPatches; ++i)
-        {
-            if (g_saved[i].used && targetCount < kMaxSavedPatches)
-                targets[targetCount++] = g_saved[i].target;
-        }
-        LeaveCriticalSection(lk);
-    }
-
     void *tramps[kMaxSavedPatches] = {};
     int trampCount = 0;
-    int restored = 0;
-    for (int i = 0; i < targetCount; ++i)
-    {
-        void *tramp = nullptr;
-        if (RestorePatch(targets[i], &tramp))
-        {
-            ++restored;
-            if (tramp && trampCount < kMaxSavedPatches)
-                tramps[trampCount++] = tramp;
-        }
-    }
-
+    int failed = 0;
+    int restored = RestoreAllDetours(tramps, kMaxSavedPatches, &trampCount, &failed);
     if (trampCount > 0)
     {
         Sleep(50);
-        for (int i = 0; i < trampCount; ++i)
-            VirtualFree(tramps[i], 0, MEM_RELEASE);
+        FreeRestoredTrampolines(tramps, trampCount);
     }
     return restored;
 }

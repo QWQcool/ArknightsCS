@@ -30,6 +30,9 @@ int ArkReflectRebuildIndex();
 // 换代计数：每次索引替换 +1。UI 拿它判断"表换过了，要重扫搜索缓存"。
 int ArkReflectIndexGen();
 
+// 释放反射类索引缓冲（仅在所有消费者与工作线程排空后由 AkMod_Shutdown 调用）。
+void ArkReflectShutdown();
+
 int  ArkReflectClassCount();
 const ArkClassEntry *ArkReflectClassAt(int i);
 

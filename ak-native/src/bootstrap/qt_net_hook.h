@@ -19,6 +19,7 @@ struct AkQtNetStatus {
 };
 
 bool AkQtNetHook_Install(const AkConfig *cfg);
+void AkQtNetHook_UpdateConfig(const AkConfig *cfg);
 void AkQtNetHook_Poll();
 void AkQtNetHook_Shutdown();
 void AkQtNetHook_GetStatus(AkQtNetStatus *out);

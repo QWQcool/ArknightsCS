@@ -28,6 +28,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
+#include <vector>
 
 namespace ir = il2cpp::runtime;
 
@@ -40,6 +42,8 @@ static char          g_instNote[ARK_OBJ_MAX][48];   // "静态字段名" 之类�
 static volatile LONG g_instCount = 0;
 static volatile LONG g_enumBusy  = 0;
 static volatile LONG g_enumErr   = 0;
+static std::mutex    g_objMu;
+static std::vector<unsigned> g_pendingUnpin;
 
 static Il2CppClass *volatile g_selClass = nullptr;
 static char          g_selClassName[192] = { 0 };
@@ -71,27 +75,142 @@ static ArkInspNode   g_editNode;
 static int           g_editOpen = 0;
 static char          g_editText[64] = { 0 };
 
+// ================================================================ 句柄安全释放
+static void QueueUnpinLocked(unsigned h)
+{
+    if (h != 0)
+        g_pendingUnpin.push_back(h);
+}
+
+static void FlushPendingUnpinsOnAttachedThread()
+{
+    if (!ir::Ready() || !ir::Domain())
+        return;
+    Il2CppApi &api = ir::Api();
+    if (!api.il2cpp_gchandle_free)
+        return;
+
+    bool attachedTemporarily = false;
+    Il2CppThread *th = nullptr;
+    if (api.il2cpp_thread_current)
+    {
+        if (!api.il2cpp_thread_current())
+        {
+            if (!api.il2cpp_thread_attach)
+                return;
+            th = api.il2cpp_thread_attach(ir::Domain());
+            if (!th)
+                return;
+            attachedTemporarily = true;
+        }
+    }
+
+    std::vector<unsigned> toFree;
+    {
+        std::lock_guard<std::mutex> lk(g_objMu);
+        if (g_pendingUnpin.empty())
+        {
+            if (attachedTemporarily && th && api.il2cpp_thread_detach)
+                api.il2cpp_thread_detach(th);
+            return;
+        }
+        toFree.swap(g_pendingUnpin);
+    }
+
+    for (unsigned h : toFree)
+        ArkGcUnpin(h);
+
+    if (attachedTemporarily && th && api.il2cpp_thread_detach)
+        api.il2cpp_thread_detach(th);
+}
+
+static void FlushHandlesTask(void *ud)
+{
+    (void)ud;
+    ArkGuardSetAction("obj.unpin");
+    FlushPendingUnpinsOnAttachedThread();
+}
+
 // ================================================================ 对外共享
-Il2CppClass *ArkSelClass()     { return g_selClass; }
+Il2CppClass *ArkSelClass()
+{
+    std::lock_guard<std::mutex> lk(g_objMu);
+    return g_selClass;
+}
 const char  *ArkSelClassName() { return g_selClassName; }
-unsigned int ArkSelObject()    { return g_thisSelKeep; }
+unsigned int ArkSelObject()
+{
+    std::lock_guard<std::mutex> lk(g_objMu);
+    return g_thisSelKeep;
+}
 
 void ArkSelSetClass(Il2CppClass *k)
 {
-    if (g_selClass == k) return;
-    g_selClass = k;
-    g_selClassName[0] = 0;
-    if (k)
+    bool needFlush = false;
     {
-        Il2CppApi &api = ir::Api();
-        const char *ns = api.il2cpp_class_get_namespace ? api.il2cpp_class_get_namespace(k) : "";
-        const char *nm = api.il2cpp_class_get_name ? api.il2cpp_class_get_name(k) : "?";
-        if (ns && ns[0])
-            _snprintf_s(g_selClassName, sizeof(g_selClassName), _TRUNCATE, "%s.%s", ns, nm);
-        else
-            _snprintf_s(g_selClassName, sizeof(g_selClassName), _TRUNCATE, "%s", nm);
+        std::lock_guard<std::mutex> lk(g_objMu);
+        if (g_selClass == k) return;
+        g_selClass = k;
+        g_selClassName[0] = 0;
+        if (k)
+        {
+            Il2CppApi &api = ir::Api();
+            const char *ns = api.il2cpp_class_get_namespace ? api.il2cpp_class_get_namespace(k) : "";
+            const char *nm = api.il2cpp_class_get_name ? api.il2cpp_class_get_name(k) : "?";
+            if (ns && ns[0])
+                _snprintf_s(g_selClassName, sizeof(g_selClassName), _TRUNCATE, "%s.%s", ns, nm);
+            else
+                _snprintf_s(g_selClassName, sizeof(g_selClassName), _TRUNCATE, "%s", nm);
+        }
+
+        // 切换类时统一排队释放旧实例列表与旧选中对象的 GCHandle，防止句柄泄漏与跨类误调用
+        const int old = (int)InterlockedCompareExchange(&g_instCount, 0, 0);
+        for (int i = 0; i < old; ++i)
+        {
+            QueueUnpinLocked(g_inst[i]);
+            g_inst[i] = 0;
+            g_instNote[i][0] = 0;
+        }
+        InterlockedExchange(&g_instCount, 0);
+
+        if (g_thisSelKeep)
+        {
+            QueueUnpinLocked(g_thisSelKeep);
+            g_thisSelKeep = 0;
+        }
+        g_thisSel = 0;
+        g_thisName[0] = 0;
+        needFlush = !g_pendingUnpin.empty();
     }
-    InterlockedExchange(&g_instCount, 0);
+    ArkInspReset();
+    if (needFlush)
+        ArkTaskPost(FlushHandlesTask, nullptr, "obj.unpin");
+}
+
+void ArkObjShutdown()
+{
+    {
+        std::lock_guard<std::mutex> lk(g_objMu);
+        const int old = (int)InterlockedCompareExchange(&g_instCount, 0, 0);
+        for (int i = 0; i < old; ++i)
+        {
+            QueueUnpinLocked(g_inst[i]);
+            g_inst[i] = 0;
+            g_instNote[i][0] = 0;
+        }
+        InterlockedExchange(&g_instCount, 0);
+        if (g_thisSelKeep)
+        {
+            QueueUnpinLocked(g_thisSelKeep);
+            g_thisSelKeep = 0;
+        }
+        g_thisSel = 0;
+        g_thisName[0] = 0;
+        g_selClass = nullptr;
+        g_selClassName[0] = 0;
+    }
+    ArkInspReset();
+    FlushPendingUnpinsOnAttachedThread();
 }
 
 // ================================================================ 任务
@@ -101,10 +220,18 @@ static void EnumTask(void *ud)
     ArkGuardSetAction("obj.enum");
 
     // 先放掉上一批句柄，否则每枚举一次泄漏一屏 gchandle
-    const int old = (int)InterlockedCompareExchange(&g_instCount, 0, 0);
-    for (int i = 0; i < old; ++i)
-        ArkGcUnpin(g_inst[i]);
-    InterlockedExchange(&g_instCount, 0);
+    {
+        std::lock_guard<std::mutex> lk(g_objMu);
+        const int old = (int)InterlockedCompareExchange(&g_instCount, 0, 0);
+        for (int i = 0; i < old; ++i)
+        {
+            QueueUnpinLocked(g_inst[i]);
+            g_inst[i] = 0;
+            g_instNote[i][0] = 0;
+        }
+        InterlockedExchange(&g_instCount, 0);
+    }
+    FlushPendingUnpinsOnAttachedThread();
 
     if (!k)
     {
@@ -117,6 +244,7 @@ static void EnumTask(void *ud)
     static Il2CppObject *raw[ARK_OBJ_MAX];
     const int got = ArkGcEnumObjects(k, raw, ARK_OBJ_MAX, 1);
 
+    unsigned newInst[ARK_OBJ_MAX] = {};
     int w = 0;
     if (got > 0)
     {
@@ -124,26 +252,55 @@ static void EnumTask(void *ud)
         {
             if (!raw[i]) continue;
             const unsigned h = ArkGcPin(raw[i]);
-            if (h) { g_instNote[w][0] = 0; g_inst[w++] = h; }
+            if (h) newInst[w++] = h;
         }
     }
-    InterlockedExchange(&g_enumErr, got < 0 ? -got : 0);
-    InterlockedExchange(&g_instCount, w);
-    InterlockedExchange(&g_enumBusy, 0);
+
+    bool staleClass = false;
+    unsigned keepHandle = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_objMu);
+        if (g_selClass != k)
+        {
+            staleClass = true;
+            for (int i = 0; i < w; ++i)
+                QueueUnpinLocked(newInst[i]);
+            w = 0;
+        }
+        else
+        {
+            for (int i = 0; i < w; ++i)
+            {
+                g_inst[i] = newInst[i];
+                g_instNote[i][0] = 0;
+            }
+            InterlockedExchange(&g_enumErr, got < 0 ? -got : 0);
+            InterlockedExchange(&g_instCount, w);
+            keepHandle = g_thisSelKeep;
+            g_thisSel = 0;
+        }
+    }
+    if (staleClass)
+        FlushPendingUnpinsOnAttachedThread();
 
     // 列表句柄全换了 ⇒ 旧的"高亮句柄"已经失效，必须重新认领。
-    // 正在检查的对象本身还活着（g_thisSelKeep 钉着），在新列表里按指针找回来即可。
-    g_thisSel = 0;
-    Il2CppObject *keepObj = ArkGcTarget(g_thisSelKeep);
-    if (keepObj)
+    if (!staleClass && keepHandle)
     {
-        for (int i = 0; i < w; ++i)
+        Il2CppObject *keepObj = ArkGcTarget(keepHandle);
+        if (keepObj)
         {
-            if (ArkGcTarget(g_inst[i]) == keepObj) { g_thisSel = g_inst[i]; break; }
+            std::lock_guard<std::mutex> lk(g_objMu);
+            const int curW = (int)InterlockedCompareExchange(&g_instCount, 0, 0);
+            for (int i = 0; i < curW; ++i)
+            {
+                if (ArkGcTarget(g_inst[i]) == keepObj) { g_thisSel = g_inst[i]; break; }
+            }
         }
     }
+    InterlockedExchange(&g_enumBusy, 0);
 
-    Log("[obj] 枚举 %s：%d 个实例", g_selClassName, w);
+    if (!staleClass)
+        Log("[obj] 枚举 %s：%d 个实例", g_selClassName, w);
 }
 
 void ArkObjRequestEnum();   // 前置声明，定义在下面
@@ -156,14 +313,24 @@ static void ScanStaticsTask(void *ud)
     Il2CppClass *k = (Il2CppClass *)ud;
     ArkGuardSetAction("obj.statics");
 
-    const int old = (int)InterlockedCompareExchange(&g_instCount, 0, 0);
-    for (int i = 0; i < old; ++i)
-        ArkGcUnpin(g_inst[i]);
-    InterlockedExchange(&g_instCount, 0);
+    {
+        std::lock_guard<std::mutex> lk(g_objMu);
+        const int old = (int)InterlockedCompareExchange(&g_instCount, 0, 0);
+        for (int i = 0; i < old; ++i)
+        {
+            QueueUnpinLocked(g_inst[i]);
+            g_inst[i] = 0;
+            g_instNote[i][0] = 0;
+        }
+        InterlockedExchange(&g_instCount, 0);
+    }
+    FlushPendingUnpinsOnAttachedThread();
 
     if (!k) { InterlockedExchange(&g_enumBusy, 0); return; }
 
     Il2CppApi &api = ir::Api();
+    unsigned newInst[ARK_OBJ_MAX] = {};
+    char newNotes[ARK_OBJ_MAX][48] = {};
     int w = 0;
     int hits = 0;
 
@@ -193,9 +360,9 @@ static void ScanStaticsTask(void *ud)
             const unsigned h = ArkGcPin(v);
             if (!h) continue;
 
-            g_inst[w] = h;
+            newInst[w] = h;
             const char *fn = api.il2cpp_field_get_name ? api.il2cpp_field_get_name(f) : "?";
-            _snprintf_s(g_instNote[w], sizeof(g_instNote[w]), _TRUNCATE, "%s", fn ? fn : "?");
+            _snprintf_s(newNotes[w], sizeof(newNotes[w]), _TRUNCATE, "%s", fn ? fn : "?");
             ++w;
             ++hits;
             if (w >= ARK_OBJ_MAX) break;
@@ -203,10 +370,31 @@ static void ScanStaticsTask(void *ud)
         cur = api.il2cpp_class_get_parent ? api.il2cpp_class_get_parent(cur) : nullptr;
     }
 
-    InterlockedExchange(&g_enumErr, 0);
-    InterlockedExchange(&g_instCount, w);
+    bool staleClass = false;
+    {
+        std::lock_guard<std::mutex> lk(g_objMu);
+        if (g_selClass != k)
+        {
+            staleClass = true;
+            for (int i = 0; i < w; ++i)
+                QueueUnpinLocked(newInst[i]);
+        }
+        else
+        {
+            for (int i = 0; i < w; ++i)
+            {
+                g_inst[i] = newInst[i];
+                memcpy(g_instNote[i], newNotes[i], sizeof(g_instNote[i]));
+            }
+            InterlockedExchange(&g_enumErr, 0);
+            InterlockedExchange(&g_instCount, w);
+        }
+    }
+    if (staleClass)
+        FlushPendingUnpinsOnAttachedThread();
     InterlockedExchange(&g_enumBusy, 0);
-    Log("[obj] 静态字段扫描 %s：%d 个实例", g_selClassName, hits);
+    if (!staleClass)
+        Log("[obj] 静态字段扫描 %s：%d 个实例", g_selClassName, hits);
 }
 
 static void RequestScanStatics()
@@ -236,7 +424,13 @@ static void TreeTask(void *ud)
 {
     (void)ud;
     ArkGuardSetAction("obj.tree");
-    Il2CppObject *root = ArkGcTarget(g_thisSelKeep);
+    FlushPendingUnpinsOnAttachedThread();
+    unsigned keep = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_objMu);
+        keep = g_thisSelKeep;
+    }
+    Il2CppObject *root = keep ? ArkGcTarget(keep) : nullptr;
     if (root)
         ArkInspBuild(root, nullptr, g_depth, g_items);
     else
@@ -252,24 +446,50 @@ static void SelectTask(void *ud)
     ArkGuardSetAction("obj.select");
 
     const unsigned listHandle = (unsigned)(uintptr_t)ud;
-    Il2CppObject *target = ArkGcTarget(listHandle);
-
-    if (g_thisSelKeep)
+    Il2CppObject *target = nullptr;
+    bool validInCurrentList = false;
     {
-        ArkGcUnpin(g_thisSelKeep);
-        g_thisSelKeep = 0;
+        std::lock_guard<std::mutex> lk(g_objMu);
+        const int curN = (int)InterlockedCompareExchange(&g_instCount, 0, 0);
+        for (int i = 0; i < curN; ++i)
+        {
+            if (g_inst[i] == listHandle)
+            {
+                validInCurrentList = true;
+                break;
+            }
+        }
+        if (validInCurrentList)
+            target = ArkGcTarget(listHandle);
     }
-    g_thisSel = listHandle;
+
+    unsigned newKeep = target ? ArkGcPin(target) : 0;
+    {
+        std::lock_guard<std::mutex> lk(g_objMu);
+        if (g_thisSelKeep)
+        {
+            QueueUnpinLocked(g_thisSelKeep);
+            g_thisSelKeep = 0;
+        }
+        if (validInCurrentList && target)
+        {
+            g_thisSel = listHandle;
+            g_thisSelKeep = newKeep;
+            newKeep = 0;
+        }
+        else
+        {
+            g_thisSel = 0;
+            if (newKeep) QueueUnpinLocked(newKeep);
+            target = nullptr;
+        }
+    }
+    FlushPendingUnpinsOnAttachedThread();
 
     if (target)
-    {
-        g_thisSelKeep = ArkGcPin(target);
         ArkInspBuild(target, nullptr, g_depth, g_items);
-    }
     else
-    {
         ArkInspReset();
-    }
 
     InterlockedIncrement(&g_treeGen);
     InterlockedExchange(&g_treeBusy, 0);
@@ -439,30 +659,46 @@ static void DrawInstanceList()
     else if (err == 2) { ImGui::SameLine(); ImGui::TextColored(ImVec4(1, 0.5f, 0.4f, 1), "没有 IL2CPP 域"); }
 
     ImGui::BeginChild("##inst", ImVec2(0, 150), ImGuiChildFlags_Border);
-    const int n = (int)InterlockedCompareExchange(&g_instCount, 0, 0);
-    for (int i = 0; i < n; ++i)
+    struct InstSnap { unsigned handle; Il2CppObject *obj; char note[48]; };
+    std::vector<InstSnap> snaps;
+    unsigned curSel = 0;
     {
-        Il2CppObject *obj = ArkGcTarget(g_inst[i]);
-        char label[160];
-        if (obj)
+        std::lock_guard<std::mutex> lk(g_objMu);
+        const int n = (int)InterlockedCompareExchange(&g_instCount, 0, 0);
+        snaps.reserve((size_t)n);
+        curSel = g_thisSel;
+        for (int i = 0; i < n; ++i)
         {
-            if (g_instNote[i][0])
+            InstSnap s{};
+            s.handle = g_inst[i];
+            s.obj = ArkGcTarget(g_inst[i]);
+            memcpy(s.note, g_instNote[i], sizeof(s.note));
+            snaps.push_back(s);
+        }
+    }
+    for (int i = 0; i < (int)snaps.size(); ++i)
+    {
+        const auto &s = snaps[i];
+        char label[160];
+        if (s.obj)
+        {
+            if (s.note[0])
                 _snprintf_s(label, sizeof(label), _TRUNCATE, "#%d  %p  <%s>###i%d",
-                            i, (void *)obj, g_instNote[i], i);
+                            i, (void *)s.obj, s.note, i);
             else
-                _snprintf_s(label, sizeof(label), _TRUNCATE, "#%d  %p###i%d", i, (void *)obj, i);
+                _snprintf_s(label, sizeof(label), _TRUNCATE, "#%d  %p###i%d", i, (void *)s.obj, i);
         }
         else
             _snprintf_s(label, sizeof(label), _TRUNCATE, "#%d  (已回收)###i%d", i, i);
 
-        const bool sel = (g_thisSel == g_inst[i]);
+        const bool sel = (curSel == s.handle);
         if (ImGui::Selectable(label, sel))
         {
             _snprintf_s(g_thisName, sizeof(g_thisName), _TRUNCATE, "%s", label);
-            RequestSelect(g_inst[i]);
+            RequestSelect(s.handle);
         }
     }
-    if (n == 0)
+    if (snaps.empty())
         ImGui::TextDisabled("（空。没选类，或这个类当前没有活实例）");
     ImGui::EndChild();
 }

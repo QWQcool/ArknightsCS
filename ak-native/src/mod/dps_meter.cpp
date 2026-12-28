@@ -68,6 +68,7 @@ Il2CppObject                           *g_activeBc = nullptr;
 std::atomic<bool> g_visible{true};
 std::atomic<bool> g_autoUpload{true};
 std::atomic<bool> g_il2cppReady{false};
+std::atomic<bool> g_stageIdReady{false};
 bool              g_f6Down = false;
 
 int64_t g_fpOneRaw = (1LL << 32);
@@ -358,7 +359,8 @@ void ResolveStageIdReflection()
 
 std::string TryReadStageId(Il2CppObject *bc)
 {
-    if (!bc) return "unknown_stage";
+    if (!bc || !g_stageIdReady.load(std::memory_order_acquire))
+        return "unknown_stage";
     std::string sid;
     if (g_miBcGetStageId)
         sid = Il2CppStringToUtf8(InvokeChecked(g_miBcGetStageId, bc, nullptr));
@@ -538,6 +540,7 @@ void OnIl2CppReady(int64_t fpOneRaw, int32_t modValueSize)
 
     ResolveDamageTypeEnum();
     ResolveStageIdReflection();
+    g_stageIdReady.store(true, std::memory_order_release);
 
     bool hasValAccessor = (g_miModGetFinalDelta && g_deltaValSize != 0) ||
                           (g_miModGetValue && g_valueValSize != 0);
@@ -592,7 +595,7 @@ void OnBattleTick(Il2CppObject *bc)
 
 void OnModifierApplied(Il2CppObject *target, Il2CppObject *mod)
 {
-    if (!g_il2cppReady.load(std::memory_order_relaxed) || !mod)
+    if (!g_il2cppReady.load(std::memory_order_acquire) || !mod)
         return;
 
     {
@@ -989,6 +992,7 @@ bool IsAutoUpload()
 
 void Shutdown()
 {
+    g_stageIdReady.store(false, std::memory_order_release);
     g_il2cppReady.store(false, std::memory_order_release);
     g_f6Down = false;
 

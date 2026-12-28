@@ -2,10 +2,12 @@
 
 export const state = {
   playerId: "",
+  playerEpoch: 0,
   status: null,
   rlv2: null,
   trainer: null,
   specialOps: null,
+  lastImportPreview: null,
   relicTheme: "rogue_5",
   endingsTheme: "",
   seasons: null,
@@ -23,6 +25,7 @@ export const state = {
   replays: [],
   studioPacks: [],
   studioPack: null,
+  studioPackOriginalId: "",
   studioZoneIdx: 0,
   studioSelectedNodeId: "",
   studioLinkMode: false,
@@ -35,13 +38,22 @@ export const state = {
   studioSummary: null,
   studioStories: [],
   studioStory: null,
+  studioStoryOriginalId: "",
   studioActiveStoryId: "",
   studioSelectedSceneIdx: 0,
   studioChars: [],
   studioChar: null,
+  studioCharOriginalId: "",
   studioIllustList: [],
   studioLevels: [],
   studioLevel: null,
+  studioLevelOriginalId: "",
+  studioDirty: {
+    pack: false,
+    story: false,
+    char: false,
+    level: false,
+  },
   studioLevelMode: "paint",
   studioActiveTile: "tile_road",
   studioSelectedRouteIdx: 0,
@@ -113,6 +125,42 @@ export function toast(msg, kind = "ok") {
   setTimeout(() => el.remove(), 3400);
 }
 
+export function bumpPlayerEpoch() {
+  state.playerEpoch = (state.playerEpoch || 0) + 1;
+  return state.playerEpoch;
+}
+
+export function isStalePlayerEpoch(reqEpoch, reqPlayerId) {
+  if (reqEpoch !== state.playerEpoch) return true;
+  if (reqPlayerId !== undefined && reqPlayerId !== state.playerId) return true;
+  return false;
+}
+
+export function formatApiErrorDetail(rawDetail, fallback = "Request failed") {
+  if (rawDetail == null || rawDetail === "") return fallback;
+  if (typeof rawDetail === "string") return rawDetail;
+  if (Array.isArray(rawDetail)) {
+    const parts = rawDetail
+      .map((item) => {
+        if (typeof item === "string") return item;
+        if (item && typeof item === "object") {
+          const loc = Array.isArray(item.loc)
+            ? item.loc.filter((seg) => seg !== "body").join(".")
+            : "";
+          const msg = item.msg || item.message || JSON.stringify(item);
+          return loc ? `${loc}: ${msg}` : String(msg);
+        }
+        return String(item);
+      })
+      .filter(Boolean);
+    return parts.length ? parts.join("; ") : fallback;
+  }
+  if (typeof rawDetail === "object") {
+    return rawDetail.msg || rawDetail.message || JSON.stringify(rawDetail);
+  }
+  return String(rawDetail);
+}
+
 export async function api(path, opts = {}) {
   const fetchOpts = {
     method: opts.method || "GET",
@@ -124,7 +172,7 @@ export async function api(path, opts = {}) {
   const resp = await fetch(path, fetchOpts);
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
-    const detail = data.detail || data.error || `HTTP ${resp.status}`;
+    const detail = formatApiErrorDetail(data.detail ?? data.error, `HTTP ${resp.status}`);
     throw new Error(detail);
   }
   return data;

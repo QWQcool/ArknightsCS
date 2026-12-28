@@ -21,8 +21,17 @@ namespace hook
 typedef void (*LogFn)(const char *line);
 void SetLogger(LogFn fn);
 
+// 安装 x64 函数体 detour，并在改写目标字节前通过内存屏障发布 *outTramp。
+bool InstallDetour(void *target, void *detour, void **outTramp);
+
 // 通用 x64 函数体 detour。成功返回可调用原函数的 trampoline，失败返回 nullptr。
 void *Detour(void *target, void *detour);
+
+// 两阶段卸钩（防热重载 trampoline UAF）：
+//   1) RestoreAllDetours 仅恢复全部目标函数的原始字节并收集待释放的 trampoline；
+//   2) 调用方等待全部 detour 回调排空后，再调用 FreeRestoredTrampolines 释放内存。
+int  RestoreAllDetours(void **outTramps, int maxTramps, int *outTrampCount, int *outFailed = nullptr);
+void FreeRestoredTrampolines(void *const *tramps, int count);
 
 // 还原函数体的原始字节（撤掉 detour）。热重载的 EspUnload 必须调用 ——
 // 函数体跳板写在目标模块（GameAssembly）的代码页里，不在我们镜像内，

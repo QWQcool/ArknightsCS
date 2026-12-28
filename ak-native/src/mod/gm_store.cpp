@@ -29,6 +29,7 @@ std::atomic<int>           g_tickCounter{0};
 
 ServerStatus                  g_status;
 Rlv2State                     g_rlv2;
+uint64_t                      g_playerGen = 1;
 RelicCatalogSnapshot          g_catalog;
 std::string                   g_presetsTheme = "rogue_5";
 std::vector<Rlv2Preset>       g_presets;
@@ -74,21 +75,34 @@ std::string ExtractErrorDetail(const ak::admin_client::HttpResponse &r)
     return "HTTP " + std::to_string(r.status_code);
 }
 
-std::string PlayerQuerySuffix()
+void CapturePlayerContext(std::string &outPlayerId, uint64_t &outGen)
 {
-    std::string pid = GetSelectedPlayer();
+    std::lock_guard<std::mutex> lk(g_mu);
+    outPlayerId = !g_status.selected_player.empty() ? g_status.selected_player : g_status.default_player;
+    outGen = g_playerGen;
+}
+
+bool IsPlayerContextCurrentLocked(const std::string &expectedPlayer, uint64_t expectedGen)
+{
+    if (expectedGen != g_playerGen)
+        return false;
+    std::string curPlayer = !g_status.selected_player.empty() ? g_status.selected_player : g_status.default_player;
+    if (!expectedPlayer.empty() && !curPlayer.empty() && expectedPlayer != curPlayer)
+        return false;
+    return true;
+}
+
+std::string PlayerQuerySuffixFor(const std::string &pid)
+{
     if (pid.empty()) return "";
     return "?player_id=" + ak::admin_client::UrlEncode(pid);
 }
 
-ak::json::Value WithSelectedPlayer(ak::json::Value obj)
+ak::json::Value WithPlayerId(ak::json::Value obj, const std::string &pid)
 {
     if (!obj.IsObject()) obj = ak::json::Value::MakeObject();
-    if (!obj.Has("player_id"))
-    {
-        std::string pid = GetSelectedPlayer();
-        if (!pid.empty()) obj["player_id"] = pid;
-    }
+    if (!obj.Has("player_id") && !pid.empty())
+        obj["player_id"] = pid;
     return obj;
 }
 
@@ -198,7 +212,9 @@ Rlv2State ParseRlv2State(const ak::json::Value &v)
     return st;
 }
 
-void ApplyRlv2StateAndSyncTheme(const ak::json::Value &stateVal)
+bool ApplyRlv2StateAndSyncTheme(const ak::json::Value &stateVal,
+                                const std::string &expectedPlayer,
+                                uint64_t expectedGen)
 {
     Rlv2State parsed = ParseRlv2State(stateVal);
     std::string activeTheme;
@@ -207,6 +223,14 @@ void ApplyRlv2StateAndSyncTheme(const ak::json::Value &stateVal)
     bool needCustomPresets = false;
     {
         std::lock_guard<std::mutex> lk(g_mu);
+        if (!IsPlayerContextCurrentLocked(expectedPlayer, expectedGen))
+            return false;
+        std::string curPlayer = !g_status.selected_player.empty() ? g_status.selected_player : g_status.default_player;
+        if (!parsed.player_id.empty() && !curPlayer.empty() && parsed.player_id != curPlayer)
+            return false;
+        if (parsed.player_id.empty())
+            parsed.player_id = !expectedPlayer.empty() ? expectedPlayer : curPlayer;
+        parsed.player_gen = expectedGen;
         g_rlv2 = std::move(parsed);
         if (g_rlv2.active && !g_rlv2.theme.empty())
         {
@@ -231,6 +255,7 @@ void ApplyRlv2StateAndSyncTheme(const ak::json::Value &stateVal)
         if (needCustomPresets)
             RefreshCustomPresets(activeTheme);
     }
+    return true;
 }
 
 void HandleTrainerResponse(const ak::json::Value &root, bool quiet)
@@ -286,6 +311,8 @@ void Init()
         std::lock_guard<std::mutex> lk(g_mu);
         g_status = ServerStatus{};
         g_rlv2 = Rlv2State{};
+        g_playerGen = 1;
+        g_rlv2.player_gen = g_playerGen;
         g_catalog = RelicCatalogSnapshot{};
         g_presetsTheme = "rogue_5";
         g_presets.clear();
@@ -386,6 +413,13 @@ void SetSelectedPlayer(const std::string &playerId)
     {
         std::lock_guard<std::mutex> lk(g_mu);
         g_status.selected_player = playerId;
+        ++g_playerGen;
+        // 切换玩家时立即失效旧缓存，阻断旧状态误写新存档
+        g_rlv2 = Rlv2State{};
+        g_rlv2.player_id = playerId;
+        g_rlv2.player_gen = g_playerGen;
+        g_snapshots.clear();
+        g_profileSlots.clear();
     }
     RefreshRlv2State(false);
     RefreshSnapshots(false);
@@ -398,6 +432,37 @@ std::string GetSelectedPlayer()
     if (!g_status.selected_player.empty())
         return g_status.selected_player;
     return g_status.default_player;
+}
+
+uint64_t GetPlayerGeneration()
+{
+    std::lock_guard<std::mutex> lk(g_mu);
+    return g_playerGen;
+}
+
+void OnAdminUrlChanged()
+{
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        g_status.connected = false;
+        g_status.last_error.clear();
+        g_status.players.clear();
+        g_status.default_player.clear();
+        g_status.selected_player.clear();
+        ++g_playerGen;
+        g_rlv2 = Rlv2State{};
+        g_rlv2.player_gen = g_playerGen;
+        g_snapshots.clear();
+        g_profileSlots.clear();
+    }
+    g_statusPollInFlight.store(false);
+    g_trainerPollInFlight.store(false);
+    g_modsPollInFlight.store(false);
+    g_modsEndpointMissing.store(false);
+    g_studioPollInFlight.store(false);
+    g_studioEndpointMissing.store(false);
+    g_levelPollInFlight.store(false);
+    g_levelEndpointMissing.store(false);
 }
 
 void RefreshStatusAndConfig(bool quiet)
@@ -456,8 +521,14 @@ void RefreshStatusAndConfig(bool quiet)
                 for (const auto &p : *pl)
                     g_status.players.push_back(p.AsString());
             }
-            if (g_status.selected_player.empty())
+            if (g_status.selected_player.empty() && !g_status.default_player.empty())
+            {
                 g_status.selected_player = g_status.default_player;
+                ++g_playerGen;
+                g_rlv2 = Rlv2State{};
+                g_rlv2.player_id = g_status.selected_player;
+                g_rlv2.player_gen = g_playerGen;
+            }
 
             if (const auto *cfg = root.Find("config"); cfg && cfg->IsObject())
                 g_status.config = ParseAdminConfig(*cfg);
@@ -545,8 +616,11 @@ void UpdateConfig(const ak::json::Value &patch)
 void RefreshRlv2State(bool quiet)
 {
     if (!g_active.load()) return;
-    std::string path = "/api/admin/rlv2/state" + PlayerQuerySuffix();
-    ak::admin_client::GetAsync(path, [quiet](const ak::admin_client::HttpResponse &r) {
+    std::string reqPlayer;
+    uint64_t reqGen = 0;
+    CapturePlayerContext(reqPlayer, reqGen);
+    std::string path = "/api/admin/rlv2/state" + PlayerQuerySuffixFor(reqPlayer);
+    ak::admin_client::GetAsync(path, [quiet, reqPlayer, reqGen](const ak::admin_client::HttpResponse &r) {
         if (!g_active.load()) return;
         if (!r.ok)
         {
@@ -555,14 +629,16 @@ void RefreshRlv2State(bool quiet)
             return;
         }
         ak::json::Value v;
-        if (ak::json::Parse(r.body, v) && v.IsObject())
+        if (!ak::json::Parse(r.body, v) || !v.IsObject())
         {
-            ApplyRlv2StateAndSyncTheme(v);
             if (!quiet)
-            {
-                Log("[gm_store] GET /api/admin/rlv2/state -> HTTP %d (active=%d, theme=%s)",
-                    r.status_code, v.GetBool("active") ? 1 : 0, v.GetString("theme", "-").c_str());
-            }
+                SetToast(false, "刷新肉鸽状态失败: 响应 JSON 无效");
+            return;
+        }
+        if (ApplyRlv2StateAndSyncTheme(v, reqPlayer, reqGen) && !quiet)
+        {
+            Log("[gm_store] GET /api/admin/rlv2/state -> HTTP %d (active=%d, theme=%s)",
+                r.status_code, v.GetBool("active") ? 1 : 0, v.GetString("theme", "-").c_str());
         }
     });
 }
@@ -570,9 +646,25 @@ void RefreshRlv2State(bool quiet)
 void MutateRlv2Property(const ak::json::Value &patch)
 {
     if (!g_active.load()) return;
-    ak::json::Value body = WithSelectedPlayer(patch);
+    std::string reqPlayer;
+    uint64_t reqGen = 0;
+    CapturePlayerContext(reqPlayer, reqGen);
+    if (patch.Has("player_id"))
+    {
+        std::string explicitPid = patch.GetString("player_id");
+        if (!explicitPid.empty())
+        {
+            if (!reqPlayer.empty() && explicitPid != reqPlayer)
+            {
+                SetToast(false, "修改已取消：当前选中的玩家已切换");
+                return;
+            }
+            reqPlayer = explicitPid;
+        }
+    }
+    ak::json::Value body = WithPlayerId(patch, reqPlayer);
     ak::admin_client::PostJsonAsync("/api/admin/rlv2/property", ak::json::Dump(body),
-        [](const ak::admin_client::HttpResponse &r) {
+        [reqPlayer, reqGen](const ak::admin_client::HttpResponse &r) {
             if (!g_active.load()) return;
             if (!r.ok)
             {
@@ -581,8 +673,13 @@ void MutateRlv2Property(const ak::json::Value &patch)
                 return;
             }
             ak::json::Value v;
-            if (ak::json::Parse(r.body, v) && v.IsObject())
-                ApplyRlv2StateAndSyncTheme(v);
+            if (!ak::json::Parse(r.body, v) || !v.IsObject())
+            {
+                SetToast(false, "修改肉鸽数值失败: 响应 JSON 无效");
+                Log("[gm_store] WARN: POST /api/admin/rlv2/property returned invalid JSON");
+                return;
+            }
+            ApplyRlv2StateAndSyncTheme(v, reqPlayer, reqGen);
             SetToast(true, "肉鸽数值已更新（游戏中刷新界面生效）");
             Log("[gm_store] POST /api/admin/rlv2/property -> HTTP %d OK", r.status_code);
         });
@@ -714,11 +811,14 @@ void RefreshEndings(const std::string &theme)
 void LockEnding(const std::string &endingId, bool grantTriggerRelics)
 {
     if (!g_active.load() || endingId.empty()) return;
-    ak::json::Value body = WithSelectedPlayer(ak::json::Value::MakeObject());
+    std::string reqPlayer;
+    uint64_t reqGen = 0;
+    CapturePlayerContext(reqPlayer, reqGen);
+    ak::json::Value body = WithPlayerId(ak::json::Value::MakeObject(), reqPlayer);
     body["ending_id"] = endingId;
     body["grant_trigger_relics"] = grantTriggerRelics;
     ak::admin_client::PostJsonAsync("/api/admin/rlv2/ending", ak::json::Dump(body),
-        [endingId](const ak::admin_client::HttpResponse &r) {
+        [endingId, reqPlayer, reqGen](const ak::admin_client::HttpResponse &r) {
             if (!g_active.load()) return;
             if (!r.ok)
             {
@@ -732,7 +832,7 @@ void LockEnding(const std::string &endingId, bool grantTriggerRelics)
                 if (const auto *gr = v.GetArray("granted_relics"))
                     granted = (int)gr->size();
                 if (const auto *st = v.Find("state"); st && st->IsObject())
-                    ApplyRlv2StateAndSyncTheme(*st);
+                    ApplyRlv2StateAndSyncTheme(*st, reqPlayer, reqGen);
             }
             if (granted > 0)
                 SetToast(true, "已锁定结局: " + endingId + "（已注入 " + std::to_string(granted) + " 件前置藏品）");
@@ -831,11 +931,14 @@ void SaveCustomPreset(const std::string &name, const std::string &theme,
 void ApplyCustomPreset(const std::string &presetId)
 {
     if (!g_active.load() || presetId.empty()) return;
-    ak::json::Value body = WithSelectedPlayer(ak::json::Value::MakeObject());
+    std::string reqPlayer;
+    uint64_t reqGen = 0;
+    CapturePlayerContext(reqPlayer, reqGen);
+    ak::json::Value body = WithPlayerId(ak::json::Value::MakeObject(), reqPlayer);
     std::string path = "/api/admin/rlv2/custom-presets/" +
                        ak::admin_client::UrlEncode(presetId) + "/apply";
     ak::admin_client::PostJsonAsync(path, ak::json::Dump(body),
-        [presetId](const ak::admin_client::HttpResponse &r) {
+        [presetId, reqPlayer, reqGen](const ak::admin_client::HttpResponse &r) {
             if (!g_active.load()) return;
             if (!r.ok)
             {
@@ -849,7 +952,7 @@ void ApplyCustomPreset(const std::string &presetId)
                 if (const auto *ad = v.GetArray("added"))
                     added = (int)ad->size();
                 if (const auto *st = v.Find("state"); st && st->IsObject())
-                    ApplyRlv2StateAndSyncTheme(*st);
+                    ApplyRlv2StateAndSyncTheme(*st, reqPlayer, reqGen);
             }
             SetToast(true, "已应用自定义预设（新增 " + std::to_string(added) + " 件藏品）");
             Log("[gm_store] POST custom-preset/%s/apply -> HTTP %d OK",
@@ -885,9 +988,12 @@ void MutateRelics(const ak::json::Value &req)
 {
     if (!g_active.load()) return;
     std::string action = req.GetString("action");
-    ak::json::Value body = WithSelectedPlayer(req);
+    std::string reqPlayer;
+    uint64_t reqGen = 0;
+    CapturePlayerContext(reqPlayer, reqGen);
+    ak::json::Value body = WithPlayerId(req, reqPlayer);
     ak::admin_client::PostJsonAsync("/api/admin/rlv2/relics", ak::json::Dump(body),
-        [action](const ak::admin_client::HttpResponse &r) {
+        [action, reqPlayer, reqGen](const ak::admin_client::HttpResponse &r) {
             if (!g_active.load()) return;
             if (!r.ok)
             {
@@ -895,11 +1001,13 @@ void MutateRelics(const ak::json::Value &req)
                 return;
             }
             ak::json::Value v;
-            if (ak::json::Parse(r.body, v) && v.IsObject())
+            if (!ak::json::Parse(r.body, v) || !v.IsObject())
             {
-                if (const auto *st = v.Find("state"); st && st->IsObject())
-                    ApplyRlv2StateAndSyncTheme(*st);
+                SetToast(false, "藏品操作失败: 响应 JSON 无效");
+                return;
             }
+            if (const auto *st = v.Find("state"); st && st->IsObject())
+                ApplyRlv2StateAndSyncTheme(*st, reqPlayer, reqGen);
             if (action == "apply_preset")
                 SetToast(true, "爽玩藏品套装已发放！");
             else if (action == "remove")
@@ -977,9 +1085,12 @@ void MutateTroop(const ak::json::Value &req)
 {
     if (!g_active.load()) return;
     std::string action = req.GetString("action");
-    ak::json::Value body = WithSelectedPlayer(req);
+    std::string reqPlayer;
+    uint64_t reqGen = 0;
+    CapturePlayerContext(reqPlayer, reqGen);
+    ak::json::Value body = WithPlayerId(req, reqPlayer);
     ak::admin_client::PostJsonAsync("/api/admin/rlv2/troop", ak::json::Dump(body),
-        [action](const ak::admin_client::HttpResponse &r) {
+        [action, reqPlayer, reqGen](const ak::admin_client::HttpResponse &r) {
             if (!g_active.load()) return;
             if (!r.ok)
             {
@@ -988,12 +1099,14 @@ void MutateTroop(const ak::json::Value &req)
             }
             ak::json::Value v;
             std::string name;
-            if (ak::json::Parse(r.body, v) && v.IsObject())
+            if (!ak::json::Parse(r.body, v) || !v.IsObject())
             {
-                name = v.GetString("name");
-                if (const auto *st = v.Find("state"); st && st->IsObject())
-                    ApplyRlv2StateAndSyncTheme(*st);
+                SetToast(false, "队伍操作失败: 响应 JSON 无效");
+                return;
             }
+            name = v.GetString("name");
+            if (const auto *st = v.Find("state"); st && st->IsObject())
+                ApplyRlv2StateAndSyncTheme(*st, reqPlayer, reqGen);
             if (action == "max_all")
                 SetToast(true, "全队已一键满级精二专三满模组！");
             else if (action == "inject_char")
@@ -1010,9 +1123,12 @@ void GrantTicketOrRefreshShop(const ak::json::Value &req)
 {
     if (!g_active.load()) return;
     std::string action = req.GetString("action", "grant");
-    ak::json::Value body = WithSelectedPlayer(req);
+    std::string reqPlayer;
+    uint64_t reqGen = 0;
+    CapturePlayerContext(reqPlayer, reqGen);
+    ak::json::Value body = WithPlayerId(req, reqPlayer);
     ak::admin_client::PostJsonAsync("/api/admin/rlv2/tickets", ak::json::Dump(body),
-        [action](const ak::admin_client::HttpResponse &r) {
+        [action, reqPlayer, reqGen](const ak::admin_client::HttpResponse &r) {
             if (!g_active.load()) return;
             if (!r.ok)
             {
@@ -1020,11 +1136,13 @@ void GrantTicketOrRefreshShop(const ak::json::Value &req)
                 return;
             }
             ak::json::Value v;
-            if (ak::json::Parse(r.body, v) && v.IsObject())
+            if (!ak::json::Parse(r.body, v) || !v.IsObject())
             {
-                if (const auto *st = v.Find("state"); st && st->IsObject())
-                    ApplyRlv2StateAndSyncTheme(*st);
+                SetToast(false, "招募券/商店操作失败: 响应 JSON 无效");
+                return;
             }
+            if (const auto *st = v.Find("state"); st && st->IsObject())
+                ApplyRlv2StateAndSyncTheme(*st, reqPlayer, reqGen);
             if (action == "free_shop_refresh")
                 SetToast(true, "已免费刷新当前商店并重置商品折扣！");
             else
@@ -1036,8 +1154,11 @@ void GrantTicketOrRefreshShop(const ak::json::Value &req)
 void RefreshSnapshots(bool quiet)
 {
     if (!g_active.load()) return;
-    std::string path = "/api/admin/rlv2/snapshots" + PlayerQuerySuffix();
-    ak::admin_client::GetAsync(path, [quiet](const ak::admin_client::HttpResponse &r) {
+    std::string reqPlayer;
+    uint64_t reqGen = 0;
+    CapturePlayerContext(reqPlayer, reqGen);
+    std::string path = "/api/admin/rlv2/snapshots" + PlayerQuerySuffixFor(reqPlayer);
+    ak::admin_client::GetAsync(path, [quiet, reqPlayer, reqGen](const ak::admin_client::HttpResponse &r) {
         if (!g_active.load()) return;
         if (!r.ok)
         {
@@ -1076,6 +1197,8 @@ void RefreshSnapshots(bool quiet)
             }
         }
         std::lock_guard<std::mutex> lk(g_mu);
+        if (!IsPlayerContextCurrentLocked(reqPlayer, reqGen))
+            return;
         g_snapshots = std::move(list);
     });
 }
@@ -1083,7 +1206,10 @@ void RefreshSnapshots(bool quiet)
 void SaveSnapshot(const std::string &name)
 {
     if (!g_active.load()) return;
-    ak::json::Value body = WithSelectedPlayer(ak::json::Value::MakeObject());
+    std::string reqPlayer;
+    uint64_t reqGen = 0;
+    CapturePlayerContext(reqPlayer, reqGen);
+    ak::json::Value body = WithPlayerId(ak::json::Value::MakeObject(), reqPlayer);
     body["name"] = name;
     ak::admin_client::PostJsonAsync("/api/admin/rlv2/snapshots", ak::json::Dump(body),
         [](const ak::admin_client::HttpResponse &r) {
@@ -1102,10 +1228,13 @@ void SaveSnapshot(const std::string &name)
 void RestoreSnapshot(const std::string &snapId)
 {
     if (!g_active.load() || snapId.empty()) return;
-    ak::json::Value body = WithSelectedPlayer(ak::json::Value::MakeObject());
+    std::string reqPlayer;
+    uint64_t reqGen = 0;
+    CapturePlayerContext(reqPlayer, reqGen);
+    ak::json::Value body = WithPlayerId(ak::json::Value::MakeObject(), reqPlayer);
     std::string path = "/api/admin/rlv2/snapshots/" + ak::admin_client::UrlEncode(snapId) + "/restore";
     ak::admin_client::PostJsonAsync(path, ak::json::Dump(body),
-        [snapId](const ak::admin_client::HttpResponse &r) {
+        [snapId, reqPlayer, reqGen](const ak::admin_client::HttpResponse &r) {
             if (!g_active.load()) return;
             if (!r.ok)
             {
@@ -1116,7 +1245,7 @@ void RestoreSnapshot(const std::string &snapId)
             if (ak::json::Parse(r.body, v) && v.IsObject())
             {
                 if (const auto *st = v.Find("state"); st && st->IsObject())
-                    ApplyRlv2StateAndSyncTheme(*st);
+                    ApplyRlv2StateAndSyncTheme(*st, reqPlayer, reqGen);
             }
             SetToast(true, "已读档恢复快照: " + snapId + "（重进肉鸽界面生效）");
             Log("[gm_store] POST %s -> HTTP %d OK", snapId.c_str(), r.status_code);
@@ -1126,7 +1255,10 @@ void RestoreSnapshot(const std::string &snapId)
 void DeleteSnapshot(const std::string &snapId)
 {
     if (!g_active.load() || snapId.empty()) return;
-    std::string path = "/api/admin/rlv2/snapshots/" + ak::admin_client::UrlEncode(snapId) + PlayerQuerySuffix();
+    std::string reqPlayer;
+    uint64_t reqGen = 0;
+    CapturePlayerContext(reqPlayer, reqGen);
+    std::string path = "/api/admin/rlv2/snapshots/" + ak::admin_client::UrlEncode(snapId) + PlayerQuerySuffixFor(reqPlayer);
     ak::admin_client::DeleteAsync(path, [snapId](const ak::admin_client::HttpResponse &r) {
         if (!g_active.load()) return;
         if (!r.ok)
@@ -1143,8 +1275,11 @@ void DeleteSnapshot(const std::string &snapId)
 void RefreshProfileSlots(bool quiet)
 {
     if (!g_active.load()) return;
-    std::string path = "/api/admin/slots" + PlayerQuerySuffix();
-    ak::admin_client::GetAsync(path, [quiet](const ak::admin_client::HttpResponse &r) {
+    std::string reqPlayer;
+    uint64_t reqGen = 0;
+    CapturePlayerContext(reqPlayer, reqGen);
+    std::string path = "/api/admin/slots" + PlayerQuerySuffixFor(reqPlayer);
+    ak::admin_client::GetAsync(path, [quiet, reqPlayer, reqGen](const ak::admin_client::HttpResponse &r) {
         if (!g_active.load()) return;
         if (!r.ok)
         {
@@ -1172,6 +1307,8 @@ void RefreshProfileSlots(bool quiet)
             }
         }
         std::lock_guard<std::mutex> lk(g_mu);
+        if (!IsPlayerContextCurrentLocked(reqPlayer, reqGen))
+            return;
         g_profileSlots = std::move(list);
     });
 }
@@ -1184,7 +1321,10 @@ void SaveProfileSlot(const std::string &name, const std::string &note)
         SetToast(false, "请先输入存档槽位名称");
         return;
     }
-    ak::json::Value body = WithSelectedPlayer(ak::json::Value::MakeObject());
+    std::string reqPlayer;
+    uint64_t reqGen = 0;
+    CapturePlayerContext(reqPlayer, reqGen);
+    ak::json::Value body = WithPlayerId(ak::json::Value::MakeObject(), reqPlayer);
     body["name"] = name;
     body["note"] = note;
     ak::admin_client::PostJsonAsync("/api/admin/slots", ak::json::Dump(body),
@@ -1204,7 +1344,10 @@ void SaveProfileSlot(const std::string &name, const std::string &note)
 void ActivateProfileSlot(const std::string &slotId)
 {
     if (!g_active.load() || slotId.empty()) return;
-    ak::json::Value body = WithSelectedPlayer(ak::json::Value::MakeObject());
+    std::string reqPlayer;
+    uint64_t reqGen = 0;
+    CapturePlayerContext(reqPlayer, reqGen);
+    ak::json::Value body = WithPlayerId(ak::json::Value::MakeObject(), reqPlayer);
     body["create_backup"] = true;
     std::string path = "/api/admin/slots/" + ak::admin_client::UrlEncode(slotId) + "/activate";
     ak::admin_client::PostJsonAsync(path, ak::json::Dump(body),
@@ -1227,7 +1370,10 @@ void ActivateProfileSlot(const std::string &slotId)
 void UnlockAllStages()
 {
     if (!g_active.load()) return;
-    ak::json::Value body = WithSelectedPlayer(ak::json::Value::MakeObject());
+    std::string reqPlayer;
+    uint64_t reqGen = 0;
+    CapturePlayerContext(reqPlayer, reqGen);
+    ak::json::Value body = WithPlayerId(ak::json::Value::MakeObject(), reqPlayer);
     body["prefix"] = "";
     ak::admin_client::PostJsonAsync("/api/admin/player/unlock-stages", ak::json::Dump(body),
         [](const ak::admin_client::HttpResponse &r) {
@@ -1253,7 +1399,10 @@ void UnlockAllStages()
 void GrantUnlimitedCurrencies()
 {
     if (!g_active.load()) return;
-    ak::json::Value body = WithSelectedPlayer(ak::json::Value::MakeObject());
+    std::string reqPlayer;
+    uint64_t reqGen = 0;
+    CapturePlayerContext(reqPlayer, reqGen);
+    ak::json::Value body = WithPlayerId(ak::json::Value::MakeObject(), reqPlayer);
     body["diamond_shard"]    = 999999;
     body["gacha_ticket"]     = 999;
     body["ten_gacha_ticket"] = 99;

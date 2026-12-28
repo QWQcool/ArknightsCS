@@ -60,7 +60,16 @@ def _read_index() -> list[dict[str, Any]]:
 
 
 def _write_index(entries: list[dict[str, Any]]) -> None:
-    _atomic_write_json(_index_path(), {"reports": entries})
+    _atomic_write_json(_index_path(), {"reports": entries}, allow_nan=False)
+
+
+def _finite_round(value: float, digits: int = 1, label: str = "metric") -> float:
+    if not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError(f"Non-finite battle report {label}")
+    rounded = round(float(value), digits)
+    if not math.isfinite(rounded):
+        raise ValueError(f"Non-finite battle report {label}")
+    return rounded
 
 
 def _to_number(value: Any) -> float:
@@ -199,13 +208,16 @@ def save_battle_report(payload: dict[str, Any]) -> dict[str, Any]:
         dmg_taken = round(_to_number(item.get("dmg_taken")), 1)
         hits = _to_int(item.get("hits"))
 
-        total_dmg = round(phys_dmg + arts_dmg + true_dmg + elem_dmg, 1)
-        dps = round(total_dmg / denom, 1)
+        total_dmg = _finite_round(
+            phys_dmg + arts_dmg + true_dmg + elem_dmg, 1, "operator total_dmg"
+        )
+        dps = _finite_round(total_dmg / denom, 1, "operator dps")
         char_name, profession = _resolve_char_meta(char_id)
 
-        total_damage += total_dmg
-        total_heal += heal
-        total_taken += dmg_taken
+        total_damage = _finite_round(total_damage + total_dmg, 1, "total_damage")
+        total_heal = _finite_round(total_heal + heal, 1, "total_heal")
+        total_taken = _finite_round(total_taken + dmg_taken, 1, "total_taken")
+        _finite_round(total_dmg + heal, 1, "operator total_dmg+heal")
 
         operators.append(
             {
@@ -226,10 +238,10 @@ def save_battle_report(payload: dict[str, Any]) -> dict[str, Any]:
 
     operators.sort(key=lambda op: (op["total_dmg"] + op["heal"]), reverse=True)
 
-    total_damage = round(total_damage, 1)
-    total_heal = round(total_heal, 1)
-    total_taken = round(total_taken, 1)
-    total_dps = round(total_damage / denom, 1)
+    total_damage = _finite_round(total_damage, 1, "total_damage")
+    total_heal = _finite_round(total_heal, 1, "total_heal")
+    total_taken = _finite_round(total_taken, 1, "total_taken")
+    total_dps = _finite_round(total_damage / denom, 1, "total_dps")
 
     report: dict[str, Any] = {
         "id": report_id,
@@ -249,7 +261,7 @@ def save_battle_report(payload: dict[str, Any]) -> dict[str, Any]:
         "total_dps": total_dps,
     }
 
-    _atomic_write_json(_report_path(report_id), report)
+    _atomic_write_json(_report_path(report_id), report, allow_nan=False)
 
     entries = [_summarize_report(report)] + [
         e for e in _read_index() if e.get("id") != report_id

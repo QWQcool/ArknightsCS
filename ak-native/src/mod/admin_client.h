@@ -31,6 +31,7 @@ struct ClientStatus {
 
 bool         Init(const std::string &adminUrl);
 void         Shutdown();
+bool         IsShutdownClean();
 void         SetAdminUrl(const std::string &adminUrl);
 std::string  GetAdminUrl();
 

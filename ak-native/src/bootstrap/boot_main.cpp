@@ -256,9 +256,16 @@ void BootShutdownAll(bool fromExitGuard)
     InterlockedExchange(&g_workerStop, 1);
     if (g_workerThread && GetCurrentThreadId() != GetThreadId(g_workerThread))
     {
-        WaitForSingleObject(g_workerThread, 3000);
-        CloseHandle(g_workerThread);
-        g_workerThread = nullptr;
+        DWORD waitRc = WaitForSingleObject(g_workerThread, 3000);
+        if (waitRc == WAIT_OBJECT_0)
+        {
+            CloseHandle(g_workerThread);
+            g_workerThread = nullptr;
+        }
+        else
+        {
+            LogRaw("[boot] WARN: BootWorkerThread did not exit within 3s (rc=%lu)", (unsigned long)waitRc);
+        }
     }
 
     ModLoader_Shutdown();
@@ -351,7 +358,7 @@ DWORD WINAPI BootWorkerThread(LPVOID)
         InterlockedExchange(&g_dx11Enabled, 1);
         UiSetToggleKey(g_cfg.toggle_key);
         UiSetHooks(BootPanelBegin, BootPanelDraw, BootPanelEnd);
-        UiSetFrameHook(BootFrameHook);
+        UiSetOverlayDrawHook(BootFrameHook);
         if (UiOverlayInstall())
         {
             char keyName[32];
@@ -405,10 +412,13 @@ DWORD WINAPI BootWorkerThread(LPVOID)
         {
             LogRaw("[boot] Hot reloading ak_mod.dll...");
             // Re-read ak_native.ini so config edits apply on reload (preserve DX11 hook state)
+            AkConfig nextCfg = {};
             int prevImgui = g_cfg.enable_imgui;
-            BootConfigLoad(g_bootMod, &g_cfg, g_iniPathA, sizeof(g_iniPathA));
-            g_cfg.enable_imgui = prevImgui;
+            BootConfigLoad(g_bootMod, &nextCfg, g_iniPathA, sizeof(g_iniPathA));
+            nextCfg.enable_imgui = prevImgui;
+            g_cfg = nextCfg;
             UiSetToggleKey(g_cfg.toggle_key);
+            AkQtNetHook_UpdateConfig(&g_cfg);
             ModLoader_LoadOrReload(&g_cfg);
         }
 
@@ -512,7 +522,7 @@ BOOL WINAPI DllMain(HMODULE mod, DWORD reason, LPVOID reserved)
         InterlockedExchange(&g_workerStop, 1);
         InterlockedExchange(&g_bootLoaded, 0);
         if (g_dx11Enabled)
-            UiExitFastPath();
+            UiDetachNoWait();
         if (reserved == nullptr && g_instanceMutex)
         {
             ReleaseMutex(g_instanceMutex);

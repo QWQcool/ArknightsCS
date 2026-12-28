@@ -70,6 +70,7 @@ bool   Init(const AkConfig *cfg);
 
 void   OnGameThread();
 void   FlushPendingGCHandles();
+int    InFlightCount();
 void   Shutdown();
 
 void   SetEnabled(bool enabled);

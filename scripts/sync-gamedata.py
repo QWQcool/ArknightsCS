@@ -25,6 +25,7 @@ import sys
 import tempfile
 import urllib.parse
 import urllib.request
+from uuid import uuid4
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -217,10 +218,41 @@ def _read_json_safe(path: Path) -> dict[str, Any]:
     if not path.is_file():
         return {}
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
         return data if isinstance(data, dict) else {}
     except Exception:
         return {}
+
+
+def _read_json_strict(path: Path, *, require_dict: bool = False) -> Any:
+    if not path.is_file():
+        raise ValueError(f"missing file: {path.name}")
+    if path.stat().st_size == 0:
+        raise ValueError(f"empty JSON file: {path.name}")
+    try:
+        raw = path.read_text(encoding="utf-8-sig")
+    except Exception as exc:
+        raise ValueError(f"failed to read {path.name}: {exc}") from exc
+    if not raw.strip():
+        raise ValueError(f"blank JSON file: {path.name}")
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"malformed JSON in {path.name}: {exc}") from exc
+    if require_dict and not isinstance(data, dict):
+        raise ValueError(f"expected JSON object in {path.name}, got {type(data).__name__}")
+    return data
+
+
+def _atomic_write_json_file(path: Path, obj: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.parent / f".{path.name}.{os.getpid()}_{uuid4().hex[:6]}.tmp"
+    try:
+        tmp_path.write_text(json.dumps(obj, ensure_ascii=False, indent=4), encoding="utf-8")
+        os.replace(tmp_path, path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def _read_data_version(excel_dir: Path) -> str:
@@ -230,58 +262,113 @@ def _read_data_version(excel_dir: Path) -> str:
     return vt.read_text(encoding="utf-8", errors="ignore").strip().replace("\r\n", "\n").replace("\n", " | ")
 
 
-def cmd_check() -> int:
-    if not EXCEL_DIR.is_dir():
-        print(f"[FAIL] excel directory missing: {EXCEL_DIR}", flush=True)
+def validate_excel_dir(excel_dir: Path) -> tuple[bool, list[str], int]:
+    errors: list[str] = []
+    if not excel_dir.is_dir():
+        return False, [f"excel directory missing: {excel_dir}"], 0
+
+    missing = [name for name in REQUIRED_TABLES if not (excel_dir / name).is_file()]
+    total_json = len(list(excel_dir.rglob("*.json")))
+    if missing:
+        errors.append(f"missing {len(missing)} required tables in {excel_dir}: {', '.join(missing[:10])}")
+        return False, errors, total_json
+
+    parsed_tables: dict[str, Any] = {}
+    for name in REQUIRED_TABLES:
+        fpath = excel_dir / name
+        try:
+            data = _read_json_strict(fpath, require_dict=False)
+        except ValueError as exc:
+            errors.append(str(exc))
+            continue
+        if not isinstance(data, (dict, list)) or len(data) == 0:
+            errors.append(f"required table {name} must be a non-empty JSON object/array")
+            continue
+        parsed_tables[name] = data
+
+    if errors:
+        return False, errors, total_json
+
+    # Strict schema & sample guard: reject empty/malformed/integer-enum dumps
+    ct = parsed_tables.get("character_table.json")
+    if not isinstance(ct, dict) or not ct:
+        errors.append("character_table.json must be a non-empty JSON object")
+    else:
+        sample_char = ct.get("char_002_amiya") or next(
+            (v for k, v in ct.items() if str(k).startswith("char_") and isinstance(v, dict)),
+            None,
+        )
+        if not isinstance(sample_char, dict):
+            errors.append("character_table.json lacks any valid char_* operator sample")
+        elif not isinstance(sample_char.get("rarity"), str):
+            errors.append(
+                f"incompatible enum schema in character_table.json: rarity={sample_char.get('rarity')!r} "
+                f"(expected string like 'TIER_6'; use pfyy/OpenBachelorS or Kengxxiao/ArknightsGameData)"
+            )
+
+    rl = parsed_tables.get("roguelike_topic_table.json")
+    if not isinstance(rl, dict):
+        errors.append("roguelike_topic_table.json must be a JSON object")
+    else:
+        details = rl.get("details")
+        if not isinstance(details, dict) or not details:
+            errors.append("roguelike_topic_table.json missing non-empty 'details' object")
+        else:
+            sample_theme = details.get("rogue_1") or next(
+                (v for v in details.values() if isinstance(v, dict)),
+                None,
+            )
+            if not isinstance(sample_theme, dict):
+                errors.append("roguelike_topic_table.json lacks any valid roguelike theme sample")
+            else:
+                items = sample_theme.get("items")
+                if not isinstance(items, dict) or not items:
+                    errors.append("roguelike_topic_table.json theme missing non-empty 'items'")
+                else:
+                    sample_item = next((v for v in items.values() if isinstance(v, dict)), None)
+                    if not isinstance(sample_item, dict):
+                        errors.append("roguelike_topic_table.json theme lacks any valid item sample")
+                    elif not isinstance(sample_item.get("type"), str):
+                        errors.append(
+                            f"incompatible enum schema in roguelike_topic_table.json: item.type={sample_item.get('type')!r} "
+                            f"(expected string like 'HP'/'RELIC')"
+                        )
+                init_list = sample_theme.get("init")
+                if not isinstance(init_list, list) or not init_list or not isinstance(init_list[0], dict):
+                    errors.append("roguelike_topic_table.json theme missing valid 'init' sample list")
+                elif not isinstance(init_list[0].get("modeId"), str):
+                    errors.append(
+                        f"incompatible enum schema in roguelike_topic_table.json: init[0].modeId={init_list[0].get('modeId')!r} "
+                        f"(expected string like 'NORMAL')"
+                    )
+
+    return len(errors) == 0, errors, total_json
+
+
+def cmd_check(excel_dir: Path | None = None) -> int:
+    target_dir = excel_dir or EXCEL_DIR
+    if not target_dir.is_dir():
+        print(f"[FAIL] excel directory missing: {target_dir}", flush=True)
         print("Run: python scripts/sync-gamedata.py --from-github  (or --from-dir <path>)", flush=True)
         return 1
 
-    missing = [name for name in REQUIRED_TABLES if not (EXCEL_DIR / name).is_file()]
-    total_json = len(list(EXCEL_DIR.rglob("*.json")))
-    ver_info = _read_data_version(EXCEL_DIR)
-
-    if missing:
-        print(f"[FAIL] missing {len(missing)} required tables in {EXCEL_DIR}: {', '.join(missing[:10])}", flush=True)
+    ok, errors, total_json = validate_excel_dir(target_dir)
+    if not ok:
+        for err in errors[:10]:
+            print(f"[FAIL] {err}", flush=True)
         return 1
 
-    # Schema guard: reject integer-enum dumps (e.g. yuanyan3060/ArknightsGameResource)
-    ct = _read_json_safe(EXCEL_DIR / "character_table.json")
-    sample_char = ct.get("char_002_amiya") or next((v for k, v in ct.items() if k.startswith("char_") and isinstance(v, dict)), None)
-    if isinstance(sample_char, dict) and not isinstance(sample_char.get("rarity"), str):
-        print(
-            f"[FAIL] incompatible enum schema in character_table.json: rarity={sample_char.get('rarity')!r} "
-            f"(expected string like 'TIER_6'; use pfyy/OpenBachelorS or Kengxxiao/ArknightsGameData)",
-            flush=True,
-        )
-        return 1
-    rl = _read_json_safe(EXCEL_DIR / "roguelike_topic_table.json")
-    details = rl.get("details") or {}
-    sample_theme = details.get("rogue_1") or next((v for v in details.values() if isinstance(v, dict)), None)
-    if isinstance(sample_theme, dict):
-        items = sample_theme.get("items") or {}
-        sample_item = next((v for v in items.values() if isinstance(v, dict)), None)
-        if isinstance(sample_item, dict) and not isinstance(sample_item.get("type"), str):
-            print(
-                f"[FAIL] incompatible enum schema in roguelike_topic_table.json: item.type={sample_item.get('type')!r} "
-                f"(expected string like 'HP'/'RELIC')",
-                flush=True,
-            )
-            return 1
-        init_list = sample_theme.get("init") or []
-        if init_list and isinstance(init_list[0], dict) and not isinstance(init_list[0].get("modeId"), str):
-            print(
-                f"[FAIL] incompatible enum schema in roguelike_topic_table.json: init[0].modeId={init_list[0].get('modeId')!r} "
-                f"(expected string like 'NORMAL')",
-                flush=True,
-            )
-            return 1
-
+    ver_info = _read_data_version(target_dir)
     print(f"[OK] ak-server/res/excel ready ({total_json} JSON tables, required {len(REQUIRED_TABLES)}/{len(REQUIRED_TABLES)}, string-enum schema verified)", flush=True)
     print(f"[OK] data_version: {ver_info}", flush=True)
     for fname in ("version.json", "version_windows.json"):
         vp = CONF_DIR / fname
         if vp.is_file():
-            data = _read_json_safe(vp)
+            try:
+                data = _read_json_strict(vp, require_dict=True)
+            except ValueError as exc:
+                print(f"[FAIL] conf/{fname}: {exc}", flush=True)
+                return 1
             v = data.get("version", {})
             extra = f" funcVer={data.get('funcVer')}" if "funcVer" in data else ""
             print(f"[OK] conf/{fname}: clientVersion={v.get('clientVersion')} resVersion={v.get('resVersion')}{extra}", flush=True)
@@ -391,18 +478,51 @@ def cmd_check_live() -> int:
     return 0
 
 
-def _copy_excel_tree(src_dir: Path) -> int:
-    EXCEL_DIR.mkdir(parents=True, exist_ok=True)
+def _copy_excel_tree(src_dir: Path, dst_dir: Path | None = None) -> int:
+    target_dir = dst_dir or EXCEL_DIR
+    target_dir.mkdir(parents=True, exist_ok=True)
     copied = 0
     for item in src_dir.rglob("*"):
         if not item.is_file():
             continue
         rel = item.relative_to(src_dir)
-        dst = EXCEL_DIR / rel
+        dst = target_dir / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(item, dst)
         copied += 1
     return copied
+
+
+def _make_excel_stage_dir() -> Path:
+    EXCEL_DIR.parent.mkdir(parents=True, exist_ok=True)
+    stage_dir = EXCEL_DIR.parent / f".excel_stage_{os.getpid()}_{uuid4().hex[:6]}"
+    stage_dir.mkdir(parents=True, exist_ok=False)
+    return stage_dir
+
+
+def _validate_and_commit_excel_stage(stage_dir: Path) -> tuple[bool, str]:
+    ok, errors, _ = validate_excel_dir(stage_dir)
+    if not ok:
+        return False, "; ".join(errors[:5])
+
+    backup_dir = EXCEL_DIR.parent / f".excel_old_{os.getpid()}_{uuid4().hex[:6]}"
+    moved_old = False
+    try:
+        if EXCEL_DIR.exists():
+            EXCEL_DIR.rename(backup_dir)
+            moved_old = True
+        stage_dir.rename(EXCEL_DIR)
+    except Exception as exc:
+        if moved_old and backup_dir.exists() and not EXCEL_DIR.exists():
+            try:
+                backup_dir.rename(EXCEL_DIR)
+            except Exception:
+                pass
+        return False, f"atomic directory swap failed: {exc}"
+    else:
+        if moved_old and backup_dir.exists():
+            shutil.rmtree(backup_dir, ignore_errors=True)
+        return True, ""
 
 
 def cmd_from_dir(src_dir: Path) -> int:
@@ -418,9 +538,18 @@ def cmd_from_dir(src_dir: Path) -> int:
         print(f"[FAIL] could not find character_table.json under {src_dir}", flush=True)
         return 1
 
-    copied = _copy_excel_tree(resolved)
-    print(f"[OK] synced {copied} files from {resolved} -> {EXCEL_DIR}", flush=True)
-    return cmd_check()
+    stage_dir = _make_excel_stage_dir()
+    try:
+        copied = _copy_excel_tree(resolved, stage_dir)
+        ok, err = _validate_and_commit_excel_stage(stage_dir)
+        if not ok:
+            print(f"[FAIL] staged gamedata from {resolved} rejected (existing {EXCEL_DIR} preserved): {err}", flush=True)
+            return 1
+        print(f"[OK] atomically synced {copied} files from {resolved} -> {EXCEL_DIR}", flush=True)
+        return cmd_check()
+    finally:
+        if stage_dir.exists():
+            shutil.rmtree(stage_dir, ignore_errors=True)
 
 
 def _try_git_sparse_clone(label: str, repo_url: str, branch: str, sub_path: str) -> tuple[bool, str]:
@@ -428,6 +557,7 @@ def _try_git_sparse_clone(label: str, repo_url: str, branch: str, sub_path: str)
     if not git_exe:
         return False, "git not found"
     print(f"==> Trying sparse clone from {label}...", flush=True)
+    stage_dir: Path | None = None
     with tempfile.TemporaryDirectory(prefix="akcs_gd_") as td:
         clone_dir = Path(td) / "repo"
         try:
@@ -458,25 +588,33 @@ def _try_git_sparse_clone(label: str, repo_url: str, branch: str, sub_path: str)
                 )
                 if r2b.returncode != 0 or not (src_excel / "character_table.json").is_file():
                     return False, f"sparse checkout missing {sub_path}/character_table.json"
-            copied = _copy_excel_tree(src_excel)
-            if copied < 20:
-                return False, f"only {copied} files copied"
-            print(f"[OK] synced {copied} files via sparse clone from {label} -> {EXCEL_DIR}", flush=True)
+            stage_dir = _make_excel_stage_dir()
+            copied = _copy_excel_tree(src_excel, stage_dir)
+            if copied < len(REQUIRED_TABLES):
+                return False, f"only {copied} files staged"
+            ok, err = _validate_and_commit_excel_stage(stage_dir)
+            if not ok:
+                return False, f"staging validation failed: {err}"
+            print(f"[OK] atomically synced {copied} files via sparse clone from {label} -> {EXCEL_DIR}", flush=True)
             return True, ""
         except Exception as exc:
             return False, str(exc)
+        finally:
+            if stage_dir is not None and stage_dir.exists():
+                shutil.rmtree(stage_dir, ignore_errors=True)
 
 
 def _try_streamed_zip(label: str, url: str, sub_prefix: str) -> tuple[bool, str]:
     print(f"==> Downloading gamedata archive from {label} (streamed to disk)...", flush=True)
     tmp_zip_path: Path | None = None
+    stage_dir: Path | None = None
     try:
         with tempfile.NamedTemporaryFile(prefix="akcs_gd_", suffix=".zip", delete=False) as tf:
             tmp_zip_path = Path(tf.name)
             req = urllib.request.Request(url, headers={"User-Agent": "ArknightsCS/1.0"})
             with urllib.request.urlopen(req, timeout=180) as resp:
                 shutil.copyfileobj(resp, tf, length=1024 * 1024)
-        EXCEL_DIR.mkdir(parents=True, exist_ok=True)
+        stage_dir = _make_excel_stage_dir()
         extracted = 0
         with zipfile.ZipFile(tmp_zip_path) as zf:
             for info in zf.infolist():
@@ -489,20 +627,25 @@ def _try_streamed_zip(label: str, url: str, sub_prefix: str) -> tuple[bool, str]
                 rel = norm[idx + len(sub_prefix) :]
                 if not rel or ".." in Path(rel).parts:
                     continue
-                dst = EXCEL_DIR / rel
+                dst = stage_dir / rel
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 with zf.open(info) as src_f, open(dst, "wb") as dst_f:
                     shutil.copyfileobj(src_f, dst_f)
                 extracted += 1
-        if extracted > 20:
-            print(f"[OK] extracted {extracted} files from {label} -> {EXCEL_DIR}", flush=True)
-            return True, ""
-        return False, f"archive contained only {extracted} matching files"
+        if extracted < len(REQUIRED_TABLES):
+            return False, f"archive contained only {extracted} matching files"
+        ok, err = _validate_and_commit_excel_stage(stage_dir)
+        if not ok:
+            return False, f"staging validation failed: {err}"
+        print(f"[OK] atomically extracted {extracted} files from {label} -> {EXCEL_DIR}", flush=True)
+        return True, ""
     except Exception as exc:
         return False, str(exc)
     finally:
         if tmp_zip_path is not None:
             tmp_zip_path.unlink(missing_ok=True)
+        if stage_dir is not None and stage_dir.exists():
+            shutil.rmtree(stage_dir, ignore_errors=True)
 
 
 def cmd_from_github() -> int:
@@ -534,29 +677,56 @@ def cmd_update_version() -> int:
 
     v_path = CONF_DIR / "version.json"
     if v_path.is_file():
-        v_obj = _read_json_safe(v_path)
-        if isinstance(android_ver, dict) and "resVersion" in android_ver and "clientVersion" in android_ver:
+        try:
+            v_obj = _read_json_strict(v_path, require_dict=True)
+        except ValueError as exc:
+            print(f"[FAIL] refusing to overwrite corrupt {v_path}: {exc}", flush=True)
+            return 1
+        v_changed = False
+        if (
+            isinstance(android_ver, dict)
+            and android_ver.get("resVersion")
+            and android_ver.get("clientVersion")
+        ):
             v_obj["version"] = android_ver
+            v_changed = True
             changed += 1
         if isinstance(net_cfg, dict) and isinstance(net_cfg.get("content"), str):
-            content = json.loads(net_cfg["content"])
-            configs = content.get("configs") or {}
-            if content.get("funcVer"):
-                v_obj["funcVer"] = content["funcVer"]
-                changed += 1
-            elif configs:
-                v_obj["funcVer"] = max(configs.keys())
-                changed += 1
-        v_path.write_text(json.dumps(v_obj, ensure_ascii=False, indent=4), encoding="utf-8")
-        print(f"[OK] updated {v_path}: {v_obj.get('version')} funcVer={v_obj.get('funcVer')}", flush=True)
+            try:
+                content = json.loads(net_cfg["content"])
+            except json.JSONDecodeError as exc:
+                print(f"[warn] malformed network_config content: {exc}", flush=True)
+                content = None
+            if isinstance(content, dict):
+                configs = content.get("configs") or {}
+                if content.get("funcVer"):
+                    v_obj["funcVer"] = content["funcVer"]
+                    v_changed = True
+                    changed += 1
+                elif isinstance(configs, dict) and configs:
+                    v_obj["funcVer"] = max(configs.keys())
+                    v_changed = True
+                    changed += 1
+        if v_changed:
+            _atomic_write_json_file(v_path, v_obj)
+            print(f"[OK] updated {v_path}: {v_obj.get('version')} funcVer={v_obj.get('funcVer')}", flush=True)
 
     vw_path = CONF_DIR / "version_windows.json"
-    if vw_path.is_file() and isinstance(win_ver, dict) and "resVersion" in win_ver and "clientVersion" in win_ver:
-        vw_obj = _read_json_safe(vw_path)
-        vw_obj["version"] = win_ver
-        vw_path.write_text(json.dumps(vw_obj, ensure_ascii=False, indent=4), encoding="utf-8")
-        changed += 1
-        print(f"[OK] updated {vw_path}: {vw_obj.get('version')}", flush=True)
+    if vw_path.is_file():
+        try:
+            vw_obj = _read_json_strict(vw_path, require_dict=True)
+        except ValueError as exc:
+            print(f"[FAIL] refusing to overwrite corrupt {vw_path}: {exc}", flush=True)
+            return 1
+        if (
+            isinstance(win_ver, dict)
+            and win_ver.get("resVersion")
+            and win_ver.get("clientVersion")
+        ):
+            vw_obj["version"] = win_ver
+            _atomic_write_json_file(vw_path, vw_obj)
+            changed += 1
+            print(f"[OK] updated {vw_path}: {vw_obj.get('version')}", flush=True)
 
     if isinstance(b_win_ver, dict) and isinstance(win_ver, dict):
         same = b_win_ver.get("resVersion") == win_ver.get("resVersion")

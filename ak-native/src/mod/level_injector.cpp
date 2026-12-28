@@ -79,9 +79,20 @@ ParseParamKind         g_parseParamKind       = ParseParamKind::None;
 std::atomic<uint32_t>  g_typeObjGcHandle{0};
 std::atomic<bool>      g_typeObjGcHandleValid{false};
 
-// Detour trampoline and target address (for clean removal in Shutdown)
-std::atomic<LoadLevelFn> g_origLoadLevel{nullptr};
-void                    *g_hookTarget = nullptr;
+// Detour trampoline and target address (restored centrally via RestoreAllDetours)
+void *g_origLoadLevelRaw = nullptr;
+void *g_hookTarget = nullptr;
+
+template <typename Fn>
+inline Fn LoadTramp(void *const &slot)
+{
+    return reinterpret_cast<Fn>(__atomic_load_n(&slot, __ATOMIC_ACQUIRE));
+}
+
+inline void ClearTramp(void *&slot)
+{
+    __atomic_store_n(&slot, nullptr, __ATOMIC_RELEASE);
+}
 
 std::string NormalizeLevelKey(const std::string &raw)
 {
@@ -630,7 +641,7 @@ Il2CppObject *DetourLoadLevel(Il2CppString *levelIdStr, const MethodInfo *method
 {
     DetourScope scope(g_inFlightDetours);
     thread_local bool t_inDetour = false;
-    LoadLevelFn orig = g_origLoadLevel.load(std::memory_order_acquire);
+    LoadLevelFn orig = LoadTramp<LoadLevelFn>(g_origLoadLevelRaw);
     if (t_inDetour || !g_hasBindings.load(std::memory_order_acquire) || !levelIdStr)
         return orig ? orig(levelIdStr, method) : nullptr;
 
@@ -799,7 +810,7 @@ void OnIl2CppReady()
             {
                 if (Il2CppObject *typeObj = api.il2cpp_type_get_object(t))
                 {
-                    if (api.il2cpp_gchandle_new)
+                    if (api.il2cpp_gchandle_new && api.il2cpp_gchandle_get_target && api.il2cpp_gchandle_free)
                     {
                         uint32_t handle = api.il2cpp_gchandle_new(typeObj, true);
                         if (handle != 0)
@@ -859,10 +870,8 @@ void OnIl2CppReady()
     else
     {
         void *addr = ((MethodInfoHeader *)miLoadLevel)->methodPointer;
-        void *tramp = ih::Detour(addr, (void *)DetourLoadLevel);
-        if (tramp)
+        if (ih::InstallDetour(addr, (void *)DetourLoadLevel, &g_origLoadLevelRaw))
         {
-            g_origLoadLevel.store((LoadLevelFn)tramp, std::memory_order_release);
             g_hookTarget = addr;
             active       = 1;
         }
@@ -919,25 +928,36 @@ void FlushGCHandles()
     if (!api.il2cpp_gchandle_free)
         return;
 
-    std::lock_guard<std::mutex> lk(g_gcHandleMu);
-    if (!g_typeObjGcHandleValid.exchange(false, std::memory_order_acq_rel))
-        return;
-    uint32_t handle = g_typeObjGcHandle.exchange(0, std::memory_order_acq_rel);
-    if (handle == 0)
-        return;
-
+    // Verify thread attachment BEFORE taking ownership of the handle so a failed attach never leaks it.
     bool attachedTemporarily = false;
     Il2CppThread *th = nullptr;
-    if (api.il2cpp_thread_current && !api.il2cpp_thread_current())
+    if (api.il2cpp_thread_current)
     {
-        if (api.il2cpp_thread_attach)
+        if (!api.il2cpp_thread_current())
         {
+            if (!api.il2cpp_thread_attach)
+                return;
             th = api.il2cpp_thread_attach(ir::Domain());
-            attachedTemporarily = (th != nullptr);
+            if (!th)
+                return;
+            attachedTemporarily = true;
         }
     }
 
-    api.il2cpp_gchandle_free(handle);
+    uint32_t handle = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_gcHandleMu);
+        if (!g_typeObjGcHandleValid.exchange(false, std::memory_order_acq_rel))
+        {
+            if (attachedTemporarily && th && api.il2cpp_thread_detach)
+                api.il2cpp_thread_detach(th);
+            return;
+        }
+        handle = g_typeObjGcHandle.exchange(0, std::memory_order_acq_rel);
+    }
+
+    if (handle != 0)
+        api.il2cpp_gchandle_free(handle);
 
     if (attachedTemporarily && th && api.il2cpp_thread_detach)
         api.il2cpp_thread_detach(th);
@@ -954,13 +974,9 @@ void Shutdown()
     g_il2cppReady.store(false, std::memory_order_release);
     g_hooksInstalled.store(false, std::memory_order_release);
 
-    // Restore inline detour before clearing trampoline and GC handles.
-    if (g_hookTarget)
-    {
-        ih::RemoveDetour(g_hookTarget);
-        g_hookTarget = nullptr;
-    }
-    g_origLoadLevel.store(nullptr, std::memory_order_release);
+    // Inline detour is restored & drained centrally by AkMod_Shutdown via RestoreAllDetours().
+    g_hookTarget = nullptr;
+    ClearTramp(g_origLoadLevelRaw);
 
     FlushGCHandles();
 

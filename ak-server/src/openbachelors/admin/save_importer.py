@@ -817,12 +817,24 @@ def preview_save_import(
         troop_mod = mod.get("troop") if isinstance(mod.get("troop"), dict) else {}
         chars_mod = troop_mod.get("chars") if isinstance(troop_mod.get("chars"), dict) else {}
         status_mod = mod.get("status") if isinstance(mod.get("status"), dict) else {}
+        native_warnings: list[str] = [
+            "Native OpenBachelors delta format only supports full restore (mode='strict' with all sections enabled)."
+        ]
+        if mode != "strict":
+            native_warnings.append(
+                f"Mode '{mode}' is not supported for format '{fmt}' and will be rejected on import."
+            )
+        if not all(eff_sections.values()):
+            native_warnings.append(
+                f"Partial section selection is not supported for format '{fmt}' and will be rejected on import."
+            )
         return {
             "ok": True,
             "format": fmt,
             "channel": channel,
             "mode": mode,
             "recommended_mode": "strict",
+            "full_restore_only": True,
             "sections": eff_sections,
             "nickname": str(status_mod.get("nickName") or ""),
             "level": status_mod.get("level"),
@@ -832,7 +844,7 @@ def preview_save_import(
             "squad_count": len(troop_mod.get("squads") or {}),
             "stage_count": len(((mod.get("dungeon") or {}).get("stages") or {})),
             "has_rlv2": isinstance(mod.get("rlv2"), dict),
-            "warnings": [],
+            "warnings": native_warnings,
             "skipped_chars": [],
         }
 
@@ -851,6 +863,7 @@ def preview_save_import(
         "channel": channel,
         "mode": mode,
         "recommended_mode": "merge" if fmt == "maa_box_export" else "strict",
+        "full_restore_only": False,
         "sections": eff_sections,
         "nickname": bundle["nickname"],
         "level": bundle["level"],
@@ -935,23 +948,75 @@ def list_import_backups(player_id: str) -> list[dict[str, Any]]:
     return out
 
 
-def restore_import_backup(player_data: Any, player_id: str, backup_id: str) -> dict[str, Any]:
+def _validate_delta_dict(obj: Any, label: str = "delta") -> dict[str, dict[str, Any]]:
+    if not isinstance(obj, dict):
+        raise ValueError(f"Invalid {label}: expected JSON object with 'modified' and 'deleted'")
+    if "modified" not in obj or "deleted" not in obj:
+        raise ValueError(f"Invalid {label}: missing required 'modified' or 'deleted' field")
+    mod = obj["modified"]
+    dele = obj["deleted"]
+    if not isinstance(mod, dict) or not isinstance(dele, dict):
+        raise ValueError(f"Invalid {label}: 'modified' and 'deleted' must be JSON objects")
+    return {"modified": deepcopy(mod), "deleted": deepcopy(dele)}
+
+
+def load_and_validate_import_backup(player_id: str, backup_id: str) -> dict[str, Any]:
+    """Read and strictly validate an import backup file before touching live player data."""
     safe_id = _safe_segment(backup_id, fallback="")
     if not safe_id or safe_id != backup_id:
         raise ValueError("Invalid backup id")
     path = _backup_dir(player_id) / f"{safe_id}.json"
     if not path.is_file():
         raise FileNotFoundError(f"Import backup '{backup_id}' not found")
-    with open(path, "r", encoding="utf-8") as f:
-        data = json.load(f)
-    delta = data.get("delta") or {}
-    player_data.sav_delta_json.modified_dict = deepcopy(delta.get("modified") or {})
-    player_data.sav_delta_json.deleted_dict = deepcopy(delta.get("deleted") or {})
-    p_delta = data.get("pending_delta") or {}
-    player_data.sav_pending_delta_json.modified_dict = deepcopy(p_delta.get("modified") or {})
-    player_data.sav_pending_delta_json.deleted_dict = deepcopy(p_delta.get("deleted") or {})
-    if isinstance(data.get("extra"), dict):
-        player_data.extra_save.save_obj = deepcopy(data["extra"])
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (json.JSONDecodeError, OSError) as exc:
+        raise ValueError(f"Corrupt import backup JSON '{backup_id}': {exc}") from exc
+
+    if not isinstance(data, dict):
+        raise ValueError("Invalid import backup: payload must be a JSON object")
+
+    fmt = data.get("format")
+    if fmt is not None and fmt != "openbachelors_player_export_v1":
+        raise ValueError(f"Unsupported import backup format: {fmt!r}")
+
+    if "delta" not in data:
+        raise ValueError("Invalid import backup: missing required 'delta' object")
+    delta = _validate_delta_dict(data["delta"], label="backup delta")
+
+    if "pending_delta" in data:
+        pending_delta = _validate_delta_dict(data["pending_delta"], label="backup pending_delta")
+    else:
+        pending_delta = {"modified": {}, "deleted": {}}
+
+    extra: dict[str, Any] | None = None
+    if "extra" in data and data["extra"] is not None:
+        if not isinstance(data["extra"], dict):
+            raise ValueError("Invalid import backup: 'extra' must be a JSON object")
+        extra = deepcopy(data["extra"])
+
+    return {
+        "backup_id": backup_id,
+        "player_id": player_id,
+        "delta": delta,
+        "pending_delta": pending_delta,
+        "extra": extra,
+    }
+
+
+def restore_import_backup(player_data: Any, player_id: str, backup_id: str) -> dict[str, Any]:
+    validated = load_and_validate_import_backup(player_id, backup_id)
+    player_data.sav_delta_json.modified_dict = deepcopy(validated["delta"]["modified"])
+    player_data.sav_delta_json.deleted_dict = deepcopy(validated["delta"]["deleted"])
+    player_data.sav_pending_delta_json.modified_dict = deepcopy(
+        validated["pending_delta"]["modified"]
+    )
+    player_data.sav_pending_delta_json.deleted_dict = deepcopy(
+        validated["pending_delta"]["deleted"]
+    )
+    if validated["extra"] is not None:
+        player_data.extra_save.save_obj = deepcopy(validated["extra"])
     return {"ok": True, "restored_backup": backup_id, "player_id": player_id}
 
 
@@ -975,28 +1040,44 @@ def apply_save_import(
     channel = _detect_channel(payload, fmt)
     eff_sections = _normalize_sections(fmt, sections, payload)
 
+    # Validate native full-restore constraints and payload structure BEFORE creating backups
+    if fmt in ("openbachelors_player_export_v1", "raw_delta"):
+        if mode != "strict":
+            raise ValueError(
+                f"Format '{fmt}' only supports full restore (mode='strict'); mode='{mode}' is not supported"
+            )
+        if not all(eff_sections.values()):
+            raise ValueError(
+                f"Format '{fmt}' only supports full restore with all sections enabled; partial section selection is not supported"
+            )
+        if fmt == "openbachelors_player_export_v1":
+            validated_delta = _validate_delta_dict(payload.get("delta"), label="delta payload")
+            if "pending_delta" in payload and payload["pending_delta"] is not None:
+                validated_pending = _validate_delta_dict(
+                    payload["pending_delta"], label="pending_delta payload"
+                )
+            else:
+                validated_pending = None
+            if "extra" in payload and payload["extra"] is not None and not isinstance(payload["extra"], dict):
+                raise ValueError("Invalid extra payload: expected JSON object")
+        else:
+            validated_delta = _validate_delta_dict(payload, label="raw delta payload")
+            validated_pending = None
+
     backup_meta: dict[str, Any] | None = None
     if create_backup:
         backup_meta = create_import_backup(player_id, player_data, reason=f"before_{fmt}_{mode}")
 
-    # Legacy delta formats restore directly into delta_json (100% backward compatible)
+    # Legacy delta formats restore directly into delta_json (full restore only)
     if fmt == "openbachelors_player_export_v1":
-        delta = payload["delta"]
-        mod = delta.get("modified")
-        dele = delta.get("deleted")
-        if not isinstance(mod, dict) or not isinstance(dele, dict):
-            raise ValueError("Invalid delta payload: modified/deleted must be objects")
-        player_data.sav_delta_json.modified_dict = deepcopy(mod)
-        player_data.sav_delta_json.deleted_dict = deepcopy(dele)
-        pending = payload.get("pending_delta")
-        if isinstance(pending, dict):
-            p_mod = pending.get("modified")
-            p_del = pending.get("deleted")
-            player_data.sav_pending_delta_json.modified_dict = (
-                deepcopy(p_mod) if isinstance(p_mod, dict) else {}
+        player_data.sav_delta_json.modified_dict = deepcopy(validated_delta["modified"])
+        player_data.sav_delta_json.deleted_dict = deepcopy(validated_delta["deleted"])
+        if validated_pending is not None:
+            player_data.sav_pending_delta_json.modified_dict = deepcopy(
+                validated_pending["modified"]
             )
-            player_data.sav_pending_delta_json.deleted_dict = (
-                deepcopy(p_del) if isinstance(p_del, dict) else {}
+            player_data.sav_pending_delta_json.deleted_dict = deepcopy(
+                validated_pending["deleted"]
             )
         else:
             player_data.sav_pending_delta_json.reset()
@@ -1013,12 +1094,8 @@ def apply_save_import(
         }
 
     if fmt == "raw_delta":
-        mod = payload.get("modified")
-        dele = payload.get("deleted")
-        if not isinstance(mod, dict) or not isinstance(dele, dict):
-            raise ValueError("Invalid raw delta payload")
-        player_data.sav_delta_json.modified_dict = deepcopy(mod)
-        player_data.sav_delta_json.deleted_dict = deepcopy(dele)
+        player_data.sav_delta_json.modified_dict = deepcopy(validated_delta["modified"])
+        player_data.sav_delta_json.deleted_dict = deepcopy(validated_delta["deleted"])
         player_data.sav_pending_delta_json.reset()
         return {
             "ok": True,
@@ -1069,12 +1146,15 @@ def apply_save_import(
         else:
             # merge mode: keep existing full box, update matched operators in place
             existing_chars = troop_overlay["chars"].copy()
+            used_inst_ids: set[str] = {str(k) for k in existing_chars.keys()}
             id_to_existing_key = {
                 str(v.get("charId") or ""): str(k)
                 for k, v in existing_chars.items()
                 if isinstance(v, dict)
             }
-            next_inst = int(troop_overlay["curCharInstId"]) if "curCharInstId" in troop_overlay else 1000
+            cur_inst_raw = int(troop_overlay["curCharInstId"]) if "curCharInstId" in troop_overlay else 1
+            max_existing_inst = max((int(k) for k in used_inst_ids if k.isdigit()), default=0)
+            next_inst = max(cur_inst_raw, max_existing_inst + 1)
             for cid, cobj in bundle["chars_by_id"].items():
                 if cid in id_to_existing_key:
                     target_key = id_to_existing_key[cid]
@@ -1085,10 +1165,22 @@ def apply_save_import(
                     replace_overlay_dict(troop_overlay["chars"], target_key, merged)
                     char_id_to_inst[cid] = target_key
                 else:
-                    new_key = str(cobj["instId"])
-                    if new_key in existing_chars:
+                    preferred_key = str(cobj["instId"])
+                    if (
+                        preferred_key not in used_inst_ids
+                        and preferred_key.isdigit()
+                        and int(preferred_key) > 0
+                    ):
+                        new_key = preferred_key
+                    else:
+                        while str(next_inst) in used_inst_ids:
+                            next_inst += 1
                         new_key = str(next_inst)
                         next_inst += 1
+                    used_inst_ids.add(new_key)
+                    id_to_existing_key[cid] = new_key
+                    if new_key.isdigit():
+                        next_inst = max(next_inst, int(new_key) + 1)
                     c_copy = deepcopy(cobj)
                     c_copy["instId"] = int(new_key)
                     replace_overlay_dict(troop_overlay["chars"], new_key, c_copy)
@@ -1102,9 +1194,9 @@ def apply_save_import(
                     )
             troop_overlay["curCharInstId"] = max(
                 next_inst,
-                max((int(k) for k in troop_overlay["chars"].copy().keys() if str(k).isdigit()), default=1) + 1,
+                max((int(k) for k in used_inst_ids if k.isdigit()), default=0) + 1,
             )
-            valid_inst_ids = set(troop_overlay["chars"].copy().keys())
+            valid_inst_ids = set(used_inst_ids)
         applied_sections.append("chars")
     else:
         existing_chars = player_data["troop"]["chars"].copy()
@@ -1115,7 +1207,14 @@ def apply_save_import(
             if isinstance(v, dict)
         }
 
-    # 2. Squads (safe slot remapping against valid_inst_ids)
+    # Build source instId -> target instId map via charId for accurate squad remapping
+    src_inst_to_target_inst: dict[str, str] = {}
+    for src_inst_key, src_cobj in bundle["chars"].items():
+        src_cid = str(src_cobj.get("charId") or "")
+        if src_cid and src_cid in char_id_to_inst:
+            src_inst_to_target_inst[str(src_inst_key)] = str(char_id_to_inst[src_cid])
+
+    # 2. Squads (charId-based slot remapping against valid_inst_ids)
     if eff_sections.get("squads") and isinstance(bundle["squads"], dict):
         squads_copy = deepcopy(bundle["squads"])
         for sq_id, sq_obj in squads_copy.items():
@@ -1127,7 +1226,17 @@ def apply_save_import(
                     new_slots.append(None)
                     continue
                 iid = str(slot.get("charInstId") or "")
-                if iid in valid_inst_ids:
+                if iid in src_inst_to_target_inst:
+                    mapped_iid = src_inst_to_target_inst[iid]
+                    if mapped_iid in valid_inst_ids:
+                        slot_copy = deepcopy(slot)
+                        slot_copy["charInstId"] = (
+                            int(mapped_iid) if mapped_iid.isdigit() else mapped_iid
+                        )
+                        new_slots.append(slot_copy)
+                    else:
+                        new_slots.append(None)
+                elif not bundle["chars"] and iid in valid_inst_ids:
                     new_slots.append(slot)
                 else:
                     new_slots.append(None)

@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
+from copy import deepcopy
+import json
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query
@@ -9,25 +12,33 @@ from pydantic import BaseModel, Field
 
 from ..const.filepath import CONFIG_JSON
 from ..util.const_json_loader import const_json_loader
+from ..util.extra_save import ExtraSave
+from ..util.player_data import PlayerData
+from ..util.save_lock import async_player_save_lock, atomic_write_json
 from .rlv2_gm import (
     discover_players,
     edit_player_char,
     export_player_save,
     get_admin_config,
+    get_player_save_filepaths,
     get_rlv2_presets,
     get_rlv2_state,
     import_player_save,
     load_player_data,
+    locked_player_data,
     mutate_rlv2_property,
     mutate_rlv2_relics,
     mutate_rlv2_tickets,
     mutate_rlv2_troop,
+    resolve_actual_player_id,
+    resolve_player_token_and_id,
     search_player_chars,
     search_rlv2_catalog,
     update_admin_config,
 )
 from .save_importer import (
     list_import_backups,
+    load_and_validate_import_backup,
     preview_save_import,
     restore_import_backup,
 )
@@ -226,13 +237,13 @@ async def admin_rlv2_state(player_id: str | None = Query(default=None)):
 
 @router.post("/rlv2/property")
 async def admin_rlv2_property(req: Rlv2PropertyReq):
-    pid, pd = await load_player_data(req.player_id)
-    try:
-        mutate_rlv2_property(pd, req.model_dump(exclude_none=True))
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    await pd.save()
-    return get_rlv2_state(pd, pid)
+    async with locked_player_data(req.player_id) as (pid, pd):
+        try:
+            mutate_rlv2_property(pd, req.model_dump(exclude_none=True))
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        await pd.save()
+        return get_rlv2_state(pd, pid)
 
 
 @router.get("/rlv2/catalog")
@@ -258,13 +269,13 @@ async def admin_rlv2_presets(theme: str = Query(default="rogue_5")):
 
 @router.post("/rlv2/relics")
 async def admin_rlv2_relics(req: Rlv2RelicsReq):
-    pid, pd = await load_player_data(req.player_id)
-    try:
-        result = mutate_rlv2_relics(pd, req.model_dump(exclude_none=True))
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    await pd.save()
-    return {"ok": True, **result, "state": get_rlv2_state(pd, pid)}
+    async with locked_player_data(req.player_id) as (pid, pd):
+        try:
+            result = mutate_rlv2_relics(pd, req.model_dump(exclude_none=True))
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        await pd.save()
+        return {"ok": True, **result, "state": get_rlv2_state(pd, pid)}
 
 
 @router.get("/special-ops")
@@ -274,24 +285,24 @@ async def admin_special_ops():
 
 @router.post("/rlv2/troop")
 async def admin_rlv2_troop(req: Rlv2TroopReq):
-    pid, pd = await load_player_data(req.player_id)
-    try:
-        result = mutate_rlv2_troop(pd, req.model_dump(exclude_none=True))
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    await pd.save()
-    return {"ok": True, **result, "state": get_rlv2_state(pd, pid)}
+    async with locked_player_data(req.player_id) as (pid, pd):
+        try:
+            result = mutate_rlv2_troop(pd, req.model_dump(exclude_none=True))
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        await pd.save()
+        return {"ok": True, **result, "state": get_rlv2_state(pd, pid)}
 
 
 @router.post("/rlv2/tickets")
 async def admin_rlv2_tickets(req: Rlv2TicketsReq):
-    pid, pd = await load_player_data(req.player_id)
-    try:
-        result = mutate_rlv2_tickets(pd, req.model_dump(exclude_none=True))
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    await pd.save()
-    return {"ok": True, **result, "state": get_rlv2_state(pd, pid)}
+    async with locked_player_data(req.player_id) as (pid, pd):
+        try:
+            result = mutate_rlv2_tickets(pd, req.model_dump(exclude_none=True))
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        await pd.save()
+        return {"ok": True, **result, "state": get_rlv2_state(pd, pid)}
 
 
 # ---------------------------------------------------------------------------
@@ -301,19 +312,19 @@ async def admin_rlv2_tickets(req: Rlv2TicketsReq):
 
 @router.get("/rlv2/snapshots")
 async def admin_rlv2_snapshots_list(player_id: str | None = Query(default=None)):
-    pid, _ = await load_player_data(player_id)
+    pid = resolve_actual_player_id(player_id)
     snaps = list_snapshots(pid)
     return {"ok": True, "player_id": pid, "snapshots": snaps}
 
 
 @router.post("/rlv2/snapshots")
 async def admin_rlv2_snapshots_create(req: SnapshotCreateReq):
-    pid, pd = await load_player_data(req.player_id)
-    try:
-        snap = save_snapshot(pid, pd, name=req.name, auto=False, reason="manual")
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    return {"ok": True, "snapshot": snap}
+    async with locked_player_data(req.player_id) as (pid, pd):
+        try:
+            snap = save_snapshot(pid, pd, name=req.name, auto=False, reason="manual")
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        return {"ok": True, "snapshot": snap}
 
 
 @router.post("/rlv2/snapshots/{snap_id}/restore")
@@ -323,15 +334,15 @@ async def admin_rlv2_snapshots_restore(
     req: SnapshotRestoreReq | None = None,
 ):
     target_pid = (req.player_id if req and req.player_id else None) or player_id
-    pid, pd = await load_player_data(target_pid)
-    try:
-        restored = restore_snapshot(pid, snap_id, pd)
-    except FileNotFoundError as e:
-        raise HTTPException(status_code=404, detail=str(e))
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    await pd.save()
-    return {"ok": True, "restored": restored, "state": get_rlv2_state(pd, pid)}
+    async with locked_player_data(target_pid) as (pid, pd):
+        try:
+            restored = restore_snapshot(pid, snap_id, pd)
+        except FileNotFoundError as e:
+            raise HTTPException(status_code=404, detail=str(e))
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        await pd.save()
+        return {"ok": True, "restored": restored, "state": get_rlv2_state(pd, pid)}
 
 
 @router.delete("/rlv2/snapshots/{snap_id}")
@@ -339,7 +350,7 @@ async def admin_rlv2_snapshots_delete(
     snap_id: str,
     player_id: str | None = Query(default=None),
 ):
-    pid, _ = await load_player_data(player_id)
+    pid = resolve_actual_player_id(player_id)
     try:
         deleted = delete_snapshot(pid, snap_id)
     except ValueError as e:
@@ -366,13 +377,13 @@ async def admin_player_chars(
 
 @router.post("/player/char")
 async def admin_player_char_edit(req: PlayerCharEditReq):
-    pid, pd = await load_player_data(req.player_id)
-    try:
-        updated = edit_player_char(pd, req.model_dump(exclude_none=True))
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    await pd.save()
-    return {"ok": True, "player_id": pid, "char": updated}
+    async with locked_player_data(req.player_id) as (pid, pd):
+        try:
+            updated = edit_player_char(pd, req.model_dump(exclude_none=True))
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        await pd.save()
+        return {"ok": True, "player_id": pid, "char": updated}
 
 
 @router.get("/player/export")
@@ -391,7 +402,7 @@ async def admin_player_import_preview(req: PlayerImportPreviewReq):
 
 @router.get("/player/import/backups")
 async def admin_player_import_backups(player_id: str | None = Query(default=None)):
-    pid, _ = await load_player_data(player_id)
+    pid = resolve_actual_player_id(player_id)
     return {"ok": True, "player_id": pid, "backups": list_import_backups(pid)}
 
 
@@ -402,15 +413,51 @@ async def admin_player_import_backup_restore(
     req: SnapshotRestoreReq | None = None,
 ):
     target_pid = (req.player_id if req and req.player_id else None) or player_id
-    pid, pd = await load_player_data(target_pid)
-    try:
-        res = restore_import_backup(pd, pid, backup_id)
-    except FileNotFoundError as e:
-        raise HTTPException(status_code=404, detail=str(e))
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    await pd.save()
-    return res
+    token, pid = resolve_player_token_and_id(target_pid)
+    async with async_player_save_lock(pid):
+        try:
+            validated = load_and_validate_import_backup(pid, backup_id)
+        except FileNotFoundError as e:
+            raise HTTPException(status_code=404, detail=str(e))
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
+        try:
+            pd = await PlayerData.create(player_id=token)
+        except (json.JSONDecodeError, ValueError, KeyError, OSError):
+            # Allow recovering from truncated/corrupt on-disk save files directly from a valid backup
+            paths = get_player_save_filepaths(pid)
+            if paths is None:
+                raise HTTPException(
+                    status_code=500,
+                    detail="Failed to load player data in DB mode for backup restore",
+                )
+            _, delta_path, pending_path, extra_path = paths
+            extra_obj = (
+                deepcopy(validated["extra"])
+                if validated["extra"] is not None
+                else ExtraSave.get_default_save_obj()
+            )
+            await asyncio.to_thread(atomic_write_json, delta_path, validated["delta"])
+            await asyncio.to_thread(atomic_write_json, pending_path, validated["pending_delta"])
+            await asyncio.to_thread(atomic_write_json, extra_path, extra_obj)
+            # Confirm restored files parse cleanly
+            await PlayerData.create(player_id=token)
+            return {
+                "ok": True,
+                "restored_backup": backup_id,
+                "player_id": pid,
+                "recovered_from_corrupt_save": True,
+            }
+
+        try:
+            res = restore_import_backup(pd, pid, backup_id)
+        except FileNotFoundError as e:
+            raise HTTPException(status_code=404, detail=str(e))
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        await pd.save()
+        return res
 
 
 @router.post("/player/import")
@@ -420,25 +467,25 @@ async def admin_player_import(req: PlayerImportReq):
         if req.target_player_id and req.target_player_id.strip()
         else req.player_id
     )
-    pid, pd = await load_player_data(eff_player_id)
-    raw_payload: Any = (
-        req.data
-        if req.data is not None
-        else req.model_dump(exclude_none=True, exclude={"player_id", "target_player_id", "mode", "sections", "create_backup"})
-    )
-    try:
-        res = import_player_save(
-            pd,
-            raw_payload,
-            player_id=pid,
-            mode=req.mode,
-            sections=req.sections,
-            create_backup=req.create_backup,
+    async with locked_player_data(eff_player_id) as (pid, pd):
+        raw_payload: Any = (
+            req.data
+            if req.data is not None
+            else req.model_dump(exclude_none=True, exclude={"player_id", "target_player_id", "mode", "sections", "create_backup"})
         )
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    await pd.save()
-    return {**res, "player_id": pid}
+        try:
+            res = import_player_save(
+                pd,
+                raw_payload,
+                player_id=pid,
+                mode=req.mode,
+                sections=req.sections,
+                create_backup=req.create_backup,
+            )
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        await pd.save()
+        return {**res, "player_id": pid}
 
 
 # ---------------------------------------------------------------------------

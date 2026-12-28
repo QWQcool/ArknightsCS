@@ -160,15 +160,32 @@ export function studioCloneLevel(raw) {
         if (!pos) return null;
         const cType = String(cp.type || "MOVE").toUpperCase();
         const isWait = cType === "WAIT_FOR_SECONDS" || cType === "1";
-        return {
+        const outCp = {
           type: isWait ? "WAIT_FOR_SECONDS" : "MOVE",
           row: pos.row,
           col: pos.col,
           time: isWait ? Math.max(0.1, safeNum(cp.time ?? cp.wait ?? cp.duration, 2)) : 0,
         };
+        const rawReach = cp.reach_distance ?? cp.reachDistance;
+        if (rawReach !== undefined && rawReach !== null) {
+          outCp.reach_distance = Math.max(0, safeNum(rawReach, isWait ? 0 : 0.1));
+        }
+        return outCp;
       })
       .filter(Boolean);
-    return { motion_mode, start, end, checkpoints };
+    const outRoute = { motion_mode, start, end, checkpoints };
+    const rawOffset = rObj.spawn_offset ?? rObj.spawnOffset;
+    if (rawOffset && typeof rawOffset === "object") {
+      outRoute.spawn_offset = {
+        x: safeNum(rawOffset.x, 0),
+        y: safeNum(rawOffset.y, 0),
+      };
+    }
+    const rawVisit = rObj.visit_every_tile_center ?? rObj.visitEveryTileCenter;
+    if (rawVisit !== undefined) {
+      outRoute.visit_every_tile_center = Boolean(rawVisit);
+    }
+    return outRoute;
   });
 
   if (!routes.length) {
@@ -181,6 +198,11 @@ export function studioCloneLevel(raw) {
   }
 
   const spawns = studioExtractSpawns(src);
+  const clonedOpts = opts && typeof opts === "object" ? JSON.parse(JSON.stringify(opts)) : {};
+  delete clonedOpts.initial_cost;
+  delete clonedOpts.max_cost;
+  delete clonedOpts.max_life_point;
+  delete clonedOpts.character_limit;
   return {
     schema: String(src.schema || "aklevel/v1"),
     id: String(src.id || ""),
@@ -192,6 +214,7 @@ export function studioCloneLevel(raw) {
     rows,
     cols,
     options: {
+      ...clonedOpts,
       initialCost: Math.max(0, Math.round(safeNum(opts.initialCost ?? opts.initial_cost ?? src.initialCost ?? src.initial_cost, 12))),
       maxCost: Math.max(1, Math.round(safeNum(opts.maxCost ?? opts.max_cost ?? src.maxCost ?? src.max_cost, 99))),
       maxLifePoint: Math.max(1, Math.round(safeNum(opts.maxLifePoint ?? opts.max_life_point ?? src.maxLifePoint ?? src.max_life_point, 3))),
@@ -268,7 +291,26 @@ export function studioCreateStarterLevel() {
   };
 }
 
-export function studioReadLevelMetaToState() {
+export function studioUpdateLevelDeleteBtn() {
+  const delBtn = $("btn-studio-level-delete");
+  const lv = state.studioLevel;
+  if (!delBtn || !lv) return;
+  const origId = state.studioLevelOriginalId || "";
+  const curId = String(lv.id || "").trim();
+  const canDelete = Boolean(origId && !lv.builtin && curId === origId);
+  delBtn.disabled = !canDelete;
+  if (lv.builtin) {
+    delBtn.title = "内置关卡不可删除，可修改 ID 后另存为自制关卡";
+  } else if (!origId) {
+    delBtn.title = "未保存的关卡草稿不可删除";
+  } else if (curId !== origId) {
+    delBtn.title = `ID 已修改（原持久化对象为 ${origId}），恢复原 ID 后方可删除`;
+  } else {
+    delBtn.title = `删除当前自定义关卡 (${origId})`;
+  }
+}
+
+export function studioReadLevelMetaToState(markDirty = true) {
   const lv = state.studioLevel;
   if (!lv) return;
   lv.id = $("studio-level-id").value.trim();
@@ -279,11 +321,14 @@ export function studioReadLevelMetaToState() {
   lv.options.maxCost = Math.max(1, Math.round(safeNum($("studio-level-max-cost").value, 99)));
   lv.options.maxLifePoint = Math.max(1, Math.round(safeNum($("studio-level-max-life").value, 3)));
   lv.options.characterLimit = Math.max(1, Math.round(safeNum($("studio-level-char-limit").value, 8)));
+  if (markDirty) state.studioDirty.level = true;
+  studioUpdateLevelDeleteBtn();
 }
 
 export function studioBuildLevelPayload() {
-  studioReadLevelMetaToState();
+  studioReadLevelMetaToState(false);
   const lv = state.studioLevel || studioCreateStarterLevel();
+  const baseOpts = lv.options && typeof lv.options === "object" ? JSON.parse(JSON.stringify(lv.options)) : {};
   return {
     schema: "aklevel/v1",
     id: lv.id,
@@ -294,23 +339,42 @@ export function studioBuildLevelPayload() {
     rows: lv.rows,
     cols: lv.cols,
     options: {
+      ...baseOpts,
       initialCost: lv.options.initialCost,
       maxCost: lv.options.maxCost,
       maxLifePoint: lv.options.maxLifePoint,
       characterLimit: lv.options.characterLimit,
     },
     tiles: lv.tiles.map((row) => row.slice()),
-    routes: lv.routes.map((rt) => ({
-      motion_mode: rt.motion_mode === "FLY" ? "FLY" : "WALK",
-      start: rt.start ? { row: rt.start.row, col: rt.start.col } : { row: 0, col: 0 },
-      end: rt.end ? { row: rt.end.row, col: rt.end.col } : { row: 0, col: lv.cols - 1 },
-      checkpoints: (rt.checkpoints || []).map((cp) => ({
-        type: cp.type === "WAIT_FOR_SECONDS" ? "WAIT_FOR_SECONDS" : "MOVE",
-        row: cp.row,
-        col: cp.col,
-        time: cp.type === "WAIT_FOR_SECONDS" ? Math.max(0.1, safeNum(cp.time, 2)) : 0,
-      })),
-    })),
+    routes: lv.routes.map((rt) => {
+      const routeOut = {
+        motion_mode: rt.motion_mode === "FLY" ? "FLY" : "WALK",
+        start: rt.start ? { row: rt.start.row, col: rt.start.col } : { row: 0, col: 0 },
+        end: rt.end ? { row: rt.end.row, col: rt.end.col } : { row: 0, col: lv.cols - 1 },
+        checkpoints: (rt.checkpoints || []).map((cp) => {
+          const cpOut = {
+            type: cp.type === "WAIT_FOR_SECONDS" ? "WAIT_FOR_SECONDS" : "MOVE",
+            row: cp.row,
+            col: cp.col,
+            time: cp.type === "WAIT_FOR_SECONDS" ? Math.max(0.1, safeNum(cp.time, 2)) : 0,
+          };
+          if (cp.reach_distance !== undefined && cp.reach_distance !== null) {
+            cpOut.reach_distance = Math.max(0, safeNum(cp.reach_distance, cpOut.type === "MOVE" ? 0.1 : 0));
+          }
+          return cpOut;
+        }),
+      };
+      if (rt.spawn_offset && typeof rt.spawn_offset === "object") {
+        routeOut.spawn_offset = {
+          x: safeNum(rt.spawn_offset.x, 0),
+          y: safeNum(rt.spawn_offset.y, 0),
+        };
+      }
+      if (rt.visit_every_tile_center !== undefined) {
+        routeOut.visit_every_tile_center = Boolean(rt.visit_every_tile_center);
+      }
+      return routeOut;
+    }),
     spawns: (lv.spawns || []).map((sp, idx) => {
       const m = sp.mods && typeof sp.mods === "object" ? sp.mods : sp;
       return {
@@ -427,6 +491,7 @@ export function studioResizeLevelGrid(newRows, newCols) {
   });
   $("studio-level-rows").value = rows;
   $("studio-level-cols").value = cols;
+  state.studioDirty.level = true;
   studioRenderLevelEditor();
   toast(`已调整地图尺寸为 ${rows}×${cols}`, "ok");
 }
@@ -442,7 +507,7 @@ export function studioCurrentRoute() {
 export function studioRenderLevelSelect() {
   const sel = $("studio-level-select");
   if (!sel) return;
-  const curId = state.studioLevel ? state.studioLevel.id : "";
+  const curId = state.studioLevelOriginalId || (state.studioLevel ? state.studioLevel.id : "");
   if (!state.studioLevels.length) {
     sel.innerHTML = '<option value="">(暂无关卡)</option>';
     return;
@@ -465,8 +530,7 @@ export function studioRenderLevelStats() {
     modeTag.textContent = lv.builtin ? "内置模板" : "自制草稿";
     modeTag.className = lv.builtin ? "tag tag-amber" : "tag tag-cyan";
   }
-  const delBtn = $("btn-studio-level-delete");
-  if (delBtn) delBtn.disabled = Boolean(lv.builtin);
+  studioUpdateLevelDeleteBtn();
   const statsTag = $("studio-level-stats-tag");
   if (statsTag) {
     statsTag.textContent = `${lv.rows}×${lv.cols} · ${lv.routes.length} 路线 · ${lv.spawns.length} 出怪`;
@@ -530,6 +594,7 @@ export function studioPaintSingleCell(r, c) {
   const lv = state.studioLevel;
   if (!lv || !lv.tiles[r] || lv.tiles[r][c] === undefined) return;
   const key = state.studioActiveTile;
+  if (lv.tiles[r][c] !== key) state.studioDirty.level = true;
   lv.tiles[r][c] = key;
   const cell = document.querySelector(`#studio-level-grid .studio-level-cell[data-row="${r}"][data-col="${c}"]`);
   if (cell) {
@@ -566,6 +631,7 @@ export function studioHandleLevelCellAction(r, c, isDrag) {
     }
     rt.end = { row: r, col: c };
   }
+  state.studioDirty.level = true;
   studioRenderRouteSidebar();
   studioRenderLevelRouteSvg();
   studioUpdateSimMaxT();
@@ -785,6 +851,7 @@ export function studioRenderRouteSidebar() {
     btn.addEventListener("click", () => {
       if (btn.dataset.wpClear === "start") rt.start = null;
       if (btn.dataset.wpClear === "end") rt.end = null;
+      state.studioDirty.level = true;
       studioRenderRouteSidebar();
       studioRenderLevelRouteSvg();
       studioUpdateSimMaxT();
@@ -793,6 +860,7 @@ export function studioRenderRouteSidebar() {
   wpEl.querySelectorAll("[data-wp-del]").forEach((btn) => {
     btn.addEventListener("click", () => {
       rt.checkpoints.splice(Number(btn.dataset.wpDel), 1);
+      state.studioDirty.level = true;
       studioRenderRouteSidebar();
       studioRenderLevelRouteSvg();
       studioUpdateSimMaxT();
@@ -805,6 +873,7 @@ export function studioRenderRouteSidebar() {
       const tmp = rt.checkpoints[i - 1];
       rt.checkpoints[i - 1] = rt.checkpoints[i];
       rt.checkpoints[i] = tmp;
+      state.studioDirty.level = true;
       studioRenderRouteSidebar();
       studioRenderLevelRouteSvg();
       studioUpdateSimMaxT();
@@ -817,6 +886,7 @@ export function studioRenderRouteSidebar() {
       const tmp = rt.checkpoints[i + 1];
       rt.checkpoints[i + 1] = rt.checkpoints[i];
       rt.checkpoints[i] = tmp;
+      state.studioDirty.level = true;
       studioRenderRouteSidebar();
       studioRenderLevelRouteSvg();
       studioUpdateSimMaxT();
@@ -833,6 +903,7 @@ export function studioRenderRouteSidebar() {
         cp.type = "MOVE";
         cp.time = 0;
       }
+      state.studioDirty.level = true;
       studioRenderRouteSidebar();
       studioRenderLevelRouteSvg();
       studioUpdateSimMaxT();
@@ -843,6 +914,7 @@ export function studioRenderRouteSidebar() {
       const cp = rt.checkpoints[Number(inp.dataset.wpWaitTime)];
       if (!cp) return;
       cp.time = Math.max(0.1, safeNum(inp.value, 2));
+      state.studioDirty.level = true;
       studioUpdateSimMaxT();
     });
   });
@@ -1090,6 +1162,7 @@ export function studioRenderSpawnsTable() {
       } else {
         sp[field] = safeNum(el.value, 1);
       }
+      state.studioDirty.level = true;
       studioRenderLevelStats();
       studioUpdateSimMaxT();
     });
@@ -1097,6 +1170,7 @@ export function studioRenderSpawnsTable() {
   tbody.querySelectorAll("[data-spawn-del]").forEach((btn) => {
     btn.addEventListener("click", () => {
       lv.spawns.splice(Number(btn.dataset.spawnDel), 1);
+      state.studioDirty.level = true;
       studioRenderSpawnsTable();
     });
   });
@@ -1108,9 +1182,13 @@ export async function searchStudioEnemies() {
   const resBox = $("studio-enemy-results");
   if (!resBox) return;
   const q = $("studio-enemy-search").value.trim();
-  const level_type = $("studio-enemy-type").value || "ALL";
+  const rawType = ($("studio-enemy-type").value || "ALL").trim().toUpperCase();
+  const params = { q };
+  if (rawType && rawType !== "ALL") {
+    params.level_type = rawType;
+  }
   try {
-    const data = await api(`/api/admin/studio/enemies${qp({ q, level_type })}`);
+    const data = await api(`/api/admin/studio/enemies${qp(params)}`);
     const list = Array.isArray(data) ? data : data.enemies || data.items || [];
     if (!list.length) {
       resBox.innerHTML = '<div class="muted small-meta studio-stage-empty">未找到匹配敌人</div>';
@@ -1168,6 +1246,7 @@ export async function searchStudioEnemies() {
             ms_mult: 1.0,
           },
         });
+        state.studioDirty.level = true;
         studioRenderSpawnsTable();
         toast(`已加入波次: ${eid}`, "ok");
       });
@@ -1218,7 +1297,7 @@ export function studioRenderLevelBindings() {
   });
 }
 
-export async function loadStudioLevels(silent = false, selectId = "") {
+export async function loadStudioLevels(silent = false, selectId = "", forceReload = false) {
   try {
     const data = await api("/api/admin/studio/levels");
     const list = Array.isArray(data) ? data : data.levels || data.items || [];
@@ -1235,27 +1314,47 @@ export async function loadStudioLevels(silent = false, selectId = "") {
     }
     studioRenderLevelBindings();
 
-    const targetId = selectId || (state.studioLevel && state.studioLevel.id) || (list[0] && list[0].id) || "";
+    if (!selectId && state.studioDirty.level && state.studioLevel) {
+      if (!forceReload) {
+        studioRenderLevelSelect();
+        studioRenderSummary(state.studioSummary || {});
+        return;
+      }
+      if (!window.confirm("当前关卡草稿有未保存修改，刷新将丢弃未保存内容，是否继续？")) {
+        studioRenderLevelSelect();
+        studioRenderSummary(state.studioSummary || {});
+        return;
+      }
+    }
+
+    const targetId = selectId || state.studioLevelOriginalId || (state.studioLevel && state.studioLevel.id) || (list[0] && list[0].id) || "";
     if (targetId) {
       const match = list.find((item) => String(item.id) === String(targetId));
       if (match) {
         if (Array.isArray(match.tiles)) {
           state.studioLevel = studioCloneLevel(match);
+          state.studioLevelOriginalId = String(state.studioLevel.id || "");
+          state.studioDirty.level = false;
         } else {
-          await selectStudioLevel(targetId, true);
+          await selectStudioLevel(targetId, true, true);
           return;
         }
       } else if (!state.studioLevel) {
         state.studioLevel = studioCreateStarterLevel();
+        state.studioLevelOriginalId = "";
+        state.studioDirty.level = false;
       }
     } else if (!state.studioLevel) {
       state.studioLevel = studioCreateStarterLevel();
+      state.studioLevelOriginalId = "";
+      state.studioDirty.level = false;
     }
     studioRenderLevelEditor();
     studioRenderSummary(state.studioSummary || {});
   } catch (e) {
     if (!state.studioLevel) {
       state.studioLevel = studioCreateStarterLevel();
+      state.studioLevelOriginalId = "";
       studioRenderLevelEditor();
     }
     studioRenderLevelBindings();
@@ -1263,8 +1362,14 @@ export async function loadStudioLevels(silent = false, selectId = "") {
   }
 }
 
-export async function selectStudioLevel(levelId, silent = false) {
+export async function selectStudioLevel(levelId, silent = false, skipConfirm = false) {
   if (!levelId) return;
+  if (!skipConfirm && state.studioDirty.level && state.studioLevel && String(levelId) !== String(state.studioLevelOriginalId)) {
+    if (!window.confirm("当前关卡草稿有未保存修改，切换将丢弃未保存内容，是否继续？")) {
+      studioRenderLevelSelect();
+      return;
+    }
+  }
   let found = state.studioLevels.find((x) => String(x.id) === String(levelId));
   if (!found || !Array.isArray(found.tiles)) {
     try {
@@ -1277,7 +1382,10 @@ export async function selectStudioLevel(levelId, silent = false) {
   }
   studioStopLevelSim();
   state.studioLevelSim.t = 0;
+  studioInvalidateSimCache();
   state.studioLevel = studioCloneLevel(found);
+  state.studioLevelOriginalId = String(state.studioLevel.id || "");
+  state.studioDirty.level = false;
   state.studioSelectedRouteIdx = 0;
   studioRenderLevelEditor();
 }
@@ -1288,11 +1396,21 @@ export async function saveStudioLevel() {
     toast("请填写关卡 ID (id)", "err");
     return;
   }
+  if (
+    payload.id !== state.studioLevelOriginalId &&
+    state.studioLevels.some((x) => String(x.id) === String(payload.id) && !(x.builtin ?? x.is_builtin))
+  ) {
+    if (!window.confirm(`服务器上已存在同 ID 自定义关卡 "${payload.id}"，是否覆盖？`)) {
+      return;
+    }
+  }
   try {
     const res = await api("/api/admin/studio/levels", { method: "POST", body: payload });
     const savedId = (res.level && res.level.id) || res.id || payload.id;
+    state.studioLevelOriginalId = String(savedId);
+    state.studioDirty.level = false;
     toast(`已保存自定义关卡: ${savedId}`, "ok");
-    await loadStudioLevels(true, savedId);
+    await loadStudioLevels(true, savedId, true);
     loadStudioSummary(true);
   } catch (e) {
     toast(`保存关卡失败: ${e.message}`, "err");
@@ -1300,20 +1418,31 @@ export async function saveStudioLevel() {
 }
 
 export async function deleteStudioLevel() {
+  studioReadLevelMetaToState(false);
   const lv = state.studioLevel;
-  if (!lv || !lv.id) return;
+  const origId = state.studioLevelOriginalId || "";
+  if (!lv || !origId) {
+    toast("当前关卡草稿尚未保存，无法删除", "err");
+    return;
+  }
   if (lv.builtin) {
     toast("内置关卡不可删除，可修改 ID 后另存为自制关卡", "err");
     return;
   }
+  if (String(lv.id || "").trim() !== origId) {
+    toast(`ID 已被修改（原对象: ${origId}），请先恢复原 ID 或重新选择后再删除`, "err");
+    return;
+  }
   try {
-    await api(`/api/admin/studio/levels/${encodeURIComponent(lv.id)}`, { method: "DELETE" });
-    toast(`已删除自定义关卡: ${lv.id}`, "ok");
+    await api(`/api/admin/studio/levels/${encodeURIComponent(origId)}`, { method: "DELETE" });
+    toast(`已删除自定义关卡: ${origId}`, "ok");
     studioStopLevelSim();
     state.studioLevelSim.t = 0;
     studioInvalidateSimCache();
     state.studioLevel = null;
-    await loadStudioLevels(true);
+    state.studioLevelOriginalId = "";
+    state.studioDirty.level = false;
+    await loadStudioLevels(true, "", true);
     loadStudioSummary(true);
   } catch (e) {
     toast(`删除关卡失败: ${e.message}`, "err");
@@ -1336,7 +1465,10 @@ export function importStudioLevelFile(file) {
       if (!cloned.id) cloned.id = studioSlugFromFilename(file.name, "level");
       studioStopLevelSim();
       state.studioLevelSim.t = 0;
+      studioInvalidateSimCache();
       state.studioLevel = cloned;
+      state.studioLevelOriginalId = "";
+      state.studioDirty.level = true;
       state.studioSelectedRouteIdx = 0;
       studioRenderLevelEditor();
       toast(`已导入 ${cloned.name}，记得点击「保存关卡」`, "ok");
@@ -1362,7 +1494,7 @@ export function importOfficialLevelFile(file) {
     try {
       const res = await api("/api/admin/studio/levels/import/official", {
         method: "POST",
-        body: { level_id: slug, name: file.name.replace(/\.json$/i, ""), level_json: parsed },
+        body: { level_id: slug, name: file.name.replace(/\.json$/i, ""), level_json: parsed, save: false },
       });
       const lvObj = res.level || res;
       studioStopLevelSim();
@@ -1370,11 +1502,11 @@ export function importOfficialLevelFile(file) {
       studioInvalidateSimCache();
       state.studioLevel = studioCloneLevel(lvObj);
       state.studioLevel.builtin = false;
+      state.studioLevelOriginalId = "";
+      state.studioDirty.level = true;
       state.studioSelectedRouteIdx = 0;
       studioRenderLevelEditor();
-      toast(`已导入官服关卡二创: ${state.studioLevel.id}`, "ok");
-      await loadStudioLevels(true, state.studioLevel.id);
-      loadStudioSummary(true);
+      toast(`已解析官服关卡到编辑器草稿 (${state.studioLevel.id})，请检查 ID 后点击「保存关卡」`, "ok");
     } catch (e) {
       toast(`导入官服关卡失败: ${e.message}`, "err");
     }
@@ -1577,7 +1709,14 @@ export function openExternalSimulator() {
 }
 
 export async function studioFetchArksimV2(lv) {
-  if (lv && lv.id) {
+  const isPersistedClean = Boolean(
+    lv &&
+    lv.id &&
+    !state.studioDirty.level &&
+    state.studioLevelOriginalId &&
+    String(lv.id).trim() === state.studioLevelOriginalId
+  );
+  if (isPersistedClean) {
     try {
       return await api(`/api/admin/studio/levels/${encodeURIComponent(lv.id)}/export/arksim-v2`);
     } catch (e) {
@@ -1650,7 +1789,7 @@ export function importArksimV2File(file) {
     try {
       const res = await api("/api/admin/studio/levels/import/arksim-v2", {
         method: "POST",
-        body: { level_id: slug, name: file.name.replace(/\.json$/i, ""), data: parsed },
+        body: { level_id: slug, name: file.name.replace(/\.json$/i, ""), data: parsed, save: false },
       });
       const lvObj = res.level || res;
       studioStopLevelSim();
@@ -1658,12 +1797,12 @@ export function importArksimV2File(file) {
       studioInvalidateSimCache();
       state.studioLevel = studioCloneLevel(lvObj);
       state.studioLevel.builtin = false;
+      state.studioLevelOriginalId = "";
+      state.studioDirty.level = true;
       state.studioSelectedRouteIdx = 0;
       studioRenderLevelEditor();
-      studioShowSimResult(`已导入 arksim-v2 关卡: ${state.studioLevel.id}`);
-      toast(`已导入 arksim-v2 关卡: ${state.studioLevel.id}`, "ok");
-      await loadStudioLevels(true, state.studioLevel.id);
-      loadStudioSummary(true);
+      studioShowSimResult(`已解析 arksim-v2 关卡到编辑器草稿 (${state.studioLevel.id})，尚未写入磁盘`);
+      toast(`已解析 arksim-v2 关卡到编辑器草稿 (${state.studioLevel.id})，请检查 ID 后点击「保存关卡」`, "ok");
     } catch (e) {
       studioShowSimResult(`导入 arksim-v2 失败: ${e.message}`, true);
       toast(`导入 arksim-v2 失败: ${e.message}`, "err");

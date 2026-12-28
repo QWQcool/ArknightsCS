@@ -51,8 +51,8 @@ void Trigger(const char *why)
     HANDLE th = CreateThread(nullptr, 0, CleanupThread, nullptr, 0, nullptr);
     if (!th)
         LogRaw("[exit] WARN: 清理线程创建失败 err=%lu", (unsigned long)GetLastError());
-    // 句柄不关：让它跑完自然回收（进程马上就要没了，不做 CloseHandle 也无害）
-    (void)th;
+    else
+        CloseHandle(th);
 }
 
 // 替换后的窗口过程。**任何分支都必须转发给原过程**，否则游戏自己的窗口逻辑坏掉。
@@ -60,11 +60,14 @@ LRESULT CALLBACK ExitWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     switch (msg)
     {
-    case WM_CLOSE:            Trigger("WM_CLOSE");            break;  // 点 X / Alt+F4
-    case WM_DESTROY:          Trigger("WM_DESTROY");          break;
-    case WM_QUERYENDSESSION:  Trigger("WM_QUERYENDSESSION");  break;  // 注销/关机
-    case WM_ENDSESSION:       Trigger("WM_ENDSESSION");       break;
-    case WM_NCDESTROY:        Trigger("WM_NCDESTROY");        break;  // 窗口彻底销毁（最后一道）
+    case WM_CLOSE:     Trigger("WM_CLOSE");     break;  // 点 X / Alt+F4
+    case WM_DESTROY:   Trigger("WM_DESTROY");   break;
+    case WM_ENDSESSION:
+        // 仅在系统确认结束会话（wParam != FALSE）时触发；忽略取消关机/注销及 WM_QUERYENDSESSION
+        if (wp != FALSE)
+            Trigger("WM_ENDSESSION");
+        break;
+    case WM_NCDESTROY: Trigger("WM_NCDESTROY"); break;  // 窗口彻底销毁（最后一道）
     default: break;
     }
     if (g_origProc)

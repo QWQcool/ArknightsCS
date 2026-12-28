@@ -32,6 +32,7 @@ static volatile LONG g_callBusy = 0;
 static int  g_selMethod = -1;          // 当前方法在方法表里的下标
 static ArkParamSlot g_slots[ARK_INVOKE_MAX_PARAMS];
 static int  g_slotCount = 0;
+static Il2CppClass *g_listedClass = nullptr;
 
 static char g_methodFilter[64] = { 0 };
 static bool g_includeParents = false;   // ImGui::Checkbox 要真 bool，别拿 int 强转
@@ -45,6 +46,7 @@ static void ListTask(void *ud)
     Il2CppClass *k = (Il2CppClass *)ud;
     ArkGuardSetAction("inv.list");
     const int n = ArkInvokeListMethods(k, g_includeParents ? 1 : 0, 1200);
+    g_listedClass = k;
     Log("[inv] 枚举方法 %s：%d 个", ArkSelClassName(), n);
     g_selMethod = -1;
     g_slotCount = 0;
@@ -94,7 +96,10 @@ static void CallTask(void *ud)
     for (int i = 0; i < r->n; ++i)
     {
         if (r->slots[i].useSel)
+        {
             r->slots[i].obj = thiz;
+            r->slots[i].useSel = 0;
+        }
     }
 
     char out[768] = { 0 };
@@ -277,6 +282,16 @@ static void DrawCaller()
 
 void ArkPanelInvoke()
 {
+    Il2CppClass *curCls = ArkSelClass();
+    if (curCls != g_listedClass && InterlockedCompareExchange(&g_listBusy, 0, 0) == 0)
+    {
+        g_listedClass = curCls;
+        g_selMethod = -1;
+        g_slotCount = 0;
+        g_result[0] = 0;
+        ArkInvokeListMethods(nullptr, 0, 0);
+    }
+
     ImGui::TextColored(ImVec4(0.55f, 0.85f, 1.0f, 1.0f), "当前类：%s",
                        ArkSelClassName()[0] ? ArkSelClassName() : "（去对象页选一个类）");
     ImGui::Separator();

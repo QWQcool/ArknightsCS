@@ -57,14 +57,25 @@ MethodInfo                  *g_miModelGetChoiceData = nullptr;
 std::atomic<Il2CppClass *>   g_clsChoiceData{nullptr};
 std::atomic<FieldInfo *>     g_fiChoiceDataId{nullptr};
 
-// Detour trampolines and target addresses (for clean removal in Shutdown)
-std::atomic<GetStringFn> g_origSceneGetTitle{nullptr};
-std::atomic<GetStringFn> g_origSceneGetContent{nullptr};
-std::atomic<GetStringFn> g_origChoiceGetTitle{nullptr};
-std::atomic<GetStringFn> g_origChoiceGetContent{nullptr};
-std::atomic<GetStringFn> g_origChoiceGetHint{nullptr};
+// Detour trampolines and target addresses (restored centrally via RestoreAllDetours)
+void *g_origSceneGetTitleRaw    = nullptr;
+void *g_origSceneGetContentRaw  = nullptr;
+void *g_origChoiceGetTitleRaw   = nullptr;
+void *g_origChoiceGetContentRaw = nullptr;
+void *g_origChoiceGetHintRaw    = nullptr;
 
 void *g_hookTargets[5] = {};
+
+template <typename Fn>
+inline Fn LoadTramp(void *const &slot)
+{
+    return reinterpret_cast<Fn>(__atomic_load_n(&slot, __ATOMIC_ACQUIRE));
+}
+
+inline void ClearTramp(void *&slot)
+{
+    __atomic_store_n(&slot, nullptr, __ATOMIC_RELEASE);
+}
 
 Il2CppObject *InvokeChecked(MethodInfo *mi, void *obj, void **params)
 {
@@ -247,7 +258,7 @@ Il2CppString *DetourSceneGetTitle(Il2CppObject *self, const MethodInfo *method)
             return s;
         }
     }
-    GetStringFn orig = g_origSceneGetTitle.load(std::memory_order_acquire);
+    GetStringFn orig = LoadTramp<GetStringFn>(g_origSceneGetTitleRaw);
     return orig ? orig(self, method) : nullptr;
 }
 
@@ -263,7 +274,7 @@ Il2CppString *DetourSceneGetContent(Il2CppObject *self, const MethodInfo *method
             return s;
         }
     }
-    GetStringFn orig = g_origSceneGetContent.load(std::memory_order_acquire);
+    GetStringFn orig = LoadTramp<GetStringFn>(g_origSceneGetContentRaw);
     return orig ? orig(self, method) : nullptr;
 }
 
@@ -279,7 +290,7 @@ Il2CppString *DetourChoiceGetTitle(Il2CppObject *self, const MethodInfo *method)
             return s;
         }
     }
-    GetStringFn orig = g_origChoiceGetTitle.load(std::memory_order_acquire);
+    GetStringFn orig = LoadTramp<GetStringFn>(g_origChoiceGetTitleRaw);
     return orig ? orig(self, method) : nullptr;
 }
 
@@ -295,7 +306,7 @@ Il2CppString *DetourChoiceGetContent(Il2CppObject *self, const MethodInfo *metho
             return s;
         }
     }
-    GetStringFn orig = g_origChoiceGetContent.load(std::memory_order_acquire);
+    GetStringFn orig = LoadTramp<GetStringFn>(g_origChoiceGetContentRaw);
     return orig ? orig(self, method) : nullptr;
 }
 
@@ -311,13 +322,12 @@ Il2CppString *DetourChoiceGetHint(Il2CppObject *self, const MethodInfo *method)
             return s;
         }
     }
-    GetStringFn orig = g_origChoiceGetHint.load(std::memory_order_acquire);
+    GetStringFn orig = LoadTramp<GetStringFn>(g_origChoiceGetHintRaw);
     return orig ? orig(self, method) : nullptr;
 }
 
-template <typename Fn>
 bool TryHook(Il2CppClass *cls, const char *methodName, int argc, void *detourFn,
-             std::atomic<Fn> &outOrig, void *&outTarget, int &active, int &total)
+             void *&outOrigRaw, void *&outTarget, int &active, int &total)
 {
     ++total;
     if (!cls) return false;
@@ -330,15 +340,13 @@ bool TryHook(Il2CppClass *cls, const char *methodName, int argc, void *detourFn,
         return false;
     }
     void *addr = ((MethodInfoHeader *)mi)->methodPointer;
-    void *tramp = ih::Detour(addr, detourFn);
-    if (!tramp)
+    if (!ih::InstallDetour(addr, detourFn, &outOrigRaw))
     {
         Log("[story_injector] skip %s::%s(%d) (detour failed @ %p)",
             ir::Api().il2cpp_class_get_name ? ir::Api().il2cpp_class_get_name(cls) : "?",
             methodName, argc, addr);
         return false;
     }
-    outOrig.store((Fn)tramp, std::memory_order_release);
     outTarget = addr;
     ++active;
     return true;
@@ -470,9 +478,9 @@ void OnIl2CppReady()
         if (clsScene && g_miSceneGetId)
         {
             TryHook(clsScene, "get_dialogTitle", 0, (void *)DetourSceneGetTitle,
-                    g_origSceneGetTitle, g_hookTargets[0], active, total);
+                    g_origSceneGetTitleRaw, g_hookTargets[0], active, total);
             TryHook(clsScene, "get_dialogContent", 0, (void *)DetourSceneGetContent,
-                    g_origSceneGetContent, g_hookTargets[1], active, total);
+                    g_origSceneGetContentRaw, g_hookTargets[1], active, total);
         }
         else
         {
@@ -484,11 +492,11 @@ void OnIl2CppReady()
         if (clsModel && g_miModelGetChoiceData)
         {
             TryHook(clsModel, "get_choiceTitle", 0, (void *)DetourChoiceGetTitle,
-                    g_origChoiceGetTitle, g_hookTargets[2], active, total);
+                    g_origChoiceGetTitleRaw, g_hookTargets[2], active, total);
             TryHook(clsModel, "get_choiceContent", 0, (void *)DetourChoiceGetContent,
-                    g_origChoiceGetContent, g_hookTargets[3], active, total);
+                    g_origChoiceGetContentRaw, g_hookTargets[3], active, total);
             TryHook(clsModel, "get_choiceHint", 0, (void *)DetourChoiceGetHint,
-                    g_origChoiceGetHint, g_hookTargets[4], active, total);
+                    g_origChoiceGetHintRaw, g_hookTargets[4], active, total);
         }
         else
         {
@@ -553,21 +561,15 @@ void Shutdown()
     g_il2cppReady.store(false, std::memory_order_release);
     g_hooksInstalled.store(false, std::memory_order_release);
 
-    // Restore our inline detours before clearing trampoline pointers.
+    // Detours are restored & drained centrally by AkMod_Shutdown via RestoreAllDetours().
     for (void *&target : g_hookTargets)
-    {
-        if (target)
-        {
-            ih::RemoveDetour(target);
-            target = nullptr;
-        }
-    }
+        target = nullptr;
 
-    g_origSceneGetTitle.store(nullptr, std::memory_order_release);
-    g_origSceneGetContent.store(nullptr, std::memory_order_release);
-    g_origChoiceGetTitle.store(nullptr, std::memory_order_release);
-    g_origChoiceGetContent.store(nullptr, std::memory_order_release);
-    g_origChoiceGetHint.store(nullptr, std::memory_order_release);
+    ClearTramp(g_origSceneGetTitleRaw);
+    ClearTramp(g_origSceneGetContentRaw);
+    ClearTramp(g_origChoiceGetTitleRaw);
+    ClearTramp(g_origChoiceGetContentRaw);
+    ClearTramp(g_origChoiceGetHintRaw);
 
     g_miSceneGetId         = nullptr;
     g_miModelGetChoiceData = nullptr;

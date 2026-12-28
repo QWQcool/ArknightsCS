@@ -456,7 +456,11 @@ def _default_skin_for_new_char(char_id: str, skin_table: dict[str, Any]) -> str 
     return None
 
 
-def _build_box_char_obj(char_id: str, ct: dict[str, Any]) -> dict[str, Any]:
+def _build_box_char_obj(
+    char_id: str,
+    ct: dict[str, Any],
+    inst_id: int | None = None,
+) -> dict[str, Any]:
     skin_table = const_json_loader[SKIN_TABLE].copy()
     charword_table = const_json_loader[CHARWORD_TABLE].copy()
     uniequip_table = const_json_loader[UNIEQUIP_TABLE].copy()
@@ -491,7 +495,7 @@ def _build_box_char_obj(char_id: str, ct: dict[str, Any]) -> dict[str, Any]:
                 current_equip = str(eq_id)
 
     char_obj: dict[str, Any] = {
-        "instId": char_num_id,
+        "instId": inst_id if inst_id is not None else char_num_id,
         "charId": char_id,
         "favorPoint": 0,
         "potentialRank": 0,
@@ -656,6 +660,12 @@ def simulate_gacha_pull(
     five_star_count = stats["five_star_count"]
 
     chars_snapshot = player_data["troop"]["chars"].copy()
+    used_inst_keys: set[str] = {str(k) for k in chars_snapshot.keys()}
+    cur_inst_val = int(player_data["troop"]["curCharInstId"] or 0)
+    max_existing_inst = max(
+        (int(k) for k in used_inst_keys if str(k).isdigit()), default=0
+    )
+    next_alloc_inst = max(max_existing_inst, cur_inst_val) + 1
     owned_by_cid: dict[str, tuple[str, dict[str, Any]]] = {}
     for ch_key, ch_obj in chars_snapshot.items():
         if isinstance(ch_obj, dict) and ch_obj.get("charId"):
@@ -718,13 +728,15 @@ def simulate_gacha_pull(
                     player_data["troop"]["chars"][ch_key]["potentialRank"] = new_pot
                     ch_obj["potentialRank"] = new_pot
             else:
-                char_num_id = get_char_num_id(char_id)
-                ch_key = str(char_num_id)
-                new_char = _build_box_char_obj(char_id, ct)
+                while str(next_alloc_inst) in used_inst_keys:
+                    next_alloc_inst += 1
+                new_inst_id = next_alloc_inst
+                next_alloc_inst += 1
+                ch_key = str(new_inst_id)
+                new_char = _build_box_char_obj(char_id, ct, inst_id=new_inst_id)
                 player_data["troop"]["chars"][ch_key] = new_char
-                cur_inst = int(player_data["troop"]["curCharInstId"] or 0)
-                if char_num_id >= cur_inst:
-                    player_data["troop"]["curCharInstId"] = char_num_id + 1
+                player_data["troop"]["curCharInstId"] = new_inst_id + 1
+                used_inst_keys.add(ch_key)
                 owned_by_cid[char_id] = (ch_key, new_char)
 
         results.append(

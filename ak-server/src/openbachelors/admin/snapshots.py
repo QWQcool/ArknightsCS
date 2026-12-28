@@ -99,12 +99,26 @@ def _player_snap_dir(player_id: str) -> Path:
     return SNAPSHOTS_ROOT / _safe_segment(player_id)
 
 
-def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
+def _atomic_write_json(
+    path: Path,
+    data: dict[str, Any],
+    *,
+    allow_nan: bool = True,
+) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.with_suffix(f".{uuid4().hex[:8]}.tmp")
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False)
-    os.replace(tmp_path, path)
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, allow_nan=allow_nan)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def _prune_auto_snapshots(snap_dir: Path) -> None:

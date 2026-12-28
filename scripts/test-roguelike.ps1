@@ -17,15 +17,66 @@ if ($Port -ne 31416) {
 }
 
 $proc = $null
-Push-Location $ServerDir
+$WorkDir = Join-Path $env:TEMP ("ak_rlv2_test_" + $PID)
+$CreatedJunctions = New-Object System.Collections.Generic.List[string]
+$PrevPythonPath = $env:PYTHONPATH
+$PushedLocation = $false
+
 try {
+    if (Test-Path -LiteralPath $WorkDir) {
+        throw "Isolated test working directory already exists: $WorkDir"
+    }
+    New-Item -ItemType Directory -Path $WorkDir -Force | Out-Null
+
+    foreach ($linkName in @("res", "res_en", "data", "src", "tests", "web-gm")) {
+        $srcTarget = Join-Path $ServerDir $linkName
+        if (-not (Test-Path -LiteralPath $srcTarget -PathType Container)) {
+            if ($linkName -in @("res", "data", "src", "tests")) {
+                throw "Required directory missing for isolated roguelike test: $srcTarget"
+            }
+            continue
+        }
+        $dstLink = Join-Path $WorkDir $linkName
+        New-Item -ItemType Junction -Path $dstLink -Target $srcTarget | Out-Null
+        [void]$CreatedJunctions.Add($dstLink)
+    }
+
+    $srcConf = Join-Path $ServerDir "conf"
+    $dstConf = Join-Path $WorkDir "conf"
+    if (-not (Test-Path -LiteralPath $srcConf -PathType Container)) {
+        throw "Required conf directory missing: $srcConf"
+    }
+    Copy-Item -LiteralPath $srcConf -Destination $dstConf -Recurse -Force
+
+    $isoCfgPath = Join-Path $dstConf "config.json"
+    if (-not (Test-Path -LiteralPath $isoCfgPath -PathType Leaf)) {
+        throw "Isolated conf/config.json missing: $isoCfgPath"
+    }
+    $isoCfg = Get-Content -LiteralPath $isoCfgPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    $isoCfg | Add-Member -NotePropertyName "use_db" -NotePropertyValue $false -Force
+    $isoCfg | Add-Member -NotePropertyName "multi_user" -NotePropertyValue $true -Force
+    $isoCfgJson = ($isoCfg | ConvertTo-Json -Depth 12) + "`r`n"
+    [System.IO.File]::WriteAllText($isoCfgPath, $isoCfgJson, (New-Object System.Text.UTF8Encoding($false)))
+
+    foreach ($freshDir in @("sav", "multi_sav", "save", "tmp")) {
+        New-Item -ItemType Directory -Path (Join-Path $WorkDir $freshDir) -Force | Out-Null
+    }
+
+    Write-Host "==> Isolated roguelike test workspace: $WorkDir (use_db=false, multi_user=true)" -ForegroundColor DarkCyan
+
+    Push-Location $WorkDir
+    $PushedLocation = $true
+
     $proc = Start-Process -FilePath $VenvPy `
         -ArgumentList @("-m", "uvicorn", "openbachelors.app:app", "--host", "127.0.0.1", "--port", "$Port") `
-        -WorkingDirectory $ServerDir `
+        -WorkingDirectory $WorkDir `
         -PassThru -NoNewWindow
 
     $ready = $false
     for ($i = 0; $i -lt 40; $i++) {
+        if ($proc.HasExited) {
+            throw "Isolated roguelike server exited early (exit=$($proc.ExitCode))"
+        }
         try {
             $resp = Invoke-WebRequest -Uri "http://127.0.0.1:${Port}/openapi.json" -UseBasicParsing -TimeoutSec 2
             if ($resp.StatusCode -eq 200) { $ready = $true; break }
@@ -37,7 +88,7 @@ try {
         throw "Server failed to start on http://127.0.0.1:${Port}"
     }
 
-    $env:PYTHONPATH = "src"
+    $env:PYTHONPATH = Join-Path $WorkDir "src"
     $env:PYTHONIOENCODING = "utf-8"
 
     if ($All) {
@@ -91,9 +142,26 @@ try {
 
     Write-Host "`n==> All selected roguelike suites passed!" -ForegroundColor Green
 } finally {
-    Pop-Location
+    if ($PushedLocation) {
+        Pop-Location
+    }
+    $env:PYTHONPATH = $PrevPythonPath
     if ($proc -and -not $proc.HasExited) {
         Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
         Wait-Process -Id $proc.Id -Timeout 5 -ErrorAction SilentlyContinue
+    }
+    # Always unlink directory junctions non-recursively BEFORE removing $WorkDir
+    foreach ($jPath in $CreatedJunctions) {
+        if (Test-Path -LiteralPath $jPath) {
+            try {
+                [System.IO.Directory]::Delete($jPath, $false)
+            } catch {
+                Write-Warning "Failed to unlink test junction $jPath : $_"
+            }
+        }
+    }
+    if (Test-Path -LiteralPath $WorkDir) {
+        Start-Sleep -Milliseconds 150
+        Remove-Item -LiteralPath $WorkDir -Recurse -Force -ErrorAction SilentlyContinue
     }
 }

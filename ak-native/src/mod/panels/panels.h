@@ -26,6 +26,7 @@ const char  *ArkSelClassName();
 unsigned int ArkSelObject();     // gchandle；0 = 未选
 void         ArkSelSetClass(Il2CppClass *k);
 void         ArkObjRequestEnum();   // 让对象页对当前类重跑一次枚举
+void         ArkObjShutdown();      // 关停时释放所有实例与选中对象 GCHandle
 
 // ---- Watch 的数据侧（Worker 线程调用，不在 UI 里）----
 void ArkWatchRefresh();          // 刷新所有 watch 的显示值

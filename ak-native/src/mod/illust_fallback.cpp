@@ -59,6 +59,24 @@ std::atomic<bool>                                   g_enabled{true};
 std::unordered_map<std::string, SpriteCacheEntry>   g_spriteCache;
 std::vector<uint32_t>                               g_pendingFreeHandles;
 std::deque<IllustEvent>                             g_events;
+std::atomic<int>                                    g_inFlightDetours{0};
+
+struct ScopedInFlight {
+    std::atomic<int> &cnt;
+    explicit ScopedInFlight(std::atomic<int> &c) : cnt(c) { cnt.fetch_add(1, std::memory_order_acq_rel); }
+    ~ScopedInFlight() { cnt.fetch_sub(1, std::memory_order_acq_rel); }
+};
+
+template <typename Fn>
+inline Fn LoadTramp(void *const &slot)
+{
+    return reinterpret_cast<Fn>(__atomic_load_n(&slot, __ATOMIC_ACQUIRE));
+}
+
+inline void ClearTramp(void *&slot)
+{
+    __atomic_store_n(&slot, nullptr, __ATOMIC_RELEASE);
+}
 
 // Cached IL2CPP method pointers & detours
 using ABLoadInstanceFn = Il2CppObject *(*)(Il2CppObject *self, Il2CppString *pathStr, const MethodInfo *method);
@@ -66,10 +84,10 @@ using ABLoadStaticFn   = Il2CppObject *(*)(Il2CppString *pathStr, const MethodIn
 using CtrlLoadInstFn   = Il2CppObject *(*)(Il2CppObject *self, void *skinArg, Il2CppObject *parent, const MethodInfo *method);
 using CtrlLoadStaticFn = Il2CppObject *(*)(void *skinArg, Il2CppObject *parent, const MethodInfo *method);
 
-ABLoadInstanceFn g_origABLoadInst   = nullptr;
-ABLoadStaticFn   g_origABLoadStatic = nullptr;
-CtrlLoadInstFn   g_origCtrlInst     = nullptr;
-CtrlLoadStaticFn g_origCtrlStatic   = nullptr;
+void *g_origABLoadInstRaw   = nullptr;
+void *g_origABLoadStaticRaw = nullptr;
+void *g_origCtrlInstRaw     = nullptr;
+void *g_origCtrlStaticRaw   = nullptr;
 
 MethodInfo      *g_miCheckExists    = nullptr;
 bool             g_checkExistsInst  = true;
@@ -605,7 +623,8 @@ bool LoadCustomSpriteOnMainThread(const std::string &pngPath, SpriteCacheEntry &
     }
 
     Il2CppApi &api = ir::Api();
-    if (!api.il2cpp_array_new || !api.il2cpp_object_new || !api.il2cpp_gchandle_new)
+    if (!api.il2cpp_array_new || !api.il2cpp_object_new ||
+        !api.il2cpp_gchandle_new || !api.il2cpp_gchandle_get_target || !api.il2cpp_gchandle_free)
     {
         errOut = "Core IL2CPP allocation/gchandle exports missing";
         return false;
@@ -711,11 +730,16 @@ bool LoadCustomSpriteOnMainThread(const std::string &pngPath, SpriteCacheEntry &
 Il2CppObject *HandleABLoad(Il2CppObject *self, Il2CppString *pathStr, const MethodInfo *method, bool isInst)
 {
     auto callOrig = [&](Il2CppString *arg) -> Il2CppObject * {
-        if (isInst) return g_origABLoadInst ? g_origABLoadInst(self, arg, method) : nullptr;
-        return g_origABLoadStatic ? g_origABLoadStatic(arg, method) : nullptr;
+        if (isInst)
+        {
+            auto orig = LoadTramp<ABLoadInstanceFn>(g_origABLoadInstRaw);
+            return orig ? orig(self, arg, method) : nullptr;
+        }
+        auto orig = LoadTramp<ABLoadStaticFn>(g_origABLoadStaticRaw);
+        return orig ? orig(arg, method) : nullptr;
     };
 
-    if (!g_enabled.load() || t_inABLoad || !pathStr)
+    if (!g_enabled.load(std::memory_order_acquire) || t_inABLoad || !pathStr)
         return callOrig(pathStr);
 
     t_inABLoad = true;
@@ -767,11 +791,13 @@ Il2CppObject *HandleABLoad(Il2CppObject *self, Il2CppString *pathStr, const Meth
 
 Il2CppObject *DetourABLoadInst(Il2CppObject *self, Il2CppString *pathStr, const MethodInfo *method)
 {
+    ScopedInFlight scope(g_inFlightDetours);
     return HandleABLoad(self, pathStr, method, true);
 }
 
 Il2CppObject *DetourABLoadStatic(Il2CppString *pathStr, const MethodInfo *method)
 {
+    ScopedInFlight scope(g_inFlightDetours);
     return HandleABLoad(nullptr, pathStr, method, false);
 }
 
@@ -781,11 +807,16 @@ Il2CppObject *HandleCtrlLoad(Il2CppObject *self, void *skinArg, Il2CppObject *pa
                              const MethodInfo *method, bool isInst)
 {
     auto callOrig = [&]() -> Il2CppObject * {
-        if (isInst) return g_origCtrlInst ? g_origCtrlInst(self, skinArg, parent, method) : nullptr;
-        return g_origCtrlStatic ? g_origCtrlStatic(skinArg, parent, method) : nullptr;
+        if (isInst)
+        {
+            auto orig = LoadTramp<CtrlLoadInstFn>(g_origCtrlInstRaw);
+            return orig ? orig(self, skinArg, parent, method) : nullptr;
+        }
+        auto orig = LoadTramp<CtrlLoadStaticFn>(g_origCtrlStaticRaw);
+        return orig ? orig(skinArg, parent, method) : nullptr;
     };
 
-    if (!g_enabled.load() || t_inCtrlLoad)
+    if (!g_enabled.load(std::memory_order_acquire) || t_inCtrlLoad)
         return callOrig();
 
     t_inCtrlLoad = true;
@@ -858,11 +889,13 @@ Il2CppObject *HandleCtrlLoad(Il2CppObject *self, void *skinArg, Il2CppObject *pa
 
 Il2CppObject *DetourCtrlInst(Il2CppObject *self, void *skinArg, Il2CppObject *parent, const MethodInfo *method)
 {
+    ScopedInFlight scope(g_inFlightDetours);
     return HandleCtrlLoad(self, skinArg, parent, method, true);
 }
 
 Il2CppObject *DetourCtrlStatic(void *skinArg, Il2CppObject *parent, const MethodInfo *method)
 {
+    ScopedInFlight scope(g_inFlightDetours);
     return HandleCtrlLoad(nullptr, skinArg, parent, method, false);
 }
 
@@ -971,8 +1004,11 @@ bool InstallHooks()
     bool loadIsInst = api.il2cpp_method_is_instance ? api.il2cpp_method_is_instance(miLoad) : true;
     bool ctrlIsInst = api.il2cpp_method_is_instance ? api.il2cpp_method_is_instance(miCtrl) : true;
 
-    void *trampLoad = ih::Detour(loadAddr, loadIsInst ? (void *)DetourABLoadInst : (void *)DetourABLoadStatic);
-    if (!trampLoad)
+    // Resolve Sprite/Texture2D metadata BEFORE patching target code bytes
+    EnsureUnitySpriteApiResolved();
+
+    void *&loadTrampSlot = loadIsInst ? g_origABLoadInstRaw : g_origABLoadStaticRaw;
+    if (!ih::InstallDetour(loadAddr, loadIsInst ? (void *)DetourABLoadInst : (void *)DetourABLoadStatic, &loadTrampSlot))
     {
         std::lock_guard<std::mutex> lk(g_mu);
         g_status.last_error = "Detour failed for ABResourceManager::Load(string)";
@@ -980,25 +1016,19 @@ bool InstallHooks()
         Log("[illust_fallback] ERROR: %s @ %p", g_status.last_error.c_str(), loadAddr);
         return false;
     }
-    if (loadIsInst) g_origABLoadInst = (ABLoadInstanceFn)trampLoad;
-    else            g_origABLoadStatic = (ABLoadStaticFn)trampLoad;
 
-    void *trampCtrl = ih::Detour(ctrlAddr, ctrlIsInst ? (void *)DetourCtrlInst : (void *)DetourCtrlStatic);
-    if (!trampCtrl)
+    void *&ctrlTrampSlot = ctrlIsInst ? g_origCtrlInstRaw : g_origCtrlStaticRaw;
+    if (!ih::InstallDetour(ctrlAddr, ctrlIsInst ? (void *)DetourCtrlInst : (void *)DetourCtrlStatic, &ctrlTrampSlot))
     {
         ih::RemoveDetour(loadAddr);
-        g_origABLoadInst = nullptr;
-        g_origABLoadStatic = nullptr;
+        ClearTramp(g_origABLoadInstRaw);
+        ClearTramp(g_origABLoadStaticRaw);
         std::lock_guard<std::mutex> lk(g_mu);
         g_status.last_error = "Detour failed for UICharacterIllustLoader::ControllerOnlyLoadChrIllust";
         PushEventLocked("WARN", "", g_status.last_error);
         Log("[illust_fallback] ERROR: %s @ %p", g_status.last_error.c_str(), ctrlAddr);
         return false;
     }
-    if (ctrlIsInst) g_origCtrlInst = (CtrlLoadInstFn)trampCtrl;
-    else            g_origCtrlStatic = (CtrlLoadStaticFn)trampCtrl;
-
-    EnsureUnitySpriteApiResolved();
 
     {
         std::lock_guard<std::mutex> lk(g_mu);
@@ -1022,26 +1052,38 @@ bool Init(const AkConfig *cfg)
 
 void FlushPendingGCHandles()
 {
+    if (!ir::Ready() || !ir::Domain())
+        return;
+    Il2CppApi &api = ir::Api();
+    if (!api.il2cpp_gchandle_free)
+        return;
+
+    // Verify thread attachment BEFORE swapping g_pendingFreeHandles so handles are never lost on attach failure.
+    bool attachedTemporarily = false;
+    Il2CppThread *th = nullptr;
+    if (api.il2cpp_thread_current)
+    {
+        if (!api.il2cpp_thread_current())
+        {
+            if (!api.il2cpp_thread_attach)
+                return;
+            th = api.il2cpp_thread_attach(ir::Domain());
+            if (!th)
+                return;
+            attachedTemporarily = true;
+        }
+    }
+
     std::vector<uint32_t> toFree;
     {
         std::lock_guard<std::mutex> lk(g_mu);
-        if (g_pendingFreeHandles.empty()) return;
-        toFree.swap(g_pendingFreeHandles);
-    }
-
-    if (!ir::Ready() || !ir::Api().il2cpp_gchandle_free)
-        return;
-
-    Il2CppApi &api = ir::Api();
-    bool attachedTemporarily = false;
-    Il2CppThread *th = nullptr;
-    if (api.il2cpp_thread_current && !api.il2cpp_thread_current())
-    {
-        if (api.il2cpp_thread_attach && ir::Domain())
+        if (g_pendingFreeHandles.empty())
         {
-            th = api.il2cpp_thread_attach(ir::Domain());
-            attachedTemporarily = (th != nullptr);
+            if (attachedTemporarily && th && api.il2cpp_thread_detach)
+                api.il2cpp_thread_detach(th);
+            return;
         }
+        toFree.swap(g_pendingFreeHandles);
     }
 
     for (uint32_t h : toFree)
@@ -1054,6 +1096,11 @@ void FlushPendingGCHandles()
         api.il2cpp_thread_detach(th);
 }
 
+int InFlightCount()
+{
+    return g_inFlightDetours.load(std::memory_order_acquire);
+}
+
 void OnGameThread()
 {
     FlushPendingGCHandles();
@@ -1064,13 +1111,13 @@ void Shutdown()
     ClearCache();
     FlushPendingGCHandles();
     std::lock_guard<std::mutex> lk(g_mu);
-    g_enabled.store(false);
+    g_enabled.store(false, std::memory_order_release);
     g_status.hooks_installed = false;
     g_status.enabled = false;
-    g_origABLoadInst = nullptr;
-    g_origABLoadStatic = nullptr;
-    g_origCtrlInst = nullptr;
-    g_origCtrlStatic = nullptr;
+    ClearTramp(g_origABLoadInstRaw);
+    ClearTramp(g_origABLoadStaticRaw);
+    ClearTramp(g_origCtrlInstRaw);
+    ClearTramp(g_origCtrlStaticRaw);
     g_miCheckExists = nullptr;
     g_skinClass = nullptr;
     g_clsByte = nullptr;

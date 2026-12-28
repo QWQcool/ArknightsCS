@@ -33,9 +33,12 @@
 
 #include "il2cpp/il2cpp_runtime.h"
 #include "hook/il2cpp_hook.h"
+#include "core/dumper.h"
 #include "core/guard.h"
 #include "core/log.h"
+#include "core/reflect.h"
 #include "core/taskbus.h"
+#include "panels/panels.h"
 
 namespace ir = il2cpp::runtime;
 namespace ih = il2cpp::hook;
@@ -53,6 +56,7 @@ bool          g_apiValid = false;
 HANDLE        g_initThread = nullptr;
 volatile LONG g_stop = 0;
 volatile LONG g_shutdownDone = 0;
+std::atomic<int> g_shutdownClean{0};
 volatile LONG g_il2cppReady = 0;
 volatile LONG g_exportsResolved = 0;
 volatile LONG g_classFromNameHits = 0;
@@ -63,7 +67,7 @@ volatile LONG g_imguiAllocSynced = 0;
 char          g_statusText[128] = "initializing";
 
 using ClassFromNameFn = Il2CppClass *(*)(Il2CppImage *, const char *, const char *);
-std::atomic<ClassFromNameFn> g_origClassFromName{nullptr};
+void *g_origClassFromNameRaw = nullptr;
 
 void SetStatusText(const char *s)
 {
@@ -155,7 +159,8 @@ Il2CppClass *DetourClassFromName(Il2CppImage *image, const char *ns, const char 
     } scope;
     InterlockedIncrement(&g_classFromNameHits);
     AkMod_OnGameThread();
-    ClassFromNameFn orig = g_origClassFromName.load(std::memory_order_acquire);
+    ClassFromNameFn orig = reinterpret_cast<ClassFromNameFn>(
+        __atomic_load_n(&g_origClassFromNameRaw, __ATOMIC_ACQUIRE));
     return orig ? orig(image, ns, name) : nullptr;
 }
 
@@ -223,18 +228,17 @@ DWORD WINAPI ModWorkerThread(LPVOID)
         return 0;
     }
     Log("[mod] IL2CPP domain attached: domain=%p thread=%p",
-        (void *)ir::Domain(), (void *)ir::Api().il2cpp_thread_current());
+        (void *)ir::Domain(),
+        ir::Api().il2cpp_thread_current ? (void *)ir::Api().il2cpp_thread_current() : nullptr);
 
     if (!InterlockedCompareExchange(&g_stop, 0, 0))
     {
-        // 6. Install class_from_name game-thread detour
+        // 6. Install class_from_name game-thread detour (publishes trampoline before patching bytes)
         if (ir::Api().il2cpp_class_from_name)
         {
             void *fn = (void *)ir::Api().il2cpp_class_from_name;
-            auto tramp = (ClassFromNameFn)ih::Detour(fn, (void *)DetourClassFromName);
-            g_origClassFromName.store(tramp, std::memory_order_release);
-            if (tramp)
-                Log("[mod] class_from_name detour installed @ %p -> tramp %p", fn, (void *)tramp);
+            if (ih::InstallDetour(fn, (void *)DetourClassFromName, &g_origClassFromNameRaw))
+                Log("[mod] class_from_name detour installed @ %p -> tramp %p", fn, g_origClassFromNameRaw);
             else
                 Log("[mod] WARN: class_from_name detour failed @ %p", fn);
         }
@@ -279,8 +283,7 @@ DWORD WINAPI ModWorkerThread(LPVOID)
             HWND hw = (HWND)g_api.get_game_hwnd();
             if (hw && IsWindow(hw))
             {
-                DWORD tid = 0;
-                GetWindowThreadProcessId(hw, &tid);
+                DWORD tid = GetWindowThreadProcessId(hw, nullptr);
                 if (tid)
                 {
                     ArkTaskBusSetMainThread(tid);
@@ -296,6 +299,8 @@ DWORD WINAPI ModWorkerThread(LPVOID)
         }
     }
 
+    ArkObjShutdown();
+    ArkWatchClearAll();
     ak::illust_fallback::FlushPendingGCHandles();
     ak::level_injector::FlushGCHandles();
     ir::Detach();
@@ -380,7 +385,7 @@ extern "C" {
 
 int AkMod_Init(const AkBootApi *api)
 {
-    if (!api || api->abi_version != AK_ABI_VERSION)
+    if (!api || api->abi_version != AK_ABI_VERSION || api->struct_size < sizeof(AkBootApi))
         return 0;
 
     g_api = *api;
@@ -389,6 +394,7 @@ int AkMod_Init(const AkBootApi *api)
     g_apiValid = true;
     InterlockedExchange(&g_stop, 0);
     InterlockedExchange(&g_shutdownDone, 0);
+    g_shutdownClean.store(0, std::memory_order_release);
 
     // Anchor paths to bootstrap's real directory (NOT %TEMP% shadow-copy directory!)
     ArkLogInit(g_selfMod);
@@ -457,62 +463,123 @@ void AkMod_DrawTabs(void)
     ak::panel::DrawTabs();
 }
 
+int AkMod_IsShutdownClean(void)
+{
+    return g_shutdownClean.load(std::memory_order_acquire);
+}
+
 void AkMod_Shutdown(void)
 {
     if (InterlockedExchange(&g_shutdownDone, 1) == 1)
         return;
 
+    g_shutdownClean.store(0, std::memory_order_release);
     Log("[mod] AkMod_Shutdown begin...");
     InterlockedExchange(&g_stop, 1);
+    ArkDumpRequestCancel();
 
     // 1. Stop async HTTP callbacks immediately so no callback touches modules during teardown.
     ak::gm_store::StopCallbacks();
     ak::admin_client::Shutdown();
 
-    // 2. Join worker thread cleanly (its loops abort on g_stop and flush GC handles before detach).
+    // 2. Join worker thread cleanly (ONLY close/null handle when WaitForSingleObject == WAIT_OBJECT_0).
+    bool workerExited = true;
     if (g_initThread)
     {
         if (GetCurrentThreadId() != GetThreadId(g_initThread))
         {
             DWORD wr = WaitForSingleObject(g_initThread, 5000);
-            if (wr != WAIT_OBJECT_0)
-                Log("[mod] WARN: ModWorkerThread did not exit within 5000ms (wait=%lu)", (unsigned long)wr);
+            if (wr == WAIT_OBJECT_0)
+            {
+                CloseHandle(g_initThread);
+                g_initThread = nullptr;
+            }
+            else
+            {
+                workerExited = false;
+                Log("[mod] WARN: ModWorkerThread did not exit within 5000ms (wait=%lu); keeping handle",
+                    (unsigned long)wr);
+            }
         }
-        CloseHandle(g_initThread);
-        g_initThread = nullptr;
+        else
+        {
+            workerExited = false;
+            Log("[mod] WARN: AkMod_Shutdown called on ModWorkerThread itself; keeping handle");
+        }
     }
     // Close any race where ModWorkerThread entered admin_client::Init() before observing g_stop.
     ak::admin_client::Shutdown();
+    const bool adminExited = ak::admin_client::IsShutdownClean();
     ak::gm_store::Shutdown();
 
-    // 3. Restore all IL2CPP inline detours and drain any active detour calls BEFORE clearing pointers or FreeLibrary!
-    int restored = ih::RemoveAllDetours();
-    Log("[mod] Restored %d IL2CPP inline detour(s)", restored);
+    // 3. Two-phase inline detour teardown:
+    //    Phase A: restore all original prologues WITHOUT freeing trampolines yet.
+    void *tramps[128] = {};
+    int trampCount = 0;
+    int restoreFailed = 0;
+    int restored = ih::RestoreAllDetours(tramps, (int)(sizeof(tramps) / sizeof(tramps[0])),
+                                         &trampCount, &restoreFailed);
+    Log("[mod] Restored %d IL2CPP inline detour(s) (tramps=%d, failed=%d)",
+        restored, trampCount, restoreFailed);
 
-    Sleep(60);
-    int inFlight = 0;
-    for (int i = 0; i < 50; ++i)
+    //    Phase B: poll-drain ALL in-flight detour invocation counters up to ~2000ms + brief grace Sleep(30).
+    auto sumInFlight = []() -> int {
+        return ak::story_injector::InFlightCount() +
+               ak::level_injector::InFlightCount() +
+               ak::battle_trainer::InFlightCount() +
+               ak::net_redirect::InFlightCount() +
+               ak::illust_fallback::InFlightCount() +
+               (int)InterlockedCompareExchange(&g_classFromNameInFlight, 0, 0);
+    };
+
+    int inFlight = sumInFlight();
+    for (int i = 0; i < 200 && inFlight > 0; ++i)
     {
-        inFlight = ak::story_injector::InFlightCount() +
-                   ak::level_injector::InFlightCount() +
-                   ak::battle_trainer::InFlightCount() +
-                   (int)InterlockedCompareExchange(&g_classFromNameInFlight, 0, 0);
-        if (inFlight <= 0)
-            break;
         Sleep(10);
+        inFlight = sumInFlight();
+    }
+    if (inFlight <= 0)
+    {
+        Sleep(30);
+        inFlight = sumInFlight();
     }
     if (inFlight > 0)
         Log("[mod] WARN: %d detour invocation(s) still in-flight after drain timeout", inFlight);
 
-    g_origClassFromName.store(nullptr, std::memory_order_release);
+    //    Phase C: ONLY free trampolines when ALL detours restored cleanly AND ALL in-flight drained to 0.
+    const bool detoursClean = (inFlight == 0 && restoreFailed == 0);
+    if (detoursClean)
+    {
+        if (trampCount > 0)
+            ih::FreeRestoredTrampolines(tramps, trampCount);
+        __atomic_store_n(&g_origClassFromNameRaw, nullptr, __ATOMIC_RELEASE);
+    }
+    else
+    {
+        Log("[mod] WARN: retaining %d trampoline(s) (inFlight=%d, restoreFailed=%d); refusing clean unload",
+            trampCount, inFlight, restoreFailed);
+    }
 
-    // 4. Shut down feature modules only after detours are restored and drained.
-    ak::level_injector::Shutdown();
-    ak::story_injector::Shutdown();
-    ak::battle_trainer::Shutdown();
-    ak::illust_fallback::Shutdown();
-    ak::net_redirect::Shutdown();
-    ToolboxBridge_Shutdown();
+    const bool clean = workerExited && adminExited && detoursClean;
+
+    // 4. Shut down feature modules & reflection index only when all threads and detours are cleanly drained.
+    if (clean)
+    {
+        ak::level_injector::Shutdown();
+        ak::story_injector::Shutdown();
+        ak::battle_trainer::Shutdown();
+        ak::illust_fallback::Shutdown();
+        ak::net_redirect::Shutdown();
+        ToolboxBridge_Shutdown();
+        ArkReflectShutdown();
+    }
+    else
+    {
+        // Keep trampolines & runtime structures alive so stranded threads/detours stay safe;
+        // AkMod_IsShutdownClean() == 0 tells mod_loader to skip FreeLibrary.
+        ak::net_redirect::SetEnabled(false);
+        ak::illust_fallback::SetEnabled(false);
+    }
 
     // Remove VEH/UEF handlers BEFORE FreeLibrary!
     ArkGuardUninstall();
@@ -523,8 +590,11 @@ void AkMod_Shutdown(void)
     InterlockedExchange(&g_imguiAllocSynced, 0);
     InterlockedExchange(&g_il2cppReady, 0);
 
-    Log("[mod] AkMod_Shutdown complete");
-    g_apiValid = false;
+    g_shutdownClean.store(clean ? 1 : 0, std::memory_order_release);
+    Log("[mod] AkMod_Shutdown complete (clean=%d, worker=%d, admin=%d, inFlight=%d, restoreFailed=%d)",
+        clean ? 1 : 0, workerExited ? 1 : 0, adminExited ? 1 : 0, inFlight, restoreFailed);
+    if (clean)
+        g_apiValid = false;
 }
 
 } // extern "C"

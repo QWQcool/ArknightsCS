@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 from copy import deepcopy
 import json
 import os
 from pathlib import Path
 import random
 import time
-from typing import Any
+from typing import Any, AsyncIterator
 import urllib.parse
 from uuid import uuid4
 
@@ -17,8 +18,12 @@ from ..const.filepath import (
     CHAR_PATCH_TABLE,
     CHARACTER_TABLE,
     CONFIG_JSON,
+    EXTRA_SAVE_FILEPATH,
+    MULTI_EXTRA_SAVE_DIRPATH,
     MULTI_USER_SAV_DIRPATH,
     ROGUELIKE_TOPIC_TABLE,
+    SAV_DELTA_JSON,
+    SAV_PENDING_DELTA_JSON,
     SKIN_TABLE,
     UNIEQUIP_TABLE,
     VERSION_JSON,
@@ -26,8 +31,10 @@ from ..const.filepath import (
 from ..const.json_const import false, null, true
 from ..util import faketime as faketime_mod
 from ..util.const_json_loader import const_json_loader
+from ..util.db_manager import IS_DB_READY
 from ..util.helper import get_char_num_id, get_username_by_token, is_char_id
 from ..util.player_data import PlayerData
+from ..util.save_lock import async_player_save_lock
 from .save_importer import (
     apply_save_import,
     list_import_backups,
@@ -108,12 +115,12 @@ def resolve_player_id(player_id: str | None) -> str:
     return player_id.strip()
 
 
-async def load_player_data(player_id: str | None) -> tuple[str, PlayerData]:
+def resolve_player_token_and_id(player_id: str | None) -> tuple[str, str]:
+    """Resolve (raw_token, canonical_player_id) without reading player save JSON."""
     pid = resolve_player_id(player_id)
     cfg = const_json_loader[CONFIG_JSON].copy()
     if not cfg.get("multi_user", True):
-        pd = await PlayerData.create(player_id=PlayerData.DEFAULT_TOKEN)
-        return "default", pd
+        return PlayerData.DEFAULT_TOKEN, "default"
 
     token = pid
     folder = Path(MULTI_USER_SAV_DIRPATH) / pid
@@ -122,9 +129,54 @@ async def load_player_data(player_id: str | None) -> tuple[str, PlayerData]:
         if get_username_by_token(unquoted) == pid:
             token = unquoted
 
-    pd = await PlayerData.create(player_id=token)
     actual_pid = get_username_by_token(token)
+    return token, actual_pid
+
+
+def resolve_actual_player_id(player_id: str | None) -> str:
+    """Resolve the canonical player ID (and save lock key) without loading save files."""
+    _, actual_pid = resolve_player_token_and_id(player_id)
+    return actual_pid
+
+
+def get_player_save_filepaths(
+    player_id: str | None,
+) -> tuple[str, Path, Path, Path] | None:
+    """Return (actual_pid, delta_path, pending_path, extra_path) in file mode, or None in DB mode."""
+    _, actual_pid = resolve_player_token_and_id(player_id)
+    cfg = const_json_loader[CONFIG_JSON].copy()
+    if cfg.get("multi_user", True):
+        if IS_DB_READY:
+            return None
+        return (
+            actual_pid,
+            Path(MULTI_USER_SAV_DIRPATH) / actual_pid / "delta.json",
+            Path(MULTI_USER_SAV_DIRPATH) / actual_pid / "pending_delta.json",
+            Path(MULTI_EXTRA_SAVE_DIRPATH) / actual_pid / "extra.json",
+        )
+    return (
+        "default",
+        Path(SAV_DELTA_JSON),
+        Path(SAV_PENDING_DELTA_JSON),
+        Path(EXTRA_SAVE_FILEPATH),
+    )
+
+
+async def load_player_data(player_id: str | None) -> tuple[str, PlayerData]:
+    token, actual_pid = resolve_player_token_and_id(player_id)
+    pd = await PlayerData.create(player_id=token)
     return actual_pid, pd
+
+
+@asynccontextmanager
+async def locked_player_data(
+    player_id: str | None,
+) -> AsyncIterator[tuple[str, PlayerData]]:
+    """Acquire the cross-process per-player save lock around load -> mutate -> save."""
+    token, actual_pid = resolve_player_token_and_id(player_id)
+    async with async_player_save_lock(actual_pid):
+        pd = await PlayerData.create(player_id=token)
+        yield actual_pid, pd
 
 
 # ---------------------------------------------------------------------------
@@ -1486,9 +1538,24 @@ def edit_player_char(player_data: PlayerData, payload: dict[str, Any]) -> dict[s
     inst_id = payload.get("inst_id")
     char_id = payload.get("char_id")
     if inst_id is None and char_id:
-        if not is_char_id(str(char_id)):
+        cid_str = str(char_id)
+        if not is_char_id(cid_str):
             raise ValueError(f"Invalid char_id: {char_id}")
-        inst_id = str(get_char_num_id(str(char_id)))
+        # Prefer actual charId lookup (handles strict/merge imports where instId != char_num)
+        fast_key = str(get_char_num_id(cid_str))
+        matched_key: str | None = None
+        if fast_key in chars_overlay:
+            fast_obj = chars_overlay[fast_key].copy()
+            if isinstance(fast_obj, dict) and str(fast_obj.get("charId") or "") == cid_str:
+                matched_key = fast_key
+        if matched_key is None:
+            for k, v in chars_overlay.copy().items():
+                if isinstance(v, dict) and str(v.get("charId") or "") == cid_str:
+                    matched_key = str(k)
+                    break
+        if matched_key is None:
+            raise ValueError(f"Operator '{cid_str}' not found in player box")
+        inst_id = matched_key
     elif inst_id is not None:
         inst_id = str(inst_id)
     else:

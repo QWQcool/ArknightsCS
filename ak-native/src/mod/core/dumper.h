@@ -21,6 +21,9 @@
 // 投递 dump 任务。返回 false = 已在跑 / 类索引还没建（先在工具 tab 建过一次索引）。
 bool ArkDumperStart();
 
+// 请求取消正在执行的 dump 任务（热重载/关停时由 AkMod_Shutdown 调用）。
+void ArkDumpRequestCancel();
+
 // 状态：0=空闲 1=运行中 2=完成 3=失败
 int         ArkDumperState();
 const char *ArkDumperPhase();   // 当前阶段说明（静态字符串，随时可读）

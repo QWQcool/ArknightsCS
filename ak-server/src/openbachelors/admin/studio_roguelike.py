@@ -245,6 +245,8 @@ def _resolve_node_type_int(raw_type: Any) -> int:
 
 
 def _get_theme_stages_dict(theme_id: str) -> dict[str, dict[str, Any]]:
+    if ROGUELIKE_TOPIC_TABLE not in const_json_loader:
+        return {}
     details = const_json_loader[ROGUELIKE_TOPIC_TABLE]["details"]
     if theme_id not in details:
         return {}
@@ -286,6 +288,8 @@ def _pick_theme_stages(theme_id: str, kind: str, count: int) -> list[str]:
 
 
 def _get_theme_relic_pool(theme_id: str) -> list[str]:
+    if ROGUELIKE_TOPIC_TABLE not in const_json_loader:
+        return []
     details = const_json_loader[ROGUELIKE_TOPIC_TABLE]["details"]
     if theme_id not in details:
         return []
@@ -303,6 +307,8 @@ def _get_theme_relic_pool(theme_id: str) -> list[str]:
 
 
 def _get_theme_king_relic_id(theme_id: str) -> str | None:
+    if ROGUELIKE_TOPIC_TABLE not in const_json_loader:
+        return None
     details = const_json_loader[ROGUELIKE_TOPIC_TABLE]["details"]
     if theme_id not in details:
         return None
@@ -585,10 +591,15 @@ def _build_builtin_packs() -> dict[str, dict[str, Any]]:
     if _BUILTIN_PACKS_CACHE is not None:
         return _BUILTIN_PACKS_CACHE
 
+    if ROGUELIKE_TOPIC_TABLE not in const_json_loader:
+        return {}
+
     theme = "rogue_5"
     bosses = _pick_theme_stages(theme, "boss", 6)
     elites = _pick_theme_stages(theme, "elite", 3)
     normals = _pick_theme_stages(theme, "normal", 2)
+    if len(bosses) < 6 or len(elites) < 2 or len(normals) < 1:
+        return {}
 
     raw_builtins = [
         {
@@ -879,6 +890,11 @@ def _load_user_packs() -> list[dict[str, Any]]:
             except Exception:
                 continue
     return customs
+
+
+def list_user_packs() -> list[dict[str, Any]]:
+    """Return user-saved custom packs without requiring copyright tables."""
+    return [deepcopy(p) for p in _load_user_packs()]
 
 
 def list_user_pack_ids() -> set[str]:
@@ -1535,6 +1551,38 @@ def _build_endless_zone(theme_id: str, zone_idx: int) -> dict[str, Any]:
     }
 
 
+def should_defer_to_studio_endless(
+    player_data: Any, zone_idx: int, node_obj: Any
+) -> bool:
+    """Detect final-zone exit BEFORE theme leave_node appends a normal zone.
+
+    Persists `_studio_endless_pending = True` on `game` so `on_rlv2_finish_battle_reward`
+    spawns the endless zone and increments `modeGrade` once pending items clear.
+    """
+    if not is_studio_hooks_active():
+        return False
+    rules = get_studio_rules()
+    if not bool(rules.get("endless_mode")):
+        return False
+
+    node_plain = _copy_mapping(node_obj)
+    if not node_plain.get("zone_end"):
+        return False
+
+    cur = player_data["rlv2"]["current"]
+    if not cur or not _copy_mapping(_mget(cur, "game")):
+        return False
+
+    zones = _copy_mapping(_mget(_mget(cur, "map"), "zones"))
+    if str(int(zone_idx) + 1) in zones:
+        return False
+
+    game = cur["game"]
+    game["_studio_endless_pending"] = True
+    game["_studio_endless_from_zone"] = int(zone_idx)
+    return True
+
+
 def on_rlv2_finish_battle_reward(player_data: Any, rlv2_manager: Any = None) -> None:
     if not is_studio_hooks_active():
         return
@@ -1557,6 +1605,16 @@ def on_rlv2_finish_battle_reward(player_data: Any, rlv2_manager: Any = None) -> 
     numeric_zone_ids = [int(k) for k in zones.keys() if str(k).isdigit()]
     max_zone_idx = max(numeric_zone_ids, default=1000)
 
+    raw_pending = _mget(player, "pending")
+    pending_plain = raw_pending.copy() if hasattr(raw_pending, "copy") else (raw_pending or [])
+    if not isinstance(pending_plain, list):
+        pending_plain = []
+
+    endless_pending = bool(_mget(game, "_studio_endless_pending", False))
+    if endless_mode and endless_pending and pending_plain:
+        # Defer endless zone creation until pending (e.g. rogue_5 DRAW_COPPER) completes
+        return
+
     last_was_end = bool(_mget(game, "_last_node_is_zone_end", False))
     last_zone_raw = _mget(game, "_last_node_zone")
     last_zone = int(last_zone_raw if last_zone_raw is not None else -1)
@@ -1573,13 +1631,9 @@ def on_rlv2_finish_battle_reward(player_data: Any, rlv2_manager: Any = None) -> 
         and str(cur_zone_idx + 1) not in zones
     )
 
-    raw_pending = _mget(player, "pending")
-    pending_plain = raw_pending.copy() if hasattr(raw_pending, "copy") else (raw_pending or [])
-    if not isinstance(pending_plain, list):
-        pending_plain = []
-
     should_spawn_endless = endless_mode and not pending_plain and (
-        _mget(player, "state") != "WAIT_MOVE"
+        endless_pending
+        or _mget(player, "state") != "WAIT_MOVE"
         or standing_on_final_end
         or (last_was_end and last_zone >= max_zone_idx)
     )
@@ -1603,6 +1657,10 @@ def on_rlv2_finish_battle_reward(player_data: Any, rlv2_manager: Any = None) -> 
         player["pending"] = []
         game["modeGrade"] = min(99, int(_mget(game, "modeGrade", 0) or 0) + 1)
         game["_endless_depth"] = int(_mget(game, "_endless_depth", 0) or 0) + 1
+        if "_studio_endless_pending" in game:
+            game["_studio_endless_pending"] = False
+        if "_studio_endless_from_zone" in game:
+            game["_studio_endless_from_zone"] = -1
 
     if interest_bonus and entered_new_zone:
         prop["gold"] = int(_mget(prop, "gold", 0) or 0) + 25

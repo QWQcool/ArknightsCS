@@ -38,7 +38,7 @@ jobs:
       - name: Verify Web GM has zero external HTTP(S) URLs and xmlns references
         shell: pwsh
         run: |
-          $files = @(Get-ChildItem -Path "ak-server/web-gm" -Include "*.html","*.css","*.js","*.mjs" -Recurse -File | Select-Object -ExpandProperty FullName)
+          $files = @(Get-ChildItem -Path "ak-server/web-gm" -Include "*.html","*.css","*.js","*.mjs","*.json","*.svg" -Recurse -File | Select-Object -ExpandProperty FullName)
           $hits = Select-String -Path $files -Pattern "https?://|xmlns"
           if ($hits) {
             Write-Host "Unexpected external URL(s) or xmlns reference(s) found in ak-server/web-gm:" -ForegroundColor Red
@@ -46,6 +46,9 @@ jobs:
             exit 1
           }
           Write-Host "[OK] Zero https?:// or xmlns references in ak-server/web-gm ($($files.Count) files)"
+
+      - name: Compile-check Python helper scripts
+        run: python -m py_compile scripts/import-save.py scripts/sync-gamedata.py scripts/verify-client-symbols.py
 
       - name: Run copyright-table-free unit tests
         working-directory: ak-server

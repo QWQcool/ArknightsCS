@@ -4,6 +4,12 @@
 
 #include <cstdio>
 #include <cstring>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 namespace il2cpp
 {
@@ -44,7 +50,7 @@ Il2CppApi &Api()
 
 bool Ready()
 {
-    return g_ready && g_api.il2cpp_domain_get != nullptr;
+    return g_ready && il2cpp_api_has_required_exports(&g_api);
 }
 
 bool Init(const char *module_name)
@@ -64,9 +70,19 @@ bool Init(const char *module_name)
     int n = il2cpp_api_resolve(&g_api, handle);
     std::printf("[il2cpp] module '%s' resolved %d exports\n", name, n);
 
-    g_ready = (g_api.il2cpp_domain_get != nullptr && g_api.il2cpp_domain_assembly_open != nullptr);
+    g_ready = il2cpp_api_has_required_exports(&g_api);
     if (!g_ready)
-        std::fprintf(stderr, "[il2cpp] module '%s' missing critical exports\n", name);
+    {
+        std::fprintf(stderr,
+                     "[il2cpp] module '%s' missing required exports "
+                     "(domain_get=%d assembly_open=%d thread_current=%d thread_attach=%d thread_detach=%d)\n",
+                     name,
+                     g_api.il2cpp_domain_get != nullptr ? 1 : 0,
+                     g_api.il2cpp_domain_assembly_open != nullptr ? 1 : 0,
+                     g_api.il2cpp_thread_current != nullptr ? 1 : 0,
+                     g_api.il2cpp_thread_attach != nullptr ? 1 : 0,
+                     g_api.il2cpp_thread_detach != nullptr ? 1 : 0);
+    }
     return g_ready;
 }
 
@@ -76,6 +92,8 @@ bool EnsureAttached()
         return false;
     if (g_api.il2cpp_thread_current && g_api.il2cpp_thread_current())
         return true;
+    if (!g_api.il2cpp_thread_attach)
+        return false;
     auto *domain = Domain();
     if (!domain)
         return false;
@@ -99,9 +117,12 @@ Il2CppDomain *Domain()
 
 Il2CppAssembly *Assembly(const char *name)
 {
-    if (!g_ready || !g_api.il2cpp_domain_assembly_open)
+    if (!g_ready || !name || !g_api.il2cpp_domain_assembly_open)
         return nullptr;
-    return g_api.il2cpp_domain_assembly_open(Domain(), name);
+    auto *dom = Domain();
+    if (!dom)
+        return nullptr;
+    return g_api.il2cpp_domain_assembly_open(dom, name);
 }
 
 Il2CppImage *Image(Il2CppAssembly *assembly)
@@ -123,8 +144,11 @@ std::vector<Il2CppImage *> Images()
     std::vector<Il2CppImage *> out;
     if (!g_ready || !g_api.il2cpp_domain_get_assemblies)
         return out;
+    auto *dom = Domain();
+    if (!dom)
+        return out;
     size_t size = 0;
-    auto *assemblies = g_api.il2cpp_domain_get_assemblies(Domain(), &size);
+    auto *assemblies = g_api.il2cpp_domain_get_assemblies(dom, &size);
     if (!assemblies)
         return out;
     out.reserve(size);
@@ -259,27 +283,71 @@ std::string DotNetStringToUtf8(Il2CppObject *stringObj)
         int32_t len = g_api.il2cpp_string_length((Il2CppString *)stringObj);
         if (cs && len > 0)
         {
-            // 简单把 UTF-16 转 UTF-8；对 ASCII 前缀常用场景足够。
+#ifdef _WIN32
+            static_assert(sizeof(Il2CppChar) == sizeof(wchar_t), "Il2CppChar must match UTF-16 wchar_t on Windows");
+            int needed = WideCharToMultiByte(CP_UTF8, 0,
+                                             reinterpret_cast<const wchar_t *>(cs), len,
+                                             nullptr, 0, nullptr, nullptr);
+            if (needed > 0)
+            {
+                std::string out((size_t)needed, '\0');
+                int written = WideCharToMultiByte(CP_UTF8, 0,
+                                                  reinterpret_cast<const wchar_t *>(cs), len,
+                                                  &out[0], needed, nullptr, nullptr);
+                if (written > 0)
+                {
+                    out.resize((size_t)written);
+                    return out;
+                }
+            }
+            return std::string();
+#else
             std::string out;
             out.reserve((size_t)len);
             for (int32_t i = 0; i < len; ++i)
             {
-                Il2CppChar c = cs[i];
-                if (c < 0x80)
-                    out.push_back((char)c);
-                else if (c < 0x800)
+                uint32_t cp = cs[i];
+                if (cp >= 0xD800u && cp <= 0xDBFFu)
                 {
-                    out.push_back((char)(0xC0 | (c >> 6)));
-                    out.push_back((char)(0x80 | (c & 0x3F)));
+                    if (i + 1 < len && cs[i + 1] >= 0xDC00u && cs[i + 1] <= 0xDFFFu)
+                    {
+                        uint32_t lo = cs[++i];
+                        cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
+                    }
+                    else
+                    {
+                        cp = 0xFFFDu;
+                    }
+                }
+                else if (cp >= 0xDC00u && cp <= 0xDFFFu)
+                {
+                    cp = 0xFFFDu;
+                }
+                if (cp < 0x80u)
+                {
+                    out.push_back((char)cp);
+                }
+                else if (cp < 0x800u)
+                {
+                    out.push_back((char)(0xC0u | (cp >> 6)));
+                    out.push_back((char)(0x80u | (cp & 0x3Fu)));
+                }
+                else if (cp < 0x10000u)
+                {
+                    out.push_back((char)(0xE0u | (cp >> 12)));
+                    out.push_back((char)(0x80u | ((cp >> 6) & 0x3Fu)));
+                    out.push_back((char)(0x80u | (cp & 0x3Fu)));
                 }
                 else
                 {
-                    out.push_back((char)(0xE0 | (c >> 12)));
-                    out.push_back((char)(0x80 | ((c >> 6) & 0x3F)));
-                    out.push_back((char)(0x80 | (c & 0x3F)));
+                    out.push_back((char)(0xF0u | (cp >> 18)));
+                    out.push_back((char)(0x80u | ((cp >> 12) & 0x3Fu)));
+                    out.push_back((char)(0x80u | ((cp >> 6) & 0x3Fu)));
+                    out.push_back((char)(0x80u | (cp & 0x3Fu)));
                 }
             }
             return out;
+#endif
         }
     }
     return std::string();

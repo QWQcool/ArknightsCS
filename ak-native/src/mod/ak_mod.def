@@ -6,3 +6,4 @@ EXPORTS
     AkMod_DrawTabs
     AkMod_Shutdown
     AkMod_OnFrame
+    AkMod_IsShutdownClean

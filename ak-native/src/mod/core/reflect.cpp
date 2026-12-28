@@ -143,6 +143,15 @@ int ArkReflectRebuildIndex()
 
 int ArkReflectIndexGen() { return (int)g_indexGen; }
 
+void ArkReflectShutdown()
+{
+    g_index.Free();
+    g_indexSpare.Free();
+    InterlockedExchange(&g_indexBuilt, 0);
+    InterlockedExchange(&g_indexRebuilding, 0);
+    InterlockedIncrement(&g_indexGen);
+}
+
 int ArkReflectClassCount() { return g_index.count; }
 const ArkClassEntry *ArkReflectClassAt(int i) { return g_index.At(i); }
 
@@ -258,13 +267,29 @@ FieldInfo *ArkReflectFindField(Il2CppClass *klass, const char *name, Il2CppClass
     return nullptr;
 }
 
+static constexpr uint32_t kFieldAttrStatic  = 0x0010u;
+static constexpr uint32_t kFieldAttrLiteral = 0x0040u;
+
+static bool IsLiteralField(FieldInfo *f)
+{
+    if (!f) return false;
+    Il2CppApi &api = ir::Api();
+    if (api.il2cpp_field_is_literal && api.il2cpp_field_is_literal(f))
+        return true;
+    if (api.il2cpp_field_get_flags && (api.il2cpp_field_get_flags(f) & kFieldAttrLiteral) != 0)
+        return true;
+    return false;
+}
+
 bool ArkReflectIsStaticField(FieldInfo *f)
 {
     if (!f) return false;
     Il2CppApi &api = ir::Api();
-    // 静态字段的 offset 最高位置 1（0x80000000）。
-    if (!api.il2cpp_field_get_offset) return false;
-    return (api.il2cpp_field_get_offset(f) & 0x80000000u) != 0;
+    if (api.il2cpp_field_get_flags)
+        return (api.il2cpp_field_get_flags(f) & kFieldAttrStatic) != 0;
+    if (api.il2cpp_field_is_literal && api.il2cpp_field_is_literal(f))
+        return true;
+    return false;
 }
 
 // ================================================================ 类型名
@@ -473,25 +498,21 @@ int ArkReflectSizeOf(Il2CppType *t)
 }
 
 // ================================================================ 值读写
-// 取字段的原始存储地址。
-// 实例字段：instance + offset（offset 不含 16 字节对象头，il2cpp 已扣好）。
-// 静态字段：class_get_static_field_data + (offset & 0x7FFFFFFF)。
+// 取实例字段的原始存储地址。
+// 严禁对静态字段返回 instance + offset（会导致覆盖对象头 klass 指针）；静态字段必须走
+// il2cpp_field_static_get_value / il2cpp_field_static_set_value。
 void *ArkReflectFieldAddr(FieldInfo *f, Il2CppObject *instance)
 {
-    if (!f) return nullptr;
+    if (!f || !instance) return nullptr;
+    if (ArkReflectIsStaticField(f) || IsLiteralField(f)) return nullptr;
+
     Il2CppApi &api = ir::Api();
     if (!api.il2cpp_field_get_offset) return nullptr;
 
     const size_t raw = api.il2cpp_field_get_offset(f);
-    if (raw & 0x80000000u)
-    {
-        if (!instance) return nullptr;
-        Il2CppClass *k = api.il2cpp_object_get_class ? api.il2cpp_object_get_class(instance) : nullptr;
-        if (!k || !api.il2cpp_class_get_static_field_data) return nullptr;
-        void *base = api.il2cpp_class_get_static_field_data(k);
-        return base ? (char *)base + (raw & 0x7FFFFFFFu) : nullptr;
-    }
-    if (!instance) return nullptr;
+    // 所有托管对象（含装箱值类型）均带 sizeof(Il2CppObject) 头部，实例字段偏移绝不小于对象头大小。
+    if (raw < sizeof(Il2CppObject) || (raw & 0x80000000u) != 0)
+        return nullptr;
     return (char *)instance + raw;
 }
 
@@ -547,8 +568,21 @@ int ArkReflectReadFieldText(FieldInfo *f, Il2CppObject *instance, char *out, int
         return 0;
     }
 
-    void *addr = ArkReflectFieldAddr(f, instance);
-    if (!addr) return -3;
+    alignas(8) unsigned char staticBuf[64] = { 0 };
+    void *addr = nullptr;
+    if (isStatic)
+    {
+        if (!api.il2cpp_field_static_get_value) return -3;
+        const int sz = ArkReflectSizeOf(t);
+        if (sz <= 0 || sz > (int)sizeof(staticBuf)) return -3;
+        api.il2cpp_field_static_get_value(f, staticBuf);
+        addr = staticBuf;
+    }
+    else
+    {
+        addr = ArkReflectFieldAddr(f, instance);
+        if (!addr) return -3;
+    }
 
     switch (kind)
     {
@@ -622,11 +656,64 @@ bool ArkReflectReadFieldNum(FieldInfo *f, Il2CppObject *instance, double *out)
 bool ArkReflectWriteFieldNum(FieldInfo *f, Il2CppObject *instance, double v)
 {
     if (!f) return false;
+    if (IsLiteralField(f)) return false;
+
     Il2CppApi &api = ir::Api();
     if (!api.il2cpp_field_get_type) return false;
 
     Il2CppType *t = api.il2cpp_field_get_type(f);
     const int kind = ArkReflectKindOf(t);
+    const bool isStatic = ArkReflectIsStaticField(f);
+
+    if (isStatic)
+    {
+        if (!api.il2cpp_field_static_set_value) return false;
+        alignas(8) unsigned char buf[8] = { 0 };
+        switch (kind)
+        {
+        case VK_BOOL:
+        {
+            unsigned char b = (unsigned char)(v != 0.0);
+            memcpy(buf, &b, sizeof(b));
+            api.il2cpp_field_static_set_value(f, buf);
+            return true;
+        }
+        case VK_INT:
+        {
+            const int sz = ArkReflectSizeOf(t);
+            if (sz == 1)      { signed char x = (signed char)(long long)v; memcpy(buf, &x, sizeof(x)); }
+            else if (sz == 2) { short x = (short)(long long)v;             memcpy(buf, &x, sizeof(x)); }
+            else if (sz == 4) { int x = (int)(long long)v;                 memcpy(buf, &x, sizeof(x)); }
+            else if (sz == 8) { long long x = (long long)v;                memcpy(buf, &x, sizeof(x)); }
+            else return false;
+            api.il2cpp_field_static_set_value(f, buf);
+            return true;
+        }
+        case VK_LONG:
+        {
+            long long x = (long long)v;
+            memcpy(buf, &x, sizeof(x));
+            api.il2cpp_field_static_set_value(f, buf);
+            return true;
+        }
+        case VK_FLOAT:
+        {
+            float x = (float)v;
+            memcpy(buf, &x, sizeof(x));
+            api.il2cpp_field_static_set_value(f, buf);
+            return true;
+        }
+        case VK_DOUBLE:
+        {
+            double x = v;
+            memcpy(buf, &x, sizeof(x));
+            api.il2cpp_field_static_set_value(f, buf);
+            return true;
+        }
+        default:
+            return false;
+        }
+    }
 
     void *addr = ArkReflectFieldAddr(f, instance);
     if (!addr) return false;
@@ -644,7 +731,8 @@ bool ArkReflectWriteFieldNum(FieldInfo *f, Il2CppObject *instance, double v)
         if (sz == 1) *(signed char *)addr = (signed char)(long long)v;
         else if (sz == 2) *(short *)addr = (short)(long long)v;
         else if (sz == 4) *(int *)addr = (int)(long long)v;
-        else *(long long *)addr = (long long)v;
+        else if (sz == 8) *(long long *)addr = (long long)v;
+        else return false;
         return true;
     }
     case VK_LONG:

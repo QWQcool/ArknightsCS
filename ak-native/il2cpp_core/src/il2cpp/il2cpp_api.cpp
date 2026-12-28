@@ -32,3 +32,14 @@ int il2cpp_api_resolve(Il2CppApi *api, void *module_handle)
 
     return ok;
 }
+
+bool il2cpp_api_has_required_exports(const Il2CppApi *api)
+{
+    if (!api)
+        return false;
+    return api->il2cpp_domain_get != NULL &&
+           api->il2cpp_domain_assembly_open != NULL &&
+           api->il2cpp_thread_attach != NULL &&
+           api->il2cpp_thread_detach != NULL &&
+           api->il2cpp_thread_current != NULL;
+}
