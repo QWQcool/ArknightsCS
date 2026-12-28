@@ -21,7 +21,7 @@
 
 ## 实机画面展示
 
-> 以下截图均来自本地真实运行的 **ArknightsCS 隔离 Web GM 控制台**（`127.0.0.1:8444`，使用临时合成演示存档 `demo_doctor` 截取，100% 离线零 CDN）。
+> 以下截图均来自本地真实运行的 **ArknightsCS 罗德岛 PRTS 战术终端风离线 Web GM 控制台**（`127.0.0.1:8444`，使用临时合成演示存档 `demo_doctor` 截取，100% 离线零 CDN）。
 
 ### 特色展示：S5 可视化关卡制作器 & 2D 波次预览
 
@@ -114,7 +114,7 @@ ArknightsCS/
 │   │   ├── bp/                        # 主业务蓝图、六期肉鸽 (bp_rlv2.py + r*.py)、B 服与支付路由
 │   │   ├── admin/                     # 隔离端口 :8444 肉鸽/结局/预设/抽卡/生息演算/槽位/立绘/干员魔改/录像/LAN
 │   │   └── admin_app.py               # 独立管理端 FastAPI 应用（严禁挂载到游戏端口 :8443）
-│   ├── web-gm/                        # 100% 离线暗黑工业风 10 页 Web GM 控制台（原生 ES Modules: js/*.js，零 CDN/零构建）
+│   ├── web-gm/                        # 100% 离线罗德岛 PRTS 战术终端风 10 页 Web GM 控制台（原生 ES Modules: js/*.js，零 CDN/零构建）
 │   ├── conf/ & data/                  # 服务配置与非版权模板
 │   ├── res/excel/                     # 随仓内置离线数据表快照（可用 scripts/sync-gamedata.py 追平最新官服）
 │   └── tests/                         # 六期肉鸽模拟测试 + 11 套无头 pytest 回归测试（含无版权表 CI 契约测试）

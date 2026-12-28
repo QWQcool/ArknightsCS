@@ -23,22 +23,22 @@ export const STUDIO_GRID_COLS = 8;
 export const STUDIO_GRID_ROWS = 5;
 export const STUDIO_PAD_X = 72;
 export const STUDIO_STEP_X = 105;
-export const STUDIO_PAD_Y = 58;
-export const STUDIO_STEP_Y = 75;
-export const STUDIO_NODE_R = 23;
+export const STUDIO_PAD_Y = 56;
+export const STUDIO_STEP_Y = 74;
+export const STUDIO_NODE_R = 21;
 
 export const STUDIO_NODE_TYPES = {
-  BATTLE: { short: "战斗", label: "BATTLE 战斗", color: "#f59e0b", fill: "#2d1f0b", stroke: "#f59e0b" },
-  ELITE: { short: "紧急", label: "ELITE 紧急", color: "#ef4444", fill: "#2f1215", stroke: "#ef4444" },
-  BOSS: { short: "首领", label: "BOSS 首领", color: "#fbbf24", fill: "#450a0a", stroke: "#dc2626", isBoss: true },
-  SHOP: { short: "商店", label: "SHOP 商店", color: "#22d3ee", fill: "#0c2530", stroke: "#22d3ee" },
-  REST: { short: "休整", label: "REST 休整", color: "#10b981", fill: "#0b2920", stroke: "#10b981" },
-  ENCOUNTER: { short: "事件", label: "ENCOUNTER 事件", color: "#a78bfa", fill: "#1f1836", stroke: "#a78bfa" },
-  TREASURE: { short: "宝藏", label: "TREASURE 宝藏", color: "#fbbf24", fill: "#2f2509", stroke: "#fbbf24" },
-  WISH: { short: "祈愿", label: "WISH 祈愿", color: "#f472b6", fill: "#2e1222", stroke: "#f472b6" },
-  SACRIFICE: { short: "献祭", label: "SACRIFICE 献祭", color: "#fb7185", fill: "#30121a", stroke: "#fb7185" },
-  BATTLE_SHOP: { short: "战商", label: "BATTLE_SHOP 战商", color: "#2dd4bf", fill: "#0d2926", stroke: "#2dd4bf" },
-  PORTAL: { short: "传送", label: "PORTAL 传送", color: "#818cf8", fill: "#181d38", stroke: "#818cf8" },
+  BATTLE: { short: "战斗", label: "BATTLE 战斗", color: "#f5c518", fill: "#241d0a", stroke: "#f5c518" },
+  ELITE: { short: "紧急", label: "ELITE 紧急", color: "#e53945", fill: "#2c0d11", stroke: "#e53945", isElite: true },
+  BOSS: { short: "首领", label: "BOSS 首领", color: "#ffd24c", fill: "#380a0f", stroke: "#e53945", isBoss: true },
+  SHOP: { short: "商店", label: "SHOP 商店", color: "#18b8e8", fill: "#0a212b", stroke: "#22d3ee" },
+  REST: { short: "休整", label: "REST 休整", color: "#18c984", fill: "#0a241b", stroke: "#18c984" },
+  ENCOUNTER: { short: "事件", label: "ENCOUNTER 事件", color: "#a78bfa", fill: "#1c1630", stroke: "#a78bfa" },
+  TREASURE: { short: "宝藏", label: "TREASURE 宝藏", color: "#ffd24c", fill: "#2b220a", stroke: "#ffd24c" },
+  WISH: { short: "祈愿", label: "WISH 祈愿", color: "#f472b6", fill: "#2b1121", stroke: "#f472b6" },
+  SACRIFICE: { short: "献祭", label: "SACRIFICE 献祭", color: "#fb7185", fill: "#2e1017", stroke: "#fb7185" },
+  BATTLE_SHOP: { short: "战商", label: "BATTLE_SHOP 战商", color: "#2dd4bf", fill: "#0b2523", stroke: "#2dd4bf" },
+  PORTAL: { short: "传送", label: "PORTAL 传送", color: "#60a5fa", fill: "#121e33", stroke: "#60a5fa" },
 };
 
 export const STUDIO_TECH_BRANCHES = [
@@ -280,7 +280,7 @@ export function studioRenderLegend() {
   el.innerHTML = Object.entries(STUDIO_NODE_TYPES)
     .map(
       ([k, m]) =>
-        `<span class="studio-legend-item"><span class="studio-legend-dot" style="background:${m.color};"></span>${esc(m.short)}(${esc(k)})</span>`
+        `<span class="studio-legend-item"><span class="studio-legend-dot" style="background:${m.color};${m.isBoss ? `box-shadow:0 0 0 1.5px ${m.stroke};` : ""}"></span>${esc(m.short)}(${esc(k)})</span>`
     )
     .join("");
 }
@@ -348,14 +348,21 @@ export function studioRenderZoneTabs() {
   });
 }
 
+export function studioNodeEdgeRadii(nodeType) {
+  const m = studioNodeMeta(nodeType);
+  if (m.isBoss) return { srcR: 29, dstR: 33 };
+  if (m.isElite) return { srcR: 25, dstR: 29 };
+  return { srcR: 23, dstR: 27 };
+}
+
 export function studioEdgeCoords(srcNode, dstNode) {
   const a = studioGridToPx(srcNode.x, srcNode.y);
   const b = studioGridToPx(dstNode.x, dstNode.y);
   const dx = b.cx - a.cx;
   const dy = b.cy - a.cy;
   const dist = Math.hypot(dx, dy) || 1;
-  const srcR = studioNodeMeta(srcNode.type).isBoss ? 30 : STUDIO_NODE_R + 2;
-  const dstR = studioNodeMeta(dstNode.type).isBoss ? 33 : STUDIO_NODE_R + 6;
+  const { srcR } = studioNodeEdgeRadii(srcNode.type);
+  const { dstR } = studioNodeEdgeRadii(dstNode.type);
   return {
     x1: a.cx + (dx / dist) * srcR,
     y1: a.cy + (dy / dist) * srcR,
@@ -372,61 +379,80 @@ export function studioRenderSvg() {
   const nodes = zone && Array.isArray(zone.nodes) ? zone.nodes : [];
   const nodeMap = new Map(nodes.map((n) => [n.id, n]));
 
+  const STD_OCT = "-10,-21 10,-21 21,-10 21,10 10,21 -10,21 -21,10 -21,-10";
+  const STD_OCT_INNER = "-8.2,-17.2 8.2,-17.2 17.2,-8.2 17.2,8.2 8.2,17.2 -8.2,17.2 -17.2,8.2 -17.2,-8.2";
+  const ELITE_DIAMOND = "0,-24 24,0 0,24 -24,0";
+  const ELITE_DIAMOND_INNER = "0,-18 18,0 0,18 -18,0";
+  const BOSS_OUTER_OCT = "-12,-27 12,-27 27,-12 27,12 12,27 -12,27 -27,12 -27,-12";
+  const BOSS_BODY_OCT = "-10.5,-22 10.5,-22 22,-10.5 22,10.5 10.5,22 -10.5,22 -22,10.5 -22,-10.5";
+  const BOSS_INNER_OCT = "-8.4,-17.5 8.4,-17.5 17.5,-8.4 17.5,8.4 8.4,17.5 -8.4,17.5 -17.5,8.4 -17.5,-8.4";
+  const LINK_OCT_STD = "-13,-28 13,-28 28,-13 28,13 13,28 -13,28 -28,13 -28,-13";
+  const LINK_OCT_BOSS = "-15,-32 15,-32 32,-15 32,15 15,32 -15,32 -32,15 -32,-15";
+
   const parts = [];
   parts.push(
-    '<defs>' +
-      '<marker id="studio-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">' +
-      '<path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8" />' +
+    "<defs>" +
+      '<marker id="studio-arrow" viewBox="0 0 10 10" refX="7.5" refY="5" markerWidth="10" markerHeight="10" markerUnits="userSpaceOnUse" orient="auto-start-reverse">' +
+      '<path d="M 0 1 L 10 5 L 0 9 L 2.5 5 z" fill="#22d3ee" />' +
       "</marker>" +
-      '<marker id="studio-arrow-sel" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">' +
-      '<path d="M 0 1 L 10 5 L 0 9 z" fill="#fbbf24" />' +
+      '<marker id="studio-arrow-sel" viewBox="0 0 10 10" refX="7.5" refY="5" markerWidth="11" markerHeight="11" markerUnits="userSpaceOnUse" orient="auto-start-reverse">' +
+      '<path d="M 0 1 L 10 5 L 0 9 L 2.5 5 z" fill="#ffe14d" />' +
       "</marker>" +
       "</defs>"
   );
 
-  // Subtle tactical grid lines
+  // IS Tactical Grid Backdrop & Corner Registration Frame
   parts.push('<g class="studio-grid-layer">');
+  parts.push('<rect x="8" y="8" width="864" height="404" fill="#08090c" stroke="#222730" stroke-width="1" />');
+  parts.push(
+    '<path d="M 8 20 V 8 H 20 M 860 8 H 872 V 20 M 8 400 V 412 H 20 M 860 412 H 872 V 400" ' +
+      'fill="none" stroke="#4a5464" stroke-width="1.5" stroke-linecap="square" />'
+  );
   for (let x = 0; x < STUDIO_GRID_COLS; x++) {
     const px = STUDIO_PAD_X + x * STUDIO_STEP_X;
-    parts.push(`<line x1="${px}" y1="30" x2="${px}" y2="386" stroke="#1e293b" stroke-width="1" stroke-dasharray="3,5" />`);
+    parts.push(`<line x1="${px}" y1="28" x2="${px}" y2="392" stroke="#1a1e25" stroke-width="1" stroke-dasharray="2,6" />`);
     parts.push(
-      `<text x="${px}" y="22" text-anchor="middle" fill="#64748b" font-size="10" font-family="Consolas, monospace">X${x}</text>`
+      `<text x="${px}" y="21" text-anchor="middle" fill="#6f7887" font-size="10" font-family="Consolas, monospace">X${x}</text>`
     );
     parts.push(
-      `<text x="${px}" y="406" text-anchor="middle" fill="#475569" font-size="10" font-family="Consolas, monospace">X${x}</text>`
+      `<text x="${px}" y="407" text-anchor="middle" fill="#5f6876" font-size="10" font-family="Consolas, monospace">X${x}</text>`
     );
   }
   for (let y = 0; y < STUDIO_GRID_ROWS; y++) {
     const py = STUDIO_PAD_Y + y * STUDIO_STEP_Y;
-    parts.push(`<line x1="36" y1="${py}" x2="844" y2="${py}" stroke="#1e293b" stroke-width="1" stroke-dasharray="3,5" />`);
+    parts.push(`<line x1="36" y1="${py}" x2="848" y2="${py}" stroke="#1a1e25" stroke-width="1" stroke-dasharray="2,6" />`);
     parts.push(
-      `<text x="20" y="${py + 4}" text-anchor="middle" fill="#64748b" font-size="10" font-family="Consolas, monospace">Y${y}</text>`
+      `<text x="22" y="${py + 3.5}" text-anchor="middle" fill="#6f7887" font-size="10" font-family="Consolas, monospace">Y${y}</text>`
     );
+    parts.push(`<line x1="854" y1="${py}" x2="862" y2="${py}" stroke="#2e3542" stroke-width="1" />`);
   }
   for (let x = 0; x < STUDIO_GRID_COLS; x++) {
     for (let y = 0; y < STUDIO_GRID_ROWS; y++) {
       const { cx, cy } = studioGridToPx(x, y);
-      parts.push(`<circle cx="${cx}" cy="${cy}" r="2.2" fill="#334155" />`);
+      parts.push(`<path d="M ${cx - 3} ${cy} H ${cx + 3} M ${cx} ${cy - 3} V ${cy + 3}" stroke="#2e3542" stroke-width="1" />`);
     }
   }
   parts.push("</g>");
 
-  // Directed edges
+  // Directed edges (render unselected first, highlighted on top)
   parts.push('<g id="studio-edges-layer">');
+  const edgesDim = [];
+  const edgesHi = [];
   nodes.forEach((src) => {
     (src.next || []).forEach((tid) => {
       const dst = nodeMap.get(String(tid));
       if (!dst) return;
       const c = studioEdgeCoords(src, dst);
       const hi = src.id === state.studioSelectedNodeId || dst.id === state.studioSelectedNodeId;
-      const stroke = hi ? "#fbbf24" : "#38bdf8";
-      const opacity = hi ? "0.95" : "0.62";
+      const stroke = hi ? "#ffe14d" : "#22d3ee";
+      const opacity = hi ? "0.98" : "0.68";
       const marker = hi ? "url(#studio-arrow-sel)" : "url(#studio-arrow)";
-      parts.push(
-        `<line class="studio-edge-line" data-src="${esc(src.id)}" data-dst="${esc(dst.id)}" x1="${c.x1.toFixed(1)}" y1="${c.y1.toFixed(1)}" x2="${c.x2.toFixed(1)}" y2="${c.y2.toFixed(1)}" stroke="${stroke}" stroke-opacity="${opacity}" stroke-width="${hi ? 2.4 : 1.7}" marker-end="${marker}" />`
-      );
+      const lineSvg = `<line class="studio-edge-line" data-src="${esc(src.id)}" data-dst="${esc(dst.id)}" x1="${c.x1.toFixed(1)}" y1="${c.y1.toFixed(1)}" x2="${c.x2.toFixed(1)}" y2="${c.y2.toFixed(1)}" stroke="${stroke}" stroke-opacity="${opacity}" stroke-width="${hi ? 2.5 : 1.8}" marker-end="${marker}" />`;
+      if (hi) edgesHi.push(lineSvg);
+      else edgesDim.push(lineSvg);
     });
   });
+  parts.push(...edgesDim, ...edgesHi);
   parts.push("</g>");
 
   // Nodes
@@ -441,23 +467,48 @@ export function studioRenderSvg() {
 
     let inner = "";
     if (isLinkSrc) {
-      inner += `<circle cx="0" cy="0" r="${m.isBoss ? 36 : 31}" fill="none" stroke="#f59e0b" stroke-width="2.2" stroke-dasharray="5,3" />`;
+      inner += `<polygon points="${m.isBoss ? LINK_OCT_BOSS : LINK_OCT_STD}" fill="none" stroke="#ffe14d" stroke-width="2" stroke-dasharray="5,3" />`;
     } else if (isSelected) {
-      inner += `<circle cx="0" cy="0" r="${m.isBoss ? 35 : 29}" fill="none" stroke="#38bdf8" stroke-width="2.2" />`;
+      const s = m.isBoss ? 30 : 26;
+      const arm = 8;
+      inner +=
+        `<path d="M ${-s} ${-s + arm} V ${-s} H ${-s + arm} ` +
+        `M ${s - arm} ${-s} H ${s} V ${-s + arm} ` +
+        `M ${s} ${s - arm} V ${s} H ${s - arm} ` +
+        `M ${-s + arm} ${s} H ${-s} V ${s - arm}" ` +
+        'fill="none" stroke="#22d3ee" stroke-width="2" stroke-linecap="square" />';
     }
+
     if (m.isBoss) {
-      inner += `<circle cx="0" cy="0" r="29" fill="none" stroke="#fbbf24" stroke-width="2.4" />`;
-      inner += `<circle class="studio-node-body" cx="0" cy="0" r="${STUDIO_NODE_R}" fill="${m.fill}" stroke="${m.stroke}" stroke-width="2.4" />`;
+      inner += `<polygon points="${BOSS_OUTER_OCT}" fill="none" stroke="#ffd24c" stroke-width="2" stroke-dasharray="8,4" />`;
+      inner += `<polygon class="studio-node-body" points="${BOSS_BODY_OCT}" fill="${m.fill}" stroke="${m.stroke}" stroke-width="2.4" />`;
+      inner += `<polygon points="${BOSS_INNER_OCT}" fill="none" stroke="#ffd24c" stroke-opacity="0.35" stroke-width="0.9" pointer-events="none" />`;
+    } else if (m.isElite) {
+      inner += `<polygon class="studio-node-body" points="${ELITE_DIAMOND}" fill="${m.fill}" stroke="${m.stroke}" stroke-width="2.2" />`;
+      inner += `<polygon points="${ELITE_DIAMOND_INNER}" fill="none" stroke="${m.stroke}" stroke-opacity="0.38" stroke-width="0.9" pointer-events="none" />`;
     } else {
-      inner += `<circle class="studio-node-body" cx="0" cy="0" r="${STUDIO_NODE_R}" fill="${m.fill}" stroke="${m.stroke}" stroke-width="2.2" />`;
+      inner += `<polygon class="studio-node-body" points="${STD_OCT}" fill="${m.fill}" stroke="${m.stroke}" stroke-width="2" />`;
+      inner += `<polygon points="${STD_OCT_INNER}" fill="none" stroke="${m.stroke}" stroke-opacity="0.32" stroke-width="0.9" pointer-events="none" />`;
     }
-    inner += `<text x="0" y="4" text-anchor="middle" fill="#f8fafc" font-size="11" font-weight="700">${esc(m.short)}</text>`;
-    inner += `<text x="0" y="${m.isBoss ? 41 : 35}" text-anchor="middle" fill="#cbd5e1" font-size="9.5" font-family="Consolas, monospace">${esc(label)}</text>`;
+
+    inner += `<text x="0" y="4" text-anchor="middle" fill="#f1f3f5" font-size="11" font-weight="700" pointer-events="none">${esc(m.short)}</text>`;
+
+    // Crisp stage/ID label plate positioned cleanly below selection reticle
+    const plateY = m.isBoss ? 33 : 29;
+    const plateW = Math.max(36, Math.min(68, label.length * 6 + 12));
+    const plateStroke = isSelected ? "#22d3ee" : m.isBoss ? "#f5c518" : "#2a303b";
+    const plateStrokeOp = isSelected ? "0.78" : m.isBoss ? "0.48" : "0.95";
+    inner += `<rect x="${(-plateW / 2).toFixed(1)}" y="${plateY}" width="${plateW}" height="13" rx="1" fill="#08090c" fill-opacity="0.92" stroke="${plateStroke}" stroke-opacity="${plateStrokeOp}" stroke-width="0.85" />`;
+    inner += `<text x="0" y="${plateY + 9.5}" text-anchor="middle" fill="${isSelected ? "#f1f3f5" : "#d5dce5"}" font-size="9" font-family="Consolas, monospace">${esc(label)}</text>`;
+
     if (n.zone_end) {
-      inner += `<g transform="translate(18,-18)">`;
-      inner += `<circle cx="0" cy="0" r="9.5" fill="#78350f" stroke="#fbbf24" stroke-width="1.5" />`;
-      inner += `<text x="0" y="3.5" text-anchor="middle" fill="#fde68a" font-size="10" font-weight="700">★</text>`;
-      inner += `</g>`;
+      const bx = m.isBoss ? 19 : 17;
+      const by = m.isBoss ? -19 : -17;
+      const br = m.isBoss ? 9 : 8.5;
+      inner += `<g transform="translate(${bx},${by})" pointer-events="none">`;
+      inner += `<polygon points="0,${-br} ${br},0 0,${br} ${-br},0" fill="#2b1e06" stroke="#ffd24c" stroke-width="1.4" />`;
+      inner += `<text x="0" y="3.2" text-anchor="middle" fill="#ffe14d" font-size="9.5" font-weight="700">★</text>`;
+      inner += "</g>";
     }
     parts.push(
       `<g class="studio-node-group" data-node-id="${esc(n.id)}" transform="translate(${cx},${cy})">${inner}</g>`
@@ -467,7 +518,7 @@ export function studioRenderSvg() {
 
   if (!nodes.length) {
     parts.push(
-      '<text x="440" y="210" text-anchor="middle" fill="#64748b" font-size="14">当前层暂无节点，点击上方「+ 添加节点」开始设计路线</text>'
+      '<text x="440" y="210" text-anchor="middle" fill="#6f7887" font-size="14">当前层暂无节点，点击上方「+ 添加节点」开始设计路线</text>'
     );
   }
 
@@ -553,8 +604,8 @@ export function studioOnSvgPointerMove(ev) {
     const dx = b.cx - a.cx;
     const dy = b.cy - a.cy;
     const dist = Math.hypot(dx, dy) || 1;
-    const srcR = studioNodeMeta(sn.type).isBoss ? 30 : STUDIO_NODE_R + 2;
-    const dstR = studioNodeMeta(dn.type).isBoss ? 33 : STUDIO_NODE_R + 6;
+    const { srcR } = studioNodeEdgeRadii(sn.type);
+    const { dstR } = studioNodeEdgeRadii(dn.type);
     line.setAttribute("x1", (a.cx + (dx / dist) * srcR).toFixed(1));
     line.setAttribute("y1", (a.cy + (dy / dist) * srcR).toFixed(1));
     line.setAttribute("x2", (b.cx - (dx / dist) * dstR).toFixed(1));
@@ -1418,7 +1469,7 @@ export function renderReportDetail() {
             <td class="mono">${esc(fmtNum(o.dmg))}</td>
             <td class="mono accent-cyan">${esc(fmtNum(o.dps, 1))}</td>
             <td class="mono muted">${esc(`${fmtNum(o.phys)}/${fmtNum(o.magic)}/${fmtNum(o.trueDmg)}/${fmtNum(o.elem)}`)}</td>
-            <td class="mono" style="color:#10b981;">${esc(fmtNum(o.heal))}</td>
+            <td class="mono" style="color:#18c984;">${esc(fmtNum(o.heal))}</td>
             <td class="mono accent-amber">${esc(fmtNum(o.taken))}</td>
           </tr>`
         )
@@ -1436,8 +1487,8 @@ export function renderReportDetail() {
     <div class="report-kpi-grid">
       <div class="stat-pill"><span class="stat-label">总伤害</span><span class="stat-val mono accent-amber">${esc(fmtNum(totalDmg))}</span></div>
       <div class="stat-pill"><span class="stat-label">团队 DPS</span><span class="stat-val mono accent-cyan">${esc(fmtNum(totalDps, 1))}</span></div>
-      <div class="stat-pill"><span class="stat-label">总治疗</span><span class="stat-val mono" style="color:#10b981;">${esc(fmtNum(totalHeal))}</span></div>
-      <div class="stat-pill"><span class="stat-label">总承伤</span><span class="stat-val mono" style="color:#fb7185;">${esc(fmtNum(totalTaken))}</span></div>
+      <div class="stat-pill"><span class="stat-label">总治疗</span><span class="stat-val mono" style="color:#18c984;">${esc(fmtNum(totalHeal))}</span></div>
+      <div class="stat-pill"><span class="stat-label">总承伤</span><span class="stat-val mono" style="color:#e53945;">${esc(fmtNum(totalTaken))}</span></div>
       <div class="stat-pill"><span class="stat-label">战斗时长</span><span class="stat-val mono">${esc(fmtNum(dur, 1))}s</span></div>
     </div>
     <div class="report-legend">

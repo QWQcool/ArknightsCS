@@ -29,7 +29,16 @@ export const STUDIO_TILE_META = {
   tile_healing: { label: "治疗格", cls: "tile-healing", glyph: "+", buildableType: "ALL", heightType: "LOWLAND", passableMask: "ALL" },
   tile_gazebo: { label: "狙击台", cls: "tile-gazebo", glyph: "◎", buildableType: "RANGED", heightType: "HIGHLAND", passableMask: "FLY_ONLY" },
 };
-export const STUDIO_ROUTE_COLORS = ["#38bdf8", "#f59e0b", "#10b981", "#f43f5e", "#a78bfa", "#2dd4bf", "#fb923c", "#f472b6"];
+export const STUDIO_ROUTE_COLORS = [
+  "#22d3ee",
+  "#f5c518",
+  "#18c984",
+  "#e53945",
+  "#a78bfa",
+  "#ff8c2b",
+  "#2dd4bf",
+  "#f472b6",
+];
 
 export function studioClampInt(val, min, max, fallback) {
   const n = Math.round(safeNum(val, fallback));
@@ -702,21 +711,68 @@ export function studioRenderLevelRouteSvg() {
   const h = lv.rows * STUDIO_LEVEL_CELL;
   svg.setAttribute("viewBox", `0 0 ${w} ${h}`);
 
-  const parts = [];
+  const CHAMFER_CASING = "-12.5,-8 -8,-12.5 8,-12.5 12.5,-8 12.5,8 8,12.5 -8,12.5 -12.5,8";
+  const CHAMFER_PLATE = "-11,-7 -7,-11 7,-11 11,-7 11,7 7,11 -7,11 -11,7";
+
+  // Pre-collect overlapping start/end badges per tile so co-located S#/E# stay 100% legible
+  const endpointBuckets = new Map();
   lv.routes.forEach((rt, rIdx) => {
+    const pts = studioGetRoutePoints(rt);
+    pts.forEach((p, ptIdx) => {
+      if (p.kind !== "start" && p.kind !== "end") return;
+      const key = `${p.row},${p.col}`;
+      if (!endpointBuckets.has(key)) endpointBuckets.set(key, []);
+      endpointBuckets.get(key).push(`${rIdx}:${ptIdx}`);
+    });
+  });
+
+  const endpointOffsetFor = (row, col, token) => {
+    const bucket = endpointBuckets.get(`${row},${col}`);
+    if (!bucket || bucket.length <= 1) return { dx: 0, dy: 0 };
+    const slot = bucket.indexOf(token);
+    if (slot < 0) return { dx: 0, dy: 0 };
+    if (bucket.length === 2) {
+      return { dx: 0, dy: slot === 0 ? -12 : 12 };
+    }
+    const gridOffsets = [
+      { dx: -11, dy: -11 },
+      { dx: 11, dy: -11 },
+      { dx: -11, dy: 11 },
+      { dx: 11, dy: 11 },
+    ];
+    return gridOffsets[slot % gridOffsets.length];
+  };
+
+  // Draw non-selected routes first, selected route last so active route always sits cleanly on top
+  const renderOrder = lv.routes
+    .map((rt, rIdx) => ({ rt, rIdx }))
+    .sort((a, b) => {
+      const aSel = a.rIdx === state.studioSelectedRouteIdx ? 1 : 0;
+      const bSel = b.rIdx === state.studioSelectedRouteIdx ? 1 : 0;
+      return aSel - bSel || a.rIdx - b.rIdx;
+    });
+
+  const parts = [];
+  renderOrder.forEach(({ rt, rIdx }) => {
     const color = STUDIO_ROUTE_COLORS[rIdx % STUDIO_ROUTE_COLORS.length];
     const isSelected = rIdx === state.studioSelectedRouteIdx;
     const pts = studioGetRoutePoints(rt);
     if (!pts.length) return;
     const coords = pts.map((p) => studioLevelTilePosToSvg(p.row, p.col, lv.rows));
     const strokeW = isSelected ? 4 : 2.2;
-    const opacity = isSelected ? 0.96 : 0.45;
+    const opacity = isSelected ? 0.96 : 0.52;
+    const haloOpacity = isSelected ? 0.84 : 0.5;
     const dash = rt.motion_mode === "FLY" ? ' stroke-dasharray="8 6"' : "";
 
     if (coords.length >= 2) {
       const polyStr = coords.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(" ");
+      // Pass 1: dark obsidian halo casing so lines pop crisply over every tile surface
       parts.push(
-        `<polyline points="${polyStr}" fill="none" stroke="${color}" stroke-width="${strokeW}" stroke-linecap="round" stroke-linejoin="round" opacity="${opacity}"${dash} />`
+        `<polyline points="${polyStr}" fill="none" stroke="#0b0c0f" stroke-width="${(strokeW + 3.5).toFixed(1)}" stroke-linecap="square" stroke-linejoin="bevel" opacity="${haloOpacity}"${dash} />`
+      );
+      // Pass 2: luminous PRTS route line
+      parts.push(
+        `<polyline points="${polyStr}" fill="none" stroke="${color}" stroke-width="${strokeW}" stroke-linecap="square" stroke-linejoin="bevel" opacity="${opacity}"${dash} />`
       );
       for (let i = 0; i < coords.length - 1; i++) {
         const a = coords[i];
@@ -729,7 +785,7 @@ export function studioRenderLevelRouteSvg() {
         const my = (a.y + b.y) / 2;
         const ang = (Math.atan2(dy, dx) * 180) / Math.PI;
         parts.push(
-          `<polygon points="-5,-4 6,0 -5,4" fill="${color}" opacity="${opacity}" transform="translate(${mx.toFixed(1)},${my.toFixed(1)}) rotate(${ang.toFixed(1)})" />`
+          `<polygon points="-6,-4.5 7,0 -6,4.5 -3,0" fill="${color}" stroke="#0b0c0f" stroke-width="1.2" stroke-linejoin="miter" opacity="${opacity}" transform="translate(${mx.toFixed(1)},${my.toFixed(1)}) rotate(${ang.toFixed(1)})" />`
         );
       }
     }
@@ -737,17 +793,43 @@ export function studioRenderLevelRouteSvg() {
     pts.forEach((p, idx) => {
       const c = coords[idx];
       if (p.kind === "start") {
-        parts.push(`<circle cx="${c.x}" cy="${c.y}" r="11" fill="rgba(76,18,34,0.9)" stroke="${color}" stroke-width="2.5" opacity="${opacity}" />`);
-        parts.push(`<text x="${c.x}" y="${c.y + 4}" text-anchor="middle" font-size="9" font-weight="700" fill="#fff" font-family="monospace">S${rIdx}</text>`);
+        const off = endpointOffsetFor(p.row, p.col, `${rIdx}:${idx}`);
+        const bx = c.x + off.dx;
+        const by = c.y + off.dy;
+        parts.push(
+          `<g transform="translate(${bx.toFixed(1)},${by.toFixed(1)})" opacity="${opacity}">` +
+            `<polygon points="${CHAMFER_CASING}" fill="#0b0c0f" fill-opacity="0.88" />` +
+            `<polygon points="${CHAMFER_PLATE}" fill="rgba(56,10,15,0.95)" stroke="${color}" stroke-width="2.2" />` +
+            `<text x="0" y="3.5" text-anchor="middle" font-size="9" font-weight="700" fill="#f1f3f5" font-family="Consolas, monospace">S${rIdx}</text>` +
+            "</g>"
+        );
       } else if (p.kind === "end") {
-        parts.push(`<circle cx="${c.x}" cy="${c.y}" r="11" fill="rgba(12,47,74,0.92)" stroke="${color}" stroke-width="2.5" opacity="${opacity}" />`);
-        parts.push(`<text x="${c.x}" y="${c.y + 4}" text-anchor="middle" font-size="9" font-weight="700" fill="#fff" font-family="monospace">E${rIdx}</text>`);
+        const off = endpointOffsetFor(p.row, p.col, `${rIdx}:${idx}`);
+        const bx = c.x + off.dx;
+        const by = c.y + off.dy;
+        parts.push(
+          `<g transform="translate(${bx.toFixed(1)},${by.toFixed(1)})" opacity="${opacity}">` +
+            `<polygon points="${CHAMFER_CASING}" fill="#0b0c0f" fill-opacity="0.88" />` +
+            `<polygon points="${CHAMFER_PLATE}" fill="rgba(7,28,38,0.95)" stroke="${color}" stroke-width="2.2" />` +
+            `<text x="0" y="3.5" text-anchor="middle" font-size="9" font-weight="700" fill="#f1f3f5" font-family="Consolas, monospace">E${rIdx}</text>` +
+            "</g>"
+        );
+      } else if (p.kind === "wait") {
+        parts.push(
+          `<g transform="translate(${c.x.toFixed(1)},${c.y.toFixed(1)})" opacity="${opacity}">` +
+            `<polygon points="0,-13 13,0 0,13 -13,0" fill="#0b0c0f" fill-opacity="0.86" stroke="${color}" stroke-width="1.4" />` +
+            `<polygon points="0,-10.5 10.5,0 0,10.5 -10.5,0" fill="#f5c518" stroke="#0b0c0f" stroke-width="1.2" />` +
+            `<text x="0" y="3" text-anchor="middle" font-size="8" font-weight="700" fill="#0b0c0f" font-family="Consolas, monospace">W${p.cpIdx + 1}</text>` +
+            "</g>"
+        );
       } else {
-        const fill = p.kind === "wait" ? "#f59e0b" : "#0b1120";
-        const txtFill = p.kind === "wait" ? "#0b1120" : "#f1f5f9";
-        const label = p.kind === "wait" ? `W${p.cpIdx + 1}` : `${p.cpIdx + 1}`;
-        parts.push(`<circle cx="${c.x}" cy="${c.y}" r="9" fill="${fill}" stroke="${color}" stroke-width="2" opacity="${opacity}" />`);
-        parts.push(`<text x="${c.x}" y="${c.y + 3.5}" text-anchor="middle" font-size="8.5" font-weight="700" fill="${txtFill}" font-family="monospace">${label}</text>`);
+        parts.push(
+          `<g transform="translate(${c.x.toFixed(1)},${c.y.toFixed(1)})" opacity="${opacity}">` +
+            `<polygon points="0,-11.5 11.5,0 0,11.5 -11.5,0" fill="#0b0c0f" fill-opacity="0.86" />` +
+            `<polygon points="0,-9.5 9.5,0 0,9.5 -9.5,0" fill="#0b0c0f" stroke="${color}" stroke-width="2" />` +
+            `<text x="0" y="3" text-anchor="middle" font-size="8.5" font-weight="700" fill="#f1f3f5" font-family="Consolas, monospace">${p.cpIdx + 1}</text>` +
+            "</g>"
+        );
       }
     });
   });
@@ -1041,10 +1123,20 @@ export function studioRenderLevelSimFrame() {
     }
     const pos = studioLevelTilePosToSvg(r, c, lv.rows);
     const color = STUDIO_ROUTE_COLORS[inst.routeIdx % STUDIO_ROUTE_COLORS.length];
-    const radius = inst.isHeavy ? 11 : 8;
-    const stroke = waiting ? "#fbbf24" : color;
+    const lblLen = String(inst.shortLabel || "").length;
+    const radius = inst.isHeavy ? 11.5 : lblLen >= 3 ? 9.5 : 8.5;
+    const fontSize = inst.isHeavy ? 7.5 : lblLen >= 3 ? 6.8 : 7.5;
+    const stroke = waiting ? "#ffe14d" : color;
+    const heavyRing = inst.isHeavy
+      ? `<circle r="${(radius - 3).toFixed(1)}" fill="none" stroke="#f1f3f5" stroke-opacity="0.35" stroke-width="0.8" />`
+      : "";
     dots.push(
-      `<g transform="translate(${pos.x.toFixed(1)},${pos.y.toFixed(1)})"><circle r="${radius}" fill="rgba(15,23,42,0.92)" stroke="${stroke}" stroke-width="2.5" /><text y="3" text-anchor="middle" font-size="7" font-weight="700" fill="#f8fafc" font-family="monospace">${esc(inst.shortLabel)}</text></g>`
+      `<g transform="translate(${pos.x.toFixed(1)},${pos.y.toFixed(1)})">` +
+        `<circle r="${(radius + 2.2).toFixed(1)}" fill="#0b0c0f" opacity="0.88" />` +
+        `<circle r="${radius.toFixed(1)}" fill="#13161b" stroke="${stroke}" stroke-width="2.4" />` +
+        heavyRing +
+        `<text y="2.6" text-anchor="middle" font-size="${fontSize}" font-weight="700" fill="#f1f3f5" font-family="Consolas, monospace">${esc(inst.shortLabel)}</text>` +
+        "</g>"
     );
   });
 
