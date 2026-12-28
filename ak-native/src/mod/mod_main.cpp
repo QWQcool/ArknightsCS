@@ -27,6 +27,7 @@
 #include "gm_store.h"
 #include "illust_fallback.h"
 #include "level_injector.h"
+#include "local_bridge.h"
 #include "net_redirect.h"
 #include "story_injector.h"
 #include "toolbox_bridge.h"
@@ -184,6 +185,7 @@ DWORD WINAPI ModWorkerThread(LPVOID)
     ak::dps_meter::SetOfflineMode(!adminSyncEnabled);
     if (!adminSyncEnabled)
         ak::dps_meter::SetAutoUpload(false);
+    ak::local_bridge::Start(&g_cfg);
     if (InterlockedCompareExchange(&g_stop, 0, 0))
         return 0;
     if (adminSyncEnabled)
@@ -494,7 +496,8 @@ void AkMod_Shutdown(void)
     InterlockedExchange(&g_stop, 1);
     ArkDumpRequestCancel();
 
-    // 1. Stop async HTTP callbacks immediately so no callback touches modules during teardown.
+    // 1. Stop async HTTP callbacks & local telemetry bridge immediately.
+    ak::local_bridge::Shutdown();
     ak::gm_store::StopCallbacks();
     ak::director_store::StopCallbacks();
     ak::admin_client::Shutdown();
@@ -524,7 +527,9 @@ void AkMod_Shutdown(void)
             Log("[mod] WARN: AkMod_Shutdown called on ModWorkerThread itself; keeping handle");
         }
     }
-    // Close any race where ModWorkerThread entered admin_client::Init() before observing g_stop.
+    // Close any race where ModWorkerThread entered admin_client::Init() or local_bridge::Start() before observing g_stop.
+    ak::local_bridge::Shutdown();
+    const bool bridgeExited = ak::local_bridge::IsShutdownClean();
     ak::admin_client::Shutdown();
     const bool adminExited = ak::admin_client::IsShutdownClean();
     ak::gm_store::Shutdown();
@@ -578,7 +583,7 @@ void AkMod_Shutdown(void)
             trampCount, inFlight, restoreFailed);
     }
 
-    const bool clean = workerExited && adminExited && detoursClean;
+    const bool clean = workerExited && adminExited && bridgeExited && detoursClean;
 
     // 4. Shut down feature modules & reflection index only when all threads and detours are cleanly drained.
     if (clean)

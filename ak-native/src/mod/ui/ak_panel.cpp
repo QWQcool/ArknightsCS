@@ -5,6 +5,8 @@
 // ============================================================================
 #include "ui/ak_panel.h"
 
+#include <windows.h>
+#include <shellapi.h>
 #include <imgui.h>
 
 #include <algorithm>
@@ -22,6 +24,7 @@
 #include "gm_store.h"
 #include "illust_fallback.h"
 #include "level_injector.h"
+#include "local_bridge.h"
 #include "mini_json.h"
 #include "mod_state.h"
 #include "net_redirect.h"
@@ -1687,6 +1690,35 @@ void DrawTrainerSyncSubTab()
     ImGui::SameLine();
     if (ui::Secondary("清空 DPS 统计"))
         ak::dps_meter::Reset();
+
+    if (ak::local_bridge::IsRunning())
+    {
+        std::string bridgeUrl = ak::local_bridge::GetUrl();
+        ui::Dot(ui::kOk);
+        ImGui::SameLine(0, 6);
+        ImGui::TextDisabled("外置战况桥: %s (官服/私服通用)", bridgeUrl.c_str());
+        ImGui::SameLine(0, 10);
+        if (ui::Primary("浏览器打开"))
+            ShellExecuteA(nullptr, "open", bridgeUrl.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        std::string uiDir = ak::local_bridge::GetUiDir();
+        if (!uiDir.empty())
+        {
+            size_t slash = uiDir.find_last_of("\\/");
+            if (slash != std::string::npos)
+            {
+                std::string compExe = uiDir.substr(0, slash) + "\\ak-companion\\build\\ak-companion.exe";
+                if (GetFileAttributesA(compExe.c_str()) != INVALID_FILE_ATTRIBUTES)
+                {
+                    ImGui::SameLine(0, 6);
+                    if (ui::Primary("启动伴侣壳"))
+                    {
+                        std::string arg = "--url " + bridgeUrl;
+                        ShellExecuteA(nullptr, "open", compExe.c_str(), arg.c_str(), nullptr, SW_SHOWNORMAL);
+                    }
+                }
+            }
+        }
+    }
 
     if (!offline)
     {

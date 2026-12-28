@@ -1,9 +1,10 @@
-// dps_meter.h — Real-time combat DPS & damage-taken meter + :8444 battle reporter
+// dps_meter.h — Real-time combat DPS & telemetry engine + ImGui HUD + local history
 // ============================================================================
-// Pure IL2CPP reflection on Torappu.Battle.Modifier. Tracks per-operator
-// physical/arts/true/elemental damage, healing, damage taken, and hit counts,
-// draws a sleek ImGui HUD overlay (toggleable with F6), and posts completed
-// battle reports asynchronously to /api/admin/reports via ak::gm_store.
+// Pure IL2CPP reflection on Torappu.Battle.Modifier, Character, Entity, Enemy,
+// and BattleController. Tracks per-operator & per-summon physical/arts/true/
+// elemental damage, effective vs overkill damage, skill-period damage & uptime,
+// healing, damage taken, hit counts, 1Hz live timeline, live enemy HP roster,
+// and offline local battle history (works identically in Standalone & Full).
 // ============================================================================
 #pragma once
 
@@ -12,15 +13,17 @@
 #include <unordered_map>
 
 #include "il2cpp/il2cpp_types.h"
+#include "mini_json.h"
 
 namespace ak::dps_meter {
 
-void OnIl2CppReady(int64_t fpOneRaw, int32_t modValueSize);
-void OnBattleTick(Il2CppObject *bc);
-void OnUnitBorn(Il2CppObject *unit);
-void OnUnitFinished(Il2CppObject *unit);
-void OnModifierApplied(Il2CppObject *target, Il2CppObject *mod);
-void OnBattleEnd(bool victory);
+void   OnIl2CppReady(int64_t fpOneRaw, int32_t modValueSize);
+void   OnBattleTick(Il2CppObject *bc);
+void   OnUnitBorn(Il2CppObject *unit);
+void   OnUnitFinished(Il2CppObject *unit);
+double CaptureTargetHp(Il2CppObject *target);
+void   OnModifierApplied(Il2CppObject *target, Il2CppObject *mod, double targetHpBefore = -1.0);
+void   OnBattleEnd(bool victory);
 
 void DrawOverlay();
 void Reset();
@@ -33,6 +36,13 @@ void SetAutoUpload(bool enabled);
 bool IsAutoUpload();
 void SetOfflineMode(bool offline);
 bool IsOfflineMode();
+bool IsInBattle();
+
+// Structured telemetry & offline history APIs consumed by local_bridge
+ak::json::Value BuildLiveSnapshotJsonValue(const std::string &modeStr, const std::string &adminUrl);
+std::string     ListLocalHistoryJson();
+std::string     ReadLocalHistoryJson(const std::string &id);
+bool            DeleteLocalHistory(const std::string &id);
 
 void Shutdown();
 

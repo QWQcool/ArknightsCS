@@ -248,6 +248,7 @@ if ($Target -eq "All" -or $Target -eq "Mod") {
         "dps_meter"             = @{ lang = "cpp"; src = "src/mod/dps_meter.cpp" }
         "story_injector"        = @{ lang = "cpp"; src = "src/mod/story_injector.cpp" }
         "level_injector"        = @{ lang = "cpp"; src = "src/mod/level_injector.cpp" }
+        "local_bridge"          = @{ lang = "cpp"; src = "src/mod/local_bridge.cpp" }
         "admin_client"          = @{ lang = "cpp"; src = "src/mod/admin_client.cpp" }
         "gm_store"              = @{ lang = "cpp"; src = "src/mod/gm_store.cpp" }
         "director_store"        = @{ lang = "cpp"; src = "src/mod/director_store.cpp" }
@@ -290,7 +291,7 @@ if ($Target -eq "All" -or $Target -eq "Mod") {
     } else {
         @("-static", "-Wl,--gc-sections", "-Wl,--exclude-all-symbols", "-Wl,--subsystem,windows", "-s")
     }
-    $modLibs = @("-lwinhttp", "-lole32", "-luser32", "-lgdi32", "-lshell32")
+    $modLibs = @("-lwinhttp", "-lws2_32", "-lole32", "-luser32", "-lgdi32", "-lshell32")
     Invoke-LinkDll -OutDll $modOut -Objs $modObjs -DefFile "src/mod/ak_mod.def" `
                    -LinkFlags $modLinkFlags -Libs $modLibs
     $builtTargets += $modOut

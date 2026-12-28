@@ -1171,10 +1171,11 @@ bool DetourEntApplyMod(Il2CppObject *self, void *mod, uint8_t force, const Metho
             }
         }
     }
+    double hpBefore = ak::dps_meter::CaptureTargetHp(self);
     bool applied = false;
     if (auto orig = LoadTramp<EntApplyModFn>(g_origEntApplyModRaw))
         applied = orig(self, mod, force, method);
-    ak::dps_meter::OnModifierApplied(self, static_cast<Il2CppObject *>(mod));
+    ak::dps_meter::OnModifierApplied(self, static_cast<Il2CppObject *>(mod), hpBefore);
     return applied;
 }
 

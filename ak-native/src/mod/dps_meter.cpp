@@ -1,4 +1,4 @@
-// dps_meter.cpp — Live per-operator DPS HUD overlay & async battle report uploader
+// dps_meter.cpp — Live per-operator DPS engine, ImGui HUD, telemetry snapshot & offline history
 #include "dps_meter.h"
 #include "gm_store.h"
 #include "mini_json.h"
@@ -12,11 +12,15 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <deque>
+#include <fstream>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -28,10 +32,13 @@ namespace ak::dps_meter {
 
 namespace {
 
-constexpr uint32_t kFieldAttrStatic  = 0x0010u;
-constexpr uint32_t kFieldAttrLiteral = 0x0040u;
-constexpr double   kRecentWindowSec  = 5.0;
-constexpr size_t   kMaxRecentSamples = 8192;
+constexpr uint32_t kFieldAttrStatic    = 0x0010u;
+constexpr uint32_t kFieldAttrLiteral   = 0x0040u;
+constexpr double   kRecentWindowSec    = 5.0;
+constexpr size_t   kMaxRecentSamples   = 8192;
+constexpr size_t   kMaxTimelinePoints  = 600;
+constexpr size_t   kMaxLiveEnemies     = 48;
+constexpr size_t   kMaxLocalHistory    = 100;
 
 enum class MetricCategory : int {
     Damage  = 0,
@@ -46,13 +53,18 @@ enum class RateMode : int {
 };
 
 struct OpStats {
-    double phys_dmg  = 0.0;
-    double arts_dmg  = 0.0;
-    double true_dmg  = 0.0;
-    double elem_dmg  = 0.0;
-    double heal      = 0.0;
-    double dmg_taken = 0.0;
-    int    hits      = 0;
+    double phys_dmg      = 0.0;
+    double arts_dmg      = 0.0;
+    double true_dmg      = 0.0;
+    double elem_dmg      = 0.0;
+    double effective_dmg = 0.0;
+    double overkill_dmg  = 0.0;
+    double skill_dmg     = 0.0;
+    double skill_sec     = 0.0;
+    double heal          = 0.0;
+    double dmg_taken     = 0.0;
+    int    hits          = 0;
+    int    skill_hits    = 0;
 
     double TotalDamage() const
     {
@@ -71,13 +83,18 @@ struct OpStats {
 
     void AddFrom(const OpStats &o)
     {
-        phys_dmg  += o.phys_dmg;
-        arts_dmg  += o.arts_dmg;
-        true_dmg  += o.true_dmg;
-        elem_dmg  += o.elem_dmg;
-        heal      += o.heal;
-        dmg_taken += o.dmg_taken;
-        hits      += o.hits;
+        phys_dmg      += o.phys_dmg;
+        arts_dmg      += o.arts_dmg;
+        true_dmg      += o.true_dmg;
+        elem_dmg      += o.elem_dmg;
+        effective_dmg += o.effective_dmg;
+        overkill_dmg  += o.overkill_dmg;
+        skill_dmg     += o.skill_dmg;
+        skill_sec      = std::max(skill_sec, o.skill_sec);
+        heal          += o.heal;
+        dmg_taken     += o.dmg_taken;
+        hits          += o.hits;
+        skill_hits    += o.skill_hits;
     }
 };
 
@@ -119,6 +136,22 @@ struct RecentSample {
     double      taken = 0.0;
 };
 
+struct TimelinePoint {
+    double t     = 0.0;
+    double dps5  = 0.0;
+    double dps   = 0.0;
+    double hps5  = 0.0;
+    double dtps5 = 0.0;
+};
+
+struct LiveEnemyInfo {
+    std::string id;
+    std::string name;
+    double      hp      = 0.0;
+    double      max_hp  = 0.0;
+    bool        is_boss = false;
+};
+
 struct SummonBreakdown {
     std::string source_id;
     std::string display_name;
@@ -134,10 +167,10 @@ struct DisplayRow {
     std::string                  owner_display_name;
     bool                         is_token = false;
     OpStats                      stats;
-    double                       active_sec = 0.0;
-    double                       recent_val = 0.0;
+    double                       active_sec    = 0.0;
+    double                       recent_val    = 0.0;
     double                       primary_total = 0.0;
-    double                       primary_rate = 0.0;
+    double                       primary_rate  = 0.0;
     std::vector<SummonBreakdown> summons;
 };
 
@@ -146,13 +179,15 @@ std::string MakeSourceKey(const std::string &ownerId, const std::string &sourceI
     return ownerId + "\x1f" + sourceId;
 }
 
-std::mutex                                      g_mu;
-std::unordered_map<std::string, SourceEntry>    g_sources;       // keyed by MakeSourceKey(owner, source)
-std::unordered_map<std::string, std::string>    g_customCharNames;
-std::unordered_map<std::string, std::string>    g_charNameCache; // char_id / token_id -> nameCn (from game memory)
-std::unordered_map<int32_t, OpenInterval>       g_openIntervals; // inst_uid -> active deploy interval
-std::vector<ClosedInterval>                     g_closedIntervals;
-std::deque<RecentSample>                        g_recentSamples;
+std::mutex                                   g_mu;
+std::unordered_map<std::string, SourceEntry> g_sources;
+std::unordered_map<std::string, std::string> g_customCharNames;
+std::unordered_map<std::string, std::string> g_charNameCache;
+std::unordered_map<int32_t, OpenInterval>    g_openIntervals;
+std::vector<ClosedInterval>                  g_closedIntervals;
+std::deque<RecentSample>                     g_recentSamples;
+std::vector<TimelinePoint>                   g_timeline;
+std::vector<LiveEnemyInfo>                   g_enemies;
 
 bool          g_inBattle        = false;
 bool          g_isPaused        = false;
@@ -161,9 +196,10 @@ std::string   g_stageId         = "unknown_stage";
 double        g_rawGameTimeSec  = 0.0;
 double        g_baseGameTimeSec = 0.0;
 double        g_durationSec     = 0.0;
+double        g_lastSampleSec   = -1.0; // 0.25s skill/enemy sampler
+double        g_lastTimelineSec = -1.0; // 1.0s timeline sampler
 Il2CppObject *g_activeBc        = nullptr;
 
-// UI view options (all toggleable live in HUD without losing underlying data)
 MetricCategory g_category     = MetricCategory::Damage;
 RateMode       g_rateMode     = RateMode::FullBattle;
 bool           g_mergeSummons = true;
@@ -171,17 +207,19 @@ bool           g_mergeSummons = true;
 std::atomic<bool> g_visible{true};
 std::atomic<bool> g_autoUpload{true};
 std::atomic<bool> g_offlineMode{false};
+std::atomic<bool> g_inBattleAtomic{false};
 std::atomic<bool> g_il2cppReady{false};
 std::atomic<bool> g_stageIdReady{false};
 bool              g_f6Down = false;
 
 int64_t g_fpOneRaw         = (1LL << 32);
-int32_t g_deltaValSize     = 8; // 8 = FP Q32.32, 4 = float
+int32_t g_deltaValSize     = 8;
 int32_t g_valueValSize     = 8;
 int32_t g_fixedTimeValSize = 8;
 int32_t g_createdTimeSz    = 8;
+int32_t g_hpValSize        = 8;
 
-// Verified v2.8.01 Torappu.Battle.DamageType defaults (NONE=0, PHYSICAL=1, MAGICAL=2, PURE=3, HEAL=4, ELEMENT=5)
+// Verified v2.8.01 Torappu.Battle.DamageType defaults
 int32_t g_dmgPhys  = 1;
 int32_t g_dmgMagic = 2;
 int32_t g_dmgPure  = 3;
@@ -190,6 +228,8 @@ int32_t g_dmgElem  = 5;
 // Reflected IL2CPP handles (zero hardcoded offsets)
 Il2CppClass *g_clsCharacter        = nullptr;
 Il2CppClass *g_clsToken            = nullptr;
+Il2CppClass *g_clsEntity           = nullptr;
+Il2CppClass *g_clsEnemy            = nullptr;
 Il2CppClass *g_clsBattleCharData   = nullptr;
 Il2CppClass *g_clsBattleEntityData = nullptr;
 
@@ -198,10 +238,18 @@ MethodInfo  *g_miCharGetIsPlayer    = nullptr;
 MethodInfo  *g_miCharGetIsToken     = nullptr;
 MethodInfo  *g_miCharGetData        = nullptr;
 MethodInfo  *g_miCharGetCreatedTime = nullptr;
+MethodInfo  *g_miCharGetIsInSkill   = nullptr;
 MethodInfo  *g_miTokGetIsEnemySide  = nullptr;
 MethodInfo  *g_miUnitFetchHost      = nullptr;
 MethodInfo  *g_miBobjGetInstUid     = nullptr;
 MethodInfo  *g_miBobjGetSide        = nullptr;
+
+MethodInfo  *g_miEntGetHp           = nullptr;
+MethodInfo  *g_miEntGetMaxHp        = nullptr;
+MethodInfo  *g_miEntGetIsAlive      = nullptr;
+MethodInfo  *g_miEntGetId           = nullptr;
+MethodInfo  *g_miEnemyGetData       = nullptr;
+MethodInfo  *g_miEnemyGetIsBoss     = nullptr;
 
 FieldInfo   *g_fiDataNameCn         = nullptr;
 FieldInfo   *g_fiDataNameEn         = nullptr;
@@ -219,18 +267,39 @@ MethodInfo  *g_miModGetIsHeal       = nullptr;
 MethodInfo  *g_miModGetIsElemHeal   = nullptr;
 MethodInfo  *g_miModGetDamageType   = nullptr;
 
-// Battle clock & pause reflection
 MethodInfo  *g_miBcGetFixedPlayTime     = nullptr; // static
 MethodInfo  *g_miBcGetFixedFrameCnt     = nullptr; // static
-MethodInfo  *g_miBcGetIsPaused          = nullptr; // instance
-MethodInfo  *g_miBcGetIsPausedOrNotPlay = nullptr; // instance
+MethodInfo  *g_miBcGetIsPaused          = nullptr;
+MethodInfo  *g_miBcGetIsPausedOrNotPlay = nullptr;
+MethodInfo  *g_miBcGetUnitMgr           = nullptr;
+MethodInfo  *g_miUmGetCharacters        = nullptr;
+MethodInfo  *g_miUmGetEnemies           = nullptr;
 
-// Optional stage ID reflection
 MethodInfo  *g_miBcGetStageId   = nullptr;
 MethodInfo  *g_miBcGetStageData = nullptr;
 Il2CppClass *g_clsStageData     = nullptr;
 MethodInfo  *g_miSdGetStageId   = nullptr;
 FieldInfo   *g_fiSdStageId      = nullptr;
+
+std::string Utf8FromWide(const std::wstring &w)
+{
+    if (w.empty()) return {};
+    int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return {};
+    std::string out((size_t)n, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), out.data(), n, nullptr, nullptr);
+    return out;
+}
+
+std::wstring WideFromUtf8(const std::string &s)
+{
+    if (s.empty()) return {};
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
+    if (n <= 0) return {};
+    std::wstring out((size_t)n, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), out.data(), n);
+    return out;
+}
 
 Il2CppObject *InvokeChecked(MethodInfo *mi, void *obj, void **params)
 {
@@ -435,6 +504,61 @@ bool UnboxFpOrFloat(Il2CppObject *boxed, int32_t valSize, double &outVal)
     return false;
 }
 
+// Lightweight safe snapshot of List<T> / ListPool wrapper returned by UnitManager
+void SnapshotObjectList(Il2CppObject *listObj, std::vector<Il2CppObject *> &out, int maxItems = 256)
+{
+    out.clear();
+    if (!listObj || !ir::Api().il2cpp_object_get_class)
+        return;
+
+    Il2CppObject *cur = listObj;
+    Il2CppClass *cls = ir::Api().il2cpp_object_get_class(cur);
+    if (!cls) return;
+
+    auto findCountItem = [&](Il2CppClass *c, MethodInfo *&miCnt, MethodInfo *&miItem) {
+        miCnt = FindConcreteMethodInHierarchy(c, "get_Count", 0);
+        if (!miCnt) miCnt = FindConcreteMethodInHierarchy(c, "get_count", 0);
+        miItem = FindConcreteMethodInHierarchy(c, "get_Item", 1);
+    };
+
+    MethodInfo *miCnt = nullptr, *miItem = nullptr;
+    findCountItem(cls, miCnt, miItem);
+    if (!miCnt || !miItem)
+    {
+        for (const char *fname : {"m_internalList", "m_list", "list", "_list"})
+        {
+            if (FieldInfo *fi = FindFieldInHierarchy(cls, fname))
+            {
+                if (Il2CppObject *inner = ir::ReadFieldObject(cur, fi))
+                {
+                    if (Il2CppClass *ic = ir::Api().il2cpp_object_get_class(inner))
+                    {
+                        findCountItem(ic, miCnt, miItem);
+                        if (miCnt && miItem)
+                        {
+                            cur = inner;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (!miCnt || !miItem)
+        return;
+
+    int32_t cnt = UnboxInt32(InvokeVirtualChecked(miCnt, cur, nullptr), 0);
+    if (cnt <= 0) return;
+    if (cnt > maxItems) cnt = maxItems;
+    out.reserve((size_t)cnt);
+    for (int32_t i = 0; i < cnt; ++i)
+    {
+        void *p[1] = { &i };
+        if (Il2CppObject *elem = InvokeVirtualChecked(miItem, cur, p))
+            out.push_back(elem);
+    }
+}
+
 double ReadGameTimeSec()
 {
     if (g_miBcGetFixedPlayTime && g_fixedTimeValSize != 0)
@@ -464,7 +588,6 @@ bool ReadBattlePaused(Il2CppObject *bc)
 
 void ResolveDamageTypeEnum()
 {
-    // Verified Arknights v2.8.01 values: NONE=0, PHYSICAL=1, MAGICAL=2, PURE=3, HEAL=4, ELEMENT=5
     g_dmgPhys  = 1;
     g_dmgMagic = 2;
     g_dmgPure  = 3;
@@ -589,6 +712,16 @@ std::string TryReadStageId(Il2CppObject *bc)
     return sid.empty() ? "unknown_stage" : sid;
 }
 
+void ReadEntityDataName(Il2CppObject *data, std::string &outName)
+{
+    outName.clear();
+    if (!data) return;
+    if (g_fiDataNameCn && (!g_clsBattleEntityData || IsInstanceOf(data, g_clsBattleEntityData)))
+        outName = Il2CppStringToUtf8(ir::ReadFieldObject(data, g_fiDataNameCn));
+    if (outName.empty() && g_fiDataNameEn && (!g_clsBattleEntityData || IsInstanceOf(data, g_clsBattleEntityData)))
+        outName = Il2CppStringToUtf8(ir::ReadFieldObject(data, g_fiDataNameEn));
+}
+
 void ReadCharDataFields(Il2CppObject *charObj, std::string &outName, std::string &outHostKey)
 {
     outName.clear();
@@ -596,12 +729,8 @@ void ReadCharDataFields(Il2CppObject *charObj, std::string &outName, std::string
     if (!charObj || !g_miCharGetData)
         return;
     Il2CppObject *data = InvokeChecked(g_miCharGetData, charObj, nullptr);
-    if (!data)
-        return;
-    if (g_fiDataNameCn && (!g_clsBattleEntityData || IsInstanceOf(data, g_clsBattleEntityData)))
-        outName = Il2CppStringToUtf8(ir::ReadFieldObject(data, g_fiDataNameCn));
-    if (outName.empty() && g_fiDataNameEn && (!g_clsBattleEntityData || IsInstanceOf(data, g_clsBattleEntityData)))
-        outName = Il2CppStringToUtf8(ir::ReadFieldObject(data, g_fiDataNameEn));
+    if (!data) return;
+    ReadEntityDataName(data, outName);
     if (g_fiDataTokenOrHostKey && (!g_clsBattleCharData || IsInstanceOf(data, g_clsBattleCharData)))
         outHostKey = Il2CppStringToUtf8(ir::ReadFieldObject(data, g_fiDataTokenOrHostKey));
 }
@@ -647,7 +776,6 @@ bool InspectPlayerUnit(Il2CppObject *obj, UnitIdentity &out)
         return true;
     }
 
-    // Token / summon: reject enemy tokens immediately
     if (g_clsToken && g_miTokGetIsEnemySide && IsInstanceOf(obj, g_clsToken))
     {
         if (UnboxBool(InvokeChecked(g_miTokGetIsEnemySide, obj, nullptr), false))
@@ -658,7 +786,7 @@ bool InspectPlayerUnit(Il2CppObject *obj, UnitIdentity &out)
     if (!isAlly && g_miBobjGetSide)
     {
         int32_t side = UnboxInt32(InvokeVirtualChecked(g_miBobjGetSide, obj, nullptr), 0);
-        if (side == 1) // Torappu.Battle.SideType.ALLY == 1
+        if (side == 1)
             isAlly = true;
     }
 
@@ -686,7 +814,6 @@ bool InspectPlayerUnit(Il2CppObject *obj, UnitIdentity &out)
 
     if (ownerId.empty())
     {
-        // Only track unhosted tokens if flagged as player character (ignore neutral map traps)
         if (!isPlayer)
             return false;
         ownerId   = cid;
@@ -710,6 +837,21 @@ double TryReadCreatedTimeSec(Il2CppObject *obj, double fallbackSec)
     if (UnboxFpOrFloat(InvokeVirtualChecked(g_miCharGetCreatedTime, obj, nullptr), g_createdTimeSz, t) && t >= 0.0)
         return t;
     return fallbackSec;
+}
+
+bool IsUnitInSkillState(Il2CppObject *obj, bool isToken)
+{
+    if (!obj || !g_miCharGetIsInSkill)
+        return false;
+    if (UnboxBool(InvokeChecked(g_miCharGetIsInSkill, obj, nullptr), false))
+        return true;
+    if (isToken && g_miUnitFetchHost)
+    {
+        Il2CppObject *host = InvokeVirtualChecked(g_miUnitFetchHost, obj, nullptr);
+        if (host && host != obj && IsInstanceOf(host, g_clsCharacter))
+            return UnboxBool(InvokeChecked(g_miCharGetIsInSkill, host, nullptr), false);
+    }
+    return false;
 }
 
 void CacheNamesLocked(const UnitIdentity &u)
@@ -865,6 +1007,219 @@ std::string TruncateUtf8Cols(const std::string &s, size_t maxCols)
     return s;
 }
 
+std::wstring ResolveHistoryDirW()
+{
+    wchar_t buf[MAX_PATH] = {};
+    DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH);
+    std::wstring base;
+    if (n > 0 && n < MAX_PATH)
+        base = std::wstring(buf, n) + L"\\ArknightsCS";
+    else
+    {
+        DWORD tn = GetTempPathW(MAX_PATH, buf);
+        base = (tn > 0 && tn < MAX_PATH ? std::wstring(buf, tn) : L"C:\\Temp\\") + L"ArknightsCS";
+    }
+    CreateDirectoryW(base.c_str(), nullptr);
+    std::wstring hist = base + L"\\battle_history";
+    CreateDirectoryW(hist.c_str(), nullptr);
+    return hist;
+}
+
+bool IsValidHistoryId(const std::string &id)
+{
+    if (id.empty() || id.size() > 96) return false;
+    for (char c : id)
+    {
+        if (!std::isalnum((unsigned char)c) && c != '_' && c != '-' && c != '.')
+            return false;
+    }
+    if (id.find("..") != std::string::npos) return false;
+    return true;
+}
+
+std::string SanitizeStageSlug(const std::string &stage)
+{
+    std::string out;
+    out.reserve(std::min<size_t>(stage.size(), 32));
+    for (char c : stage)
+    {
+        if (std::isalnum((unsigned char)c) || c == '_' || c == '-')
+            out.push_back(c);
+        else if (out.empty() || out.back() != '_')
+            out.push_back('_');
+        if (out.size() >= 32) break;
+    }
+    return out.empty() ? "stage" : out;
+}
+
+// Build complete snapshot payload (shared by live SSE/REST and local history archive)
+ak::json::Value BuildSnapshotValueLocked(const std::string &modeStr, const std::string &adminUrl,
+                                         bool includeEnemies)
+{
+    const double nowSec    = g_rawGameTimeSec;
+    const double baseSec   = g_baseGameTimeSec;
+    const double elapsed   = std::max(0.0, g_durationSec);
+    const double fullDiv   = std::max(1.0, elapsed);
+    const double recentDiv = std::clamp(elapsed, 1.0, kRecentWindowSec);
+    const double cutoff    = nowSec - kRecentWindowSec;
+
+    std::unordered_map<std::string, double> recentDmgBySrc;
+    std::unordered_map<std::string, double> recentHealBySrc;
+    std::unordered_map<std::string, double> recentTakenBySrc;
+    double teamRecentDmg = 0.0, teamRecentHeal = 0.0, teamRecentTaken = 0.0;
+
+    for (const auto &sp : g_recentSamples)
+    {
+        if (sp.t < cutoff) continue;
+        if (sp.dmg > 0.0)   { recentDmgBySrc[sp.source_key]   += sp.dmg;   teamRecentDmg   += sp.dmg; }
+        if (sp.heal > 0.0)  { recentHealBySrc[sp.source_key]  += sp.heal;  teamRecentHeal  += sp.heal; }
+        if (sp.taken > 0.0) { recentTakenBySrc[sp.source_key] += sp.taken; teamRecentTaken += sp.taken; }
+    }
+
+    double teamTotalDmg = 0.0, teamEffDmg = 0.0, teamOverkill = 0.0;
+    double teamHeal = 0.0, teamTaken = 0.0;
+
+    ak::json::Value srcArr = ak::json::Value::MakeArray();
+    for (const auto &[skey, entry] : g_sources)
+    {
+        if (!entry.stats.HasActivity()) continue;
+        const OpStats &s = entry.stats;
+        double td = s.TotalDamage();
+        teamTotalDmg += td;
+        teamEffDmg   += s.effective_dmg;
+        teamOverkill += s.overkill_dmg;
+        teamHeal     += s.heal;
+        teamTaken    += s.dmg_taken;
+
+        double srcActive = ComputeMergedIntervalDurationLocked(skey, false, baseSec, nowSec);
+        double ownActive = ComputeMergedIntervalDurationLocked(entry.owner_id, true, baseSec, nowSec);
+
+        ak::json::Value item = ak::json::Value::MakeObject();
+        item["source_key"]       = skey;
+        item["owner_id"]         = entry.owner_id;
+        item["source_id"]        = entry.source_id;
+        item["owner_name"]       = ResolveNameLocked(entry.owner_id);
+        item["source_name"]      = ResolveNameLocked(entry.source_id);
+        item["is_token"]         = entry.is_token;
+        item["phys"]             = Round1(s.phys_dmg);
+        item["arts"]             = Round1(s.arts_dmg);
+        item["true_dmg"]         = Round1(s.true_dmg);
+        item["elem"]             = Round1(s.elem_dmg);
+        item["total_dmg"]        = Round1(td);
+        item["eff_dmg"]          = Round1(s.effective_dmg);
+        item["overkill"]         = Round1(s.overkill_dmg);
+        item["skill_dmg"]        = Round1(s.skill_dmg);
+        item["skill_sec"]        = Round1(s.skill_sec);
+        item["heal"]             = Round1(s.heal);
+        item["taken"]            = Round1(s.dmg_taken);
+        item["hits"]             = s.hits;
+        item["skill_hits"]       = s.skill_hits;
+        item["active_sec"]       = Round1(srcActive);
+        item["owner_active_sec"] = Round1(ownActive);
+        item["recent_dmg_5s"]    = Round1(recentDmgBySrc[skey]);
+        item["recent_heal_5s"]   = Round1(recentHealBySrc[skey]);
+        item["recent_taken_5s"]  = Round1(recentTakenBySrc[skey]);
+        srcArr.Push(std::move(item));
+    }
+
+    ak::json::Value team = ak::json::Value::MakeObject();
+    team["total_dmg"]      = Round1(teamTotalDmg);
+    team["total_eff_dmg"]  = Round1(teamEffDmg);
+    team["total_overkill"] = Round1(teamOverkill);
+    team["total_heal"]     = Round1(teamHeal);
+    team["total_taken"]    = Round1(teamTaken);
+    team["dps_full"]       = Round1(teamTotalDmg / fullDiv);
+    team["dps_5s"]         = Round1(teamRecentDmg / recentDiv);
+    team["hps_full"]       = Round1(teamHeal / fullDiv);
+    team["hps_5s"]         = Round1(teamRecentHeal / recentDiv);
+    team["dtps_full"]      = Round1(teamTaken / fullDiv);
+    team["dtps_5s"]        = Round1(teamRecentTaken / recentDiv);
+
+    ak::json::Value tlArr = ak::json::Value::MakeArray();
+    for (const auto &pt : g_timeline)
+    {
+        ak::json::Value p = ak::json::Value::MakeObject();
+        p["t"]     = Round1(pt.t);
+        p["dps5"]  = Round1(pt.dps5);
+        p["dps"]   = Round1(pt.dps);
+        p["hps5"]  = Round1(pt.hps5);
+        p["dtps5"] = Round1(pt.dtps5);
+        tlArr.Push(std::move(p));
+    }
+
+    ak::json::Value root = ak::json::Value::MakeObject();
+    root["schema"]        = 1;
+    root["mode"]          = modeStr;
+    root["admin_url"]     = adminUrl;
+    root["in_battle"]     = g_inBattle;
+    root["is_paused"]     = g_isPaused;
+    root["last_victory"]  = g_lastVictory;
+    root["stage_id"]      = g_stageId.empty() ? "unknown_stage" : g_stageId;
+    root["duration_sec"]  = Round1(elapsed);
+    root["raw_game_time"] = Round1(nowSec);
+    root["recent_div"]    = Round1(recentDiv);
+    root["hud_visible"]   = g_visible.load(std::memory_order_relaxed);
+    root["team"]          = std::move(team);
+    root["sources"]       = std::move(srcArr);
+    root["timeline"]      = std::move(tlArr);
+
+    if (includeEnemies)
+    {
+        ak::json::Value enArr = ak::json::Value::MakeArray();
+        for (const auto &e : g_enemies)
+        {
+            ak::json::Value eo = ak::json::Value::MakeObject();
+            eo["id"]      = e.id;
+            eo["name"]    = e.name;
+            eo["hp"]      = Round1(e.hp);
+            eo["max_hp"]  = Round1(e.max_hp);
+            eo["is_boss"] = e.is_boss;
+            enArr.Push(std::move(eo));
+        }
+        root["enemies"] = std::move(enArr);
+    }
+
+    return root;
+}
+
+void WriteLocalHistoryFile(const std::string &recordId, const std::string &jsonText)
+{
+    std::wstring dirW = ResolveHistoryDirW();
+    std::wstring dstW = dirW + L"\\" + WideFromUtf8(recordId) + L".json";
+    std::wstring tmpW = dstW + L".tmp";
+
+    HANDLE h = CreateFileW(tmpW.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                           CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h != INVALID_HANDLE_VALUE)
+    {
+        DWORD written = 0;
+        WriteFile(h, jsonText.data(), (DWORD)jsonText.size(), &written, nullptr);
+        CloseHandle(h);
+        MoveFileExW(tmpW.c_str(), dstW.c_str(), MOVEFILE_REPLACE_EXISTING);
+    }
+
+    // Prune oldest records beyond kMaxLocalHistory
+    std::vector<std::wstring> files;
+    WIN32_FIND_DATAW fd = {};
+    HANDLE hf = FindFirstFileW((dirW + L"\\*.json").c_str(), &fd);
+    if (hf != INVALID_HANDLE_VALUE)
+    {
+        do
+        {
+            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+                files.push_back(fd.cFileName);
+        } while (FindNextFileW(hf, &fd));
+        FindClose(hf);
+    }
+    if (files.size() > kMaxLocalHistory)
+    {
+        std::sort(files.begin(), files.end()); // timestamp prefix -> oldest first
+        size_t toDel = files.size() - kMaxLocalHistory;
+        for (size_t i = 0; i < toDel; ++i)
+            DeleteFileW((dirW + L"\\" + files[i]).c_str());
+    }
+}
+
 // Report JSON aggregates by owner_id for full compatibility with :8444 /api/admin/reports
 ak::json::Value BuildReportJsonLocked(bool victory)
 {
@@ -910,6 +1265,93 @@ ak::json::Value BuildReportJsonLocked(bool victory)
     return root;
 }
 
+void SampleLiveUnitsOnTick(Il2CppObject *bc, double dtSec)
+{
+    if (!bc || !g_miBcGetUnitMgr)
+        return;
+    Il2CppObject *um = InvokeChecked(g_miBcGetUnitMgr, bc, nullptr);
+    if (!um) return;
+
+    // 1. Sample active skill state on deployed player characters
+    if (g_miUmGetCharacters && g_miCharGetIsInSkill && dtSec > 0.0 && dtSec <= 1.0)
+    {
+        Il2CppObject *chars = InvokeChecked(g_miUmGetCharacters, um, nullptr);
+        std::vector<Il2CppObject *> list;
+        SnapshotObjectList(chars, list, 64);
+
+        std::vector<std::string> activeSkillKeys;
+        for (Il2CppObject *ch : list)
+        {
+            UnitIdentity ident;
+            if (!InspectPlayerUnit(ch, ident))
+                continue;
+            if (IsUnitInSkillState(ch, ident.is_token))
+                activeSkillKeys.push_back(MakeSourceKey(ident.owner_id, ident.source_id));
+        }
+        if (!activeSkillKeys.empty())
+        {
+            std::lock_guard<std::mutex> lk(g_mu);
+            for (const auto &skey : activeSkillKeys)
+            {
+                auto it = g_sources.find(skey);
+                if (it != g_sources.end())
+                    it->second.stats.skill_sec += dtSec;
+            }
+        }
+    }
+
+    // 2. Snapshot alive enemies (for SideRail / Console enemy HP panel)
+    if (g_miUmGetEnemies && g_miEntGetHp && g_hpValSize != 0)
+    {
+        Il2CppObject *enemiesObj = InvokeChecked(g_miUmGetEnemies, um, nullptr);
+        std::vector<Il2CppObject *> list;
+        SnapshotObjectList(enemiesObj, list, 128);
+
+        std::vector<LiveEnemyInfo> snap;
+        snap.reserve(std::min<size_t>(list.size(), kMaxLiveEnemies));
+        for (Il2CppObject *en : list)
+        {
+            if (!en) continue;
+            if (g_miEntGetIsAlive && !UnboxBool(InvokeVirtualChecked(g_miEntGetIsAlive, en, nullptr), false))
+                continue;
+
+            double hp = 0.0, maxHp = 0.0;
+            if (!UnboxFpOrFloat(InvokeChecked(g_miEntGetHp, en, nullptr), g_hpValSize, hp) || hp <= 0.001)
+                continue;
+            if (g_miEntGetMaxHp)
+                UnboxFpOrFloat(InvokeVirtualChecked(g_miEntGetMaxHp, en, nullptr), g_hpValSize, maxHp);
+            if (maxHp < hp) maxHp = hp;
+
+            std::string eid = g_miEntGetId
+                                  ? Il2CppStringToUtf8(InvokeVirtualChecked(g_miEntGetId, en, nullptr))
+                                  : "";
+            std::string ename;
+            if (g_miEnemyGetData && (!g_clsEnemy || IsInstanceOf(en, g_clsEnemy)))
+            {
+                Il2CppObject *ed = InvokeChecked(g_miEnemyGetData, en, nullptr);
+                ReadEntityDataName(ed, ename);
+            }
+            if (ename.empty()) ename = eid.empty() ? "Enemy" : eid;
+
+            bool isBoss = (g_miEnemyGetIsBoss && (!g_clsEnemy || IsInstanceOf(en, g_clsEnemy)))
+                              ? UnboxBool(InvokeChecked(g_miEnemyGetIsBoss, en, nullptr), false)
+                              : false;
+
+            snap.push_back(LiveEnemyInfo{std::move(eid), std::move(ename), hp, maxHp, isBoss});
+        }
+        std::sort(snap.begin(), snap.end(), [](const LiveEnemyInfo &a, const LiveEnemyInfo &b) {
+            if (a.is_boss != b.is_boss) return a.is_boss > b.is_boss;
+            if (std::fabs(a.max_hp - b.max_hp) > 1.0) return a.max_hp > b.max_hp;
+            return a.hp > b.hp;
+        });
+        if (snap.size() > kMaxLiveEnemies)
+            snap.resize(kMaxLiveEnemies);
+
+        std::lock_guard<std::mutex> lk(g_mu);
+        g_enemies = std::move(snap);
+    }
+}
+
 bool DrawPillButton(const char *label, bool active)
 {
     if (active)
@@ -944,20 +1386,31 @@ void OnIl2CppReady(int64_t fpOneRaw, int32_t modValueSize)
 
     g_clsCharacter        = ir::FindClass("Torappu.Battle.Character");
     g_clsToken            = ir::FindClass("Torappu.Battle.Token");
+    g_clsEntity           = ir::FindClass("Torappu.Battle.Entity");
+    g_clsEnemy            = ir::FindClass("Torappu.Battle.Enemy");
     g_clsBattleCharData   = ir::FindClass("Torappu.Battle.BattleCharacterData");
     g_clsBattleEntityData = ir::FindClass("Torappu.Battle.BattleEntityData");
     Il2CppClass *clsMod   = ir::FindClass("Torappu.Battle.Modifier");
     Il2CppClass *clsBc    = ir::FindClass("Torappu.Battle.BattleController");
+    Il2CppClass *clsUm    = ir::FindClass("Torappu.Battle.UnitManager");
 
     g_miCharGetId          = FindConcreteMethod(g_clsCharacter, "get_characterId", 0);
     g_miCharGetIsPlayer    = FindConcreteMethod(g_clsCharacter, "get_isPlayerCharacter", 0);
     g_miCharGetIsToken     = FindConcreteMethod(g_clsCharacter, "get_isToken", 0);
     g_miCharGetData        = FindConcreteMethod(g_clsCharacter, "get_data", 0);
     g_miCharGetCreatedTime = FindConcreteMethodInHierarchy(g_clsCharacter, "get_createdTime", 0);
+    g_miCharGetIsInSkill   = FindConcreteMethod(g_clsCharacter, "get_isInSkillState", 0);
     g_miTokGetIsEnemySide  = FindConcreteMethod(g_clsToken, "get_isEnemySideToken", 0);
     g_miUnitFetchHost      = FindConcreteMethodInHierarchy(g_clsCharacter, "FetchHost", 0);
     g_miBobjGetInstUid     = FindConcreteMethodInHierarchy(g_clsCharacter, "get_instanceUid", 0);
     g_miBobjGetSide        = FindConcreteMethodInHierarchy(g_clsCharacter, "get_side", 0);
+
+    g_miEntGetHp           = FindConcreteMethodInHierarchy(g_clsEntity, "get_hp", 0);
+    g_miEntGetMaxHp        = FindConcreteMethodInHierarchy(g_clsEntity, "get_maxHp", 0);
+    g_miEntGetIsAlive      = FindConcreteMethodInHierarchy(g_clsEntity, "get_isAlive", 0);
+    g_miEntGetId           = FindConcreteMethodInHierarchy(g_clsEntity, "get_id", 0);
+    g_miEnemyGetData       = FindConcreteMethod(g_clsEnemy, "get_data", 0);
+    g_miEnemyGetIsBoss     = FindConcreteMethod(g_clsEnemy, "get_isBoss", 0);
 
     g_fiDataNameCn         = FindFieldInHierarchy(g_clsBattleCharData ? g_clsBattleCharData : g_clsBattleEntityData, "nameCn");
     if (g_fiDataNameCn && !IsInstanceStringField(g_fiDataNameCn))
@@ -985,11 +1438,15 @@ void OnIl2CppReady(int64_t fpOneRaw, int32_t modValueSize)
     g_miBcGetFixedFrameCnt     = FindConcreteMethod(clsBc, "get_fixedFrameCnt", 0);
     g_miBcGetIsPaused          = FindConcreteMethod(clsBc, "get_isPaused", 0);
     g_miBcGetIsPausedOrNotPlay = FindConcreteMethod(clsBc, "get_isPausedOrNotPlaying", 0);
+    g_miBcGetUnitMgr           = FindConcreteMethod(clsBc, "get_unitManager", 0);
+    g_miUmGetCharacters        = FindConcreteMethod(clsUm, "get_characters", 0);
+    g_miUmGetEnemies           = FindConcreteMethod(clsUm, "get_enemies", 0);
 
     g_deltaValSize     = g_miModGetFinalDelta   ? DetectReturnValueSize(g_miModGetFinalDelta)   : 0;
     g_valueValSize     = g_miModGetValue        ? DetectReturnValueSize(g_miModGetValue)        : 0;
     g_fixedTimeValSize = g_miBcGetFixedPlayTime ? DetectReturnValueSize(g_miBcGetFixedPlayTime) : 0;
     g_createdTimeSz    = g_miCharGetCreatedTime ? DetectReturnValueSize(g_miCharGetCreatedTime) : 0;
+    g_hpValSize        = g_miEntGetHp           ? DetectReturnValueSize(g_miEntGetHp)           : 0;
 
     ResolveDamageTypeEnum();
     ResolveStageIdReflection();
@@ -1001,18 +1458,32 @@ void OnIl2CppReady(int64_t fpOneRaw, int32_t modValueSize)
                   (g_miModGetSource || g_miModGetOrigSource));
     g_il2cppReady.store(ready, std::memory_order_release);
 
-    Log("[dps_meter] IL2CPP ready=%d deltaSz=%d valSz=%d dmgEnum=(phys=%d magic=%d pure=%d elem=%d) "
-        "clock=(fixedTime=%s/%d frame=%s pause=%s) names=(nameCn=%s hostKey=%s fetchHost=%s)",
+    Log("[dps_meter] IL2CPP ready=%d deltaSz=%d valSz=%d hpSz=%d dmgEnum=(phys=%d magic=%d pure=%d elem=%d) "
+        "clock=(fixedTime=%s/%d pause=%s) names=(nameCn=%s hostKey=%s fetchHost=%s) skill=%s enemy=%s",
         ready ? 1 : 0,
         g_deltaValSize,
         g_valueValSize,
+        g_hpValSize,
         g_dmgPhys, g_dmgMagic, g_dmgPure, g_dmgElem,
         g_miBcGetFixedPlayTime ? "ok" : "miss", g_fixedTimeValSize,
-        g_miBcGetFixedFrameCnt ? "ok" : "miss",
         g_miBcGetIsPaused ? "ok" : "miss",
         g_fiDataNameCn ? "ok" : "miss",
         g_fiDataTokenOrHostKey ? "ok" : "miss",
-        g_miUnitFetchHost ? "ok" : "miss");
+        g_miUnitFetchHost ? "ok" : "miss",
+        g_miCharGetIsInSkill ? "ok" : "miss",
+        g_miEnemyGetData ? "ok" : "miss");
+}
+
+double CaptureTargetHp(Il2CppObject *target)
+{
+    if (!g_il2cppReady.load(std::memory_order_acquire) || !target || !g_miEntGetHp || g_hpValSize == 0)
+        return -1.0;
+    if (g_clsEntity && !IsInstanceOf(target, g_clsEntity))
+        return -1.0;
+    double hp = 0.0;
+    if (UnboxFpOrFloat(InvokeChecked(g_miEntGetHp, target, nullptr), g_hpValSize, hp))
+        return std::max(0.0, hp);
+    return -1.0;
 }
 
 void OnBattleTick(Il2CppObject *bc)
@@ -1020,6 +1491,8 @@ void OnBattleTick(Il2CppObject *bc)
     bool paused = ReadBattlePaused(bc);
     double gameTime = ReadGameTimeSec();
     bool started = false;
+    bool needUnitSample = false;
+    double unitSampleDt = 0.0;
 
     {
         std::lock_guard<std::mutex> lk(g_mu);
@@ -1031,14 +1504,19 @@ void OnBattleTick(Il2CppObject *bc)
             g_openIntervals.clear();
             g_closedIntervals.clear();
             g_recentSamples.clear();
+            g_timeline.clear();
+            g_enemies.clear();
             g_inBattle        = true;
             g_isPaused        = paused;
             g_lastVictory     = true;
             g_rawGameTimeSec  = (gameTime >= 0.0) ? gameTime : 0.0;
             g_baseGameTimeSec = g_rawGameTimeSec;
             g_durationSec     = 0.0;
+            g_lastSampleSec   = g_rawGameTimeSec;
+            g_lastTimelineSec = g_rawGameTimeSec;
             g_activeBc        = bc;
             started           = true;
+            g_inBattleAtomic.store(true, std::memory_order_release);
         }
         else
         {
@@ -1053,6 +1531,44 @@ void OnBattleTick(Il2CppObject *bc)
                     PruneRecentLocked(g_rawGameTimeSec);
                 }
                 g_durationSec = std::max(0.0, g_rawGameTimeSec - g_baseGameTimeSec);
+
+                if (g_lastSampleSec < 0.0 || g_rawGameTimeSec - g_lastSampleSec >= 0.25)
+                {
+                    unitSampleDt = (g_lastSampleSec >= 0.0) ? (g_rawGameTimeSec - g_lastSampleSec) : 0.0;
+                    g_lastSampleSec = g_rawGameTimeSec;
+                    needUnitSample = true;
+                }
+
+                if (g_lastTimelineSec < 0.0 || g_rawGameTimeSec - g_lastTimelineSec >= 1.0)
+                {
+                    g_lastTimelineSec = g_rawGameTimeSec;
+                    double fullDiv   = std::max(1.0, g_durationSec);
+                    double recentDiv = std::clamp(g_durationSec, 1.0, kRecentWindowSec);
+                    double cutoff    = g_rawGameTimeSec - kRecentWindowSec;
+
+                    double totDmg = 0.0;
+                    for (const auto &[k, e] : g_sources)
+                        totDmg += e.stats.TotalDamage();
+
+                    double rDmg = 0.0, rHeal = 0.0, rTak = 0.0;
+                    for (const auto &sp : g_recentSamples)
+                    {
+                        if (sp.t < cutoff) continue;
+                        rDmg  += sp.dmg;
+                        rHeal += sp.heal;
+                        rTak  += sp.taken;
+                    }
+
+                    if (g_timeline.size() >= kMaxTimelinePoints)
+                        g_timeline.erase(g_timeline.begin());
+                    g_timeline.push_back(TimelinePoint{
+                        g_durationSec,
+                        rDmg / recentDiv,
+                        totDmg / fullDiv,
+                        rHeal / recentDiv,
+                        rTak / recentDiv
+                    });
+                }
             }
         }
     }
@@ -1066,6 +1582,9 @@ void OnBattleTick(Il2CppObject *bc)
         }
         ak::op_mods::OnBattleStart();
     }
+
+    if (needUnitSample && !paused)
+        SampleLiveUnitsOnTick(bc, unitSampleDt);
 }
 
 void OnUnitBorn(Il2CppObject *unit)
@@ -1114,7 +1633,7 @@ void OnUnitFinished(Il2CppObject *unit)
     }
 }
 
-void OnModifierApplied(Il2CppObject *target, Il2CppObject *mod)
+void OnModifierApplied(Il2CppObject *target, Il2CppObject *mod, double targetHpBefore)
 {
     if (!g_il2cppReady.load(std::memory_order_acquire) || !mod)
         return;
@@ -1148,8 +1667,6 @@ void OnModifierApplied(Il2CppObject *target, Il2CppObject *mod)
     if (!std::isfinite(amount) || amount <= 0.001)
         return;
 
-    // Prefer direct source first so Token/summon identity is preserved while owner resolves to host;
-    // fall back to originalSource when source is a non-Character (e.g., Projectile / Buff).
     Il2CppObject *srcObj = nullptr;
     UnitIdentity srcIdent;
     bool srcIsPlayer = false;
@@ -1176,7 +1693,6 @@ void OnModifierApplied(Il2CppObject *target, Il2CppObject *mod)
     if (srcIsPlayer && !isElemDmg && isDmg && g_miModGetDamageType)
         dmgType = UnboxInt32(InvokeChecked(g_miModGetDamageType, mod, nullptr), g_dmgPhys);
 
-    // Target attribution (damage taken by player operator / summon)
     Il2CppObject *dstObj = nullptr;
     UnitIdentity dstIdent;
     bool trackTaken = false;
@@ -1195,11 +1711,38 @@ void OnModifierApplied(Il2CppObject *target, Il2CppObject *mod)
     if (!srcIsPlayer && !trackTaken)
         return;
 
-    double gameTime = ReadGameTimeSec();
-    double srcCreatedSec = -1.0;
-    double dstCreatedSec = -1.0;
+    double effDmg = 0.0;
+    double ovkDmg = 0.0;
+    bool inSkill  = false;
+    if (srcIsPlayer)
+    {
+        inSkill = IsUnitInSkillState(srcObj, srcIdent.is_token);
+        if (isDmg || isElemDmg)
+        {
+            if (!trackTaken && target && targetHpBefore >= 0.0)
+            {
+                double hpAfter = CaptureTargetHp(target);
+                if (hpAfter >= 0.0)
+                {
+                    double hpDrop = std::max(0.0, targetHpBefore - std::max(0.0, hpAfter));
+                    effDmg = std::min(amount, hpDrop);
+                    if (hpAfter <= 0.001 && amount > hpDrop)
+                        ovkDmg = amount - hpDrop;
+                }
+                else
+                {
+                    effDmg = amount;
+                }
+            }
+            else
+            {
+                effDmg = amount;
+            }
+        }
+    }
 
-    // Only read createdTime if needed (avoid extra invokes on hot path when already tracked)
+    double gameTime = ReadGameTimeSec();
+
     {
         std::lock_guard<std::mutex> lk(g_mu);
         if (!g_inBattle)
@@ -1218,7 +1761,7 @@ void OnModifierApplied(Il2CppObject *target, Il2CppObject *mod)
             std::string skey = MakeSourceKey(srcIdent.owner_id, srcIdent.source_id);
             if (srcIdent.inst_uid != 0 && g_openIntervals.find(srcIdent.inst_uid) == g_openIntervals.end())
             {
-                srcCreatedSec = std::clamp(TryReadCreatedTimeSec(srcObj, nowSec), g_baseGameTimeSec, nowSec);
+                double srcCreatedSec = std::clamp(TryReadCreatedTimeSec(srcObj, nowSec), g_baseGameTimeSec, nowSec);
                 g_openIntervals[srcIdent.inst_uid] = OpenInterval{srcIdent.owner_id, skey, srcCreatedSec};
             }
 
@@ -1249,12 +1792,20 @@ void OnModifierApplied(Il2CppObject *target, Il2CppObject *mod)
                 s.heal += amount;
                 healAdded = amount;
             }
+            if (dmgAdded > 0.0)
+            {
+                s.effective_dmg += effDmg;
+                s.overkill_dmg  += ovkDmg;
+                if (inSkill)
+                {
+                    s.skill_dmg += dmgAdded;
+                    ++s.skill_hits;
+                }
+            }
             ++s.hits;
 
             if (dmgAdded > 0.0 || healAdded > 0.0)
-            {
                 g_recentSamples.push_back(RecentSample{nowSec, srcIdent.owner_id, skey, dmgAdded, healAdded, 0.0});
-            }
         }
 
         if (trackTaken)
@@ -1263,7 +1814,7 @@ void OnModifierApplied(Il2CppObject *target, Il2CppObject *mod)
             std::string skey = MakeSourceKey(dstIdent.owner_id, dstIdent.source_id);
             if (dstIdent.inst_uid != 0 && g_openIntervals.find(dstIdent.inst_uid) == g_openIntervals.end())
             {
-                dstCreatedSec = std::clamp(TryReadCreatedTimeSec(dstObj, nowSec), g_baseGameTimeSec, nowSec);
+                double dstCreatedSec = std::clamp(TryReadCreatedTimeSec(dstObj, nowSec), g_baseGameTimeSec, nowSec);
                 g_openIntervals[dstIdent.inst_uid] = OpenInterval{dstIdent.owner_id, skey, dstCreatedSec};
             }
             SourceEntry &entry = g_sources[skey];
@@ -1285,7 +1836,10 @@ void OnBattleEnd(bool victory)
 {
     double gameTime = ReadGameTimeSec();
     bool shouldUpload = false;
+    bool shouldSaveLocal = false;
     ak::json::Value report;
+    std::string localId;
+    std::string localJson;
     double dur = 0.0;
     int opCount = 0;
 
@@ -1301,7 +1855,9 @@ void OnBattleEnd(bool victory)
         g_isPaused    = false;
         g_lastVictory = victory;
         g_activeBc    = nullptr;
-        dur           = g_durationSec;
+        g_enemies.clear();
+        g_inBattleAtomic.store(false, std::memory_order_release);
+        dur = g_durationSec;
 
         bool anyActivity = false;
         std::unordered_map<std::string, bool> seenOwners;
@@ -1314,13 +1870,40 @@ void OnBattleEnd(bool victory)
             }
         }
         opCount = (int)seenOwners.size();
-        if (!g_offlineMode.load(std::memory_order_relaxed) &&
-            g_autoUpload.load(std::memory_order_relaxed) &&
-            anyActivity)
+        if (anyActivity)
         {
-            report = BuildReportJsonLocked(victory);
-            shouldUpload = true;
+            // Persist local offline history in BOTH Standalone & Full modes
+            std::time_t nowT = std::time(nullptr);
+            std::tm localTm = {};
+            localtime_s(&localTm, &nowT);
+            char tsBuf[32];
+            std::snprintf(tsBuf, sizeof(tsBuf), "%04d%02d%02d_%02d%02d%02d",
+                          localTm.tm_year + 1900, localTm.tm_mon + 1, localTm.tm_mday,
+                          localTm.tm_hour, localTm.tm_min, localTm.tm_sec);
+            localId = std::string(tsBuf) + "_" + SanitizeStageSlug(g_stageId);
+
+            std::string modeStr = g_offlineMode.load(std::memory_order_relaxed) ? "standalone" : "full";
+            ak::json::Value rec = BuildSnapshotValueLocked(modeStr, "", false);
+            rec["id"]       = localId;
+            rec["saved_at"] = (int64_t)nowT;
+            rec["victory"]  = victory;
+            localJson       = ak::json::Dump(rec);
+            shouldSaveLocal = true;
+
+            if (!g_offlineMode.load(std::memory_order_relaxed) &&
+                g_autoUpload.load(std::memory_order_relaxed))
+            {
+                report = BuildReportJsonLocked(victory);
+                shouldUpload = true;
+            }
         }
+    }
+
+    if (shouldSaveLocal)
+    {
+        WriteLocalHistoryFile(localId, localJson);
+        Log("[dps_meter] saved local battle history: %s (victory=%d, dur=%.1fs, ops=%d)",
+            localId.c_str(), victory ? 1 : 0, dur, opCount);
     }
 
     if (shouldUpload)
@@ -1337,10 +1920,12 @@ void Reset()
     g_sources.clear();
     g_closedIntervals.clear();
     g_recentSamples.clear();
+    g_timeline.clear();
     if (g_inBattle)
     {
         g_baseGameTimeSec = g_rawGameTimeSec;
-        g_durationSec = 0.0;
+        g_durationSec     = 0.0;
+        g_lastTimelineSec = g_rawGameTimeSec;
         for (auto &[uid, iv] : g_openIntervals)
             iv.start_sec = g_rawGameTimeSec;
     }
@@ -1384,12 +1969,118 @@ void UpdateCustomCharNames(const std::unordered_map<std::string, std::string> &n
     g_customCharNames = names;
 }
 
+ak::json::Value BuildLiveSnapshotJsonValue(const std::string &modeStr, const std::string &adminUrl)
+{
+    std::lock_guard<std::mutex> lk(g_mu);
+    return BuildSnapshotValueLocked(modeStr, adminUrl, true);
+}
+
+std::string ListLocalHistoryJson()
+{
+    std::wstring dirW = ResolveHistoryDirW();
+    std::vector<std::wstring> files;
+    WIN32_FIND_DATAW fd = {};
+    HANDLE hf = FindFirstFileW((dirW + L"\\*.json").c_str(), &fd);
+    if (hf != INVALID_HANDLE_VALUE)
+    {
+        do
+        {
+            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+                files.push_back(fd.cFileName);
+        } while (FindNextFileW(hf, &fd));
+        FindClose(hf);
+    }
+    std::sort(files.begin(), files.end(), std::greater<std::wstring>());
+
+    ak::json::Value arr = ak::json::Value::MakeArray();
+    for (size_t i = 0; i < files.size() && i < kMaxLocalHistory; ++i)
+    {
+        std::wstring fullW = dirW + L"\\" + files[i];
+        std::ifstream ifs(fullW.c_str(), std::ios::binary);
+        if (!ifs) continue;
+        std::ostringstream ss;
+        ss << ifs.rdbuf();
+        ak::json::Value doc;
+        if (!ak::json::Parse(ss.str(), doc) || !doc.IsObject())
+            continue;
+
+        std::string fname = Utf8FromWide(files[i]);
+        std::string stem = (fname.size() > 5) ? fname.substr(0, fname.size() - 5) : fname;
+
+        ak::json::Value item = ak::json::Value::MakeObject();
+        item["id"]           = doc.GetString("id", stem);
+        item["saved_at"]     = doc.GetInt64("saved_at", 0);
+        item["stage_id"]     = doc.GetString("stage_id", "unknown_stage");
+        item["duration_sec"] = doc.GetDouble("duration_sec", 0.0);
+        item["victory"]      = doc.GetBool("victory", true);
+        item["mode"]         = doc.GetString("mode", "standalone");
+
+        if (const auto *team = doc.Find("team"); team && team->IsObject())
+        {
+            item["total_dmg"]  = team->GetDouble("total_dmg", 0.0);
+            item["total_heal"] = team->GetDouble("total_heal", 0.0);
+            item["dps_full"]   = team->GetDouble("dps_full", 0.0);
+        }
+        std::string topOp;
+        double topDmg = -1.0;
+        int opCount = 0;
+        if (const auto *srcs = doc.GetArray("sources"))
+        {
+            std::unordered_map<std::string, std::pair<std::string, double>> byOwn;
+            for (const auto &s : *srcs)
+            {
+                if (!s.IsObject()) continue;
+                std::string oid = s.GetString("owner_id");
+                auto &ent = byOwn[oid];
+                if (ent.first.empty()) ent.first = s.GetString("owner_name", oid);
+                ent.second += s.GetDouble("total_dmg", 0.0);
+            }
+            opCount = (int)byOwn.size();
+            for (const auto &[oid, pr] : byOwn)
+            {
+                if (pr.second > topDmg)
+                {
+                    topDmg = pr.second;
+                    topOp  = pr.first;
+                }
+            }
+        }
+        item["op_count"] = opCount;
+        item["top_op"]   = topOp;
+        arr.Push(std::move(item));
+    }
+
+    ak::json::Value out = ak::json::Value::MakeObject();
+    out["ok"]      = true;
+    out["records"] = std::move(arr);
+    return ak::json::Dump(out);
+}
+
+std::string ReadLocalHistoryJson(const std::string &id)
+{
+    if (!IsValidHistoryId(id))
+        return {};
+    std::wstring fullW = ResolveHistoryDirW() + L"\\" + WideFromUtf8(id) + L".json";
+    std::ifstream ifs(fullW.c_str(), std::ios::binary);
+    if (!ifs) return {};
+    std::ostringstream ss;
+    ss << ifs.rdbuf();
+    return ss.str();
+}
+
+bool DeleteLocalHistory(const std::string &id)
+{
+    if (!IsValidHistoryId(id))
+        return false;
+    std::wstring fullW = ResolveHistoryDirW() + L"\\" + WideFromUtf8(id) + L".json";
+    return DeleteFileW(fullW.c_str()) != 0;
+}
+
 void DrawOverlay()
 {
     if (!ImGui::GetCurrentContext())
         return;
 
-    // Edge-triggered VK_F6 toggle (only when foreground & ImGui not typing)
     bool down = (GetAsyncKeyState(VK_F6) & 0x8000) != 0;
     bool pressed = down && !g_f6Down;
     g_f6Down = down;
@@ -1414,7 +2105,7 @@ void DrawOverlay()
         std::lock_guard<std::mutex> lk(g_mu);
         inBattle     = g_inBattle;
         isPaused     = g_isPaused;
-        elapsed      = g_durationSec; // strictly game-clock seconds (freezes on pause!)
+        elapsed      = g_durationSec;
         cat          = g_category;
         rateMode     = g_rateMode;
         mergeSummons = g_mergeSummons;
@@ -1423,7 +2114,6 @@ void DrawOverlay()
         const double baseSec = g_baseGameTimeSec;
         const double recentCutoff = nowSec - kRecentWindowSec;
 
-        // Aggregate recent 5s window by owner or source key
         std::unordered_map<std::string, double> recentMap;
         for (const auto &sp : g_recentSamples)
         {
@@ -1499,7 +2189,6 @@ void DrawOverlay()
     const double fullDiv   = std::max(1.0, elapsed);
     const double recentDiv = std::clamp(elapsed, 1.0, kRecentWindowSec);
 
-    // Filter to active category & compute primary metric + rate
     std::vector<DisplayRow> filtered;
     filtered.reserve(rows.size());
     for (auto &r : rows)
@@ -1512,28 +2201,19 @@ void DrawOverlay()
 
         r.primary_total = metricTotal;
         if (rateMode == RateMode::FullBattle)
-        {
             r.primary_rate = metricTotal / fullDiv;
-        }
         else if (rateMode == RateMode::ActiveTime)
-        {
-            double activeDiv = (r.active_sec >= 0.5) ? r.active_sec : fullDiv;
-            r.primary_rate = metricTotal / activeDiv;
-        }
+            r.primary_rate = metricTotal / ((r.active_sec >= 0.5) ? r.active_sec : fullDiv);
         else
-        {
             r.primary_rate = r.recent_val / recentDiv;
-        }
+
         teamPrimaryTotal += metricTotal;
         filtered.push_back(std::move(r));
     }
 
     std::sort(filtered.begin(), filtered.end(), [rateMode](const DisplayRow &a, const DisplayRow &b) {
-        if (rateMode == RateMode::Recent5s)
-        {
-            if (std::fabs(a.primary_rate - b.primary_rate) > 0.01)
-                return a.primary_rate > b.primary_rate;
-        }
+        if (rateMode == RateMode::Recent5s && std::fabs(a.primary_rate - b.primary_rate) > 0.01)
+            return a.primary_rate > b.primary_rate;
         return a.primary_total > b.primary_total;
     });
     if (filtered.size() > 10)
@@ -1587,7 +2267,6 @@ void DrawOverlay()
         if (ImGui::SmallButton("×##dps_close"))
             g_visible.store(false, std::memory_order_relaxed);
 
-        // Compact mode toolbar (Category | Rate basis | Summon attribution)
         MetricCategory newCat = cat;
         RateMode newRate = rateMode;
         bool newMerge = mergeSummons;
@@ -1614,14 +2293,6 @@ void DrawOverlay()
         ImGui::SameLine(0, 9);
         if (DrawPillButton(mergeSummons ? "合召唤##sum_tog" : "拆召唤##sum_tog", mergeSummons))
             newMerge = !mergeSummons;
-        if (ImGui::IsItemHovered())
-        {
-            ImGui::BeginTooltip();
-            ImGui::TextUnformatted(mergeSummons
-                ? "当前: 召唤物伤害/治疗自动并入本体干员 (点击切换为单独一行)"
-                : "当前: 召唤物单独一行显示 (点击切换为自动并入本体)");
-            ImGui::EndTooltip();
-        }
 
         if (newCat != cat || newRate != rateMode || newMerge != mergeSummons)
         {
@@ -1732,6 +2403,8 @@ void DrawOverlay()
                     double opFullDps = st.TotalDamage() / fullDiv;
                     double opActDiv  = (op.active_sec >= 0.5) ? op.active_sec : fullDiv;
                     double opActDps  = st.TotalDamage() / opActDiv;
+                    double skPct     = (st.TotalDamage() > 0.001) ? (st.skill_dmg / st.TotalDamage() * 100.0) : 0.0;
+                    double ovkPct    = (st.TotalDamage() > 0.001) ? (st.overkill_dmg / st.TotalDamage() * 100.0) : 0.0;
                     char fDpsBuf[24], aDpsBuf[24];
                     FormatCompact(opFullDps, fDpsBuf, sizeof(fDpsBuf));
                     FormatCompact(opActDps, aDpsBuf, sizeof(aDpsBuf));
@@ -1741,11 +2414,13 @@ void DrawOverlay()
                                        op.display_name.c_str(), op.source_id.c_str(), st.hits);
                     if (op.is_token && op.owner_id != op.source_id)
                         ImGui::TextDisabled("归属干员: %s [%s]", op.owner_display_name.c_str(), op.owner_id.c_str());
-                    ImGui::TextDisabled("在场时长: %.1fs / 全场 %.1fs  |  全场 %s/s  在场 %s/s",
+                    ImGui::TextDisabled("在场: %.1fs / 全场 %.1fs  |  全场 %s/s  在场 %s/s",
                                         op.active_sec > 0.0 ? op.active_sec : elapsed, elapsed, fDpsBuf, aDpsBuf);
                     ImGui::Separator();
                     ImGui::Text("物理: %.0f  法术: %.0f  真伤: %.0f", st.phys_dmg, st.arts_dmg, st.true_dmg);
                     ImGui::Text("元素: %.0f  治疗: %.0f  承伤: %.0f", st.elem_dmg, st.heal, st.dmg_taken);
+                    ImGui::Text("有效: %.0f  溢出: %.0f (%.1f%%)  技能期: %.0f (%.1f%%)",
+                                st.effective_dmg, st.overkill_dmg, ovkPct, st.skill_dmg, skPct);
                     if (!op.summons.empty())
                     {
                         ImGui::Separator();
@@ -1792,44 +2467,25 @@ void DrawOverlay()
     ImGui::PopStyleVar(2);
 }
 
-void SetVisible(bool visible)
-{
-    g_visible.store(visible, std::memory_order_relaxed);
-}
-
-bool IsVisible()
-{
-    return g_visible.load(std::memory_order_relaxed);
-}
-
-void SetAutoUpload(bool enabled)
-{
-    g_autoUpload.store(enabled, std::memory_order_relaxed);
-}
-
-bool IsAutoUpload()
-{
-    return g_autoUpload.load(std::memory_order_relaxed);
-}
-
-void SetOfflineMode(bool offline)
-{
-    g_offlineMode.store(offline, std::memory_order_relaxed);
-}
-
-bool IsOfflineMode()
-{
-    return g_offlineMode.load(std::memory_order_relaxed);
-}
+void SetVisible(bool visible)       { g_visible.store(visible, std::memory_order_relaxed); }
+bool IsVisible()                    { return g_visible.load(std::memory_order_relaxed); }
+void SetAutoUpload(bool enabled)    { g_autoUpload.store(enabled, std::memory_order_relaxed); }
+bool IsAutoUpload()                 { return g_autoUpload.load(std::memory_order_relaxed); }
+void SetOfflineMode(bool offline)   { g_offlineMode.store(offline, std::memory_order_relaxed); }
+bool IsOfflineMode()                { return g_offlineMode.load(std::memory_order_relaxed); }
+bool IsInBattle()                   { return g_inBattleAtomic.load(std::memory_order_acquire); }
 
 void Shutdown()
 {
     g_stageIdReady.store(false, std::memory_order_release);
     g_il2cppReady.store(false, std::memory_order_release);
+    g_inBattleAtomic.store(false, std::memory_order_release);
     g_f6Down = false;
 
     g_clsCharacter             = nullptr;
     g_clsToken                 = nullptr;
+    g_clsEntity                = nullptr;
+    g_clsEnemy                 = nullptr;
     g_clsBattleCharData        = nullptr;
     g_clsBattleEntityData      = nullptr;
     g_miCharGetId              = nullptr;
@@ -1837,10 +2493,17 @@ void Shutdown()
     g_miCharGetIsToken         = nullptr;
     g_miCharGetData            = nullptr;
     g_miCharGetCreatedTime     = nullptr;
+    g_miCharGetIsInSkill       = nullptr;
     g_miTokGetIsEnemySide      = nullptr;
     g_miUnitFetchHost          = nullptr;
     g_miBobjGetInstUid         = nullptr;
     g_miBobjGetSide            = nullptr;
+    g_miEntGetHp               = nullptr;
+    g_miEntGetMaxHp            = nullptr;
+    g_miEntGetIsAlive          = nullptr;
+    g_miEntGetId               = nullptr;
+    g_miEnemyGetData           = nullptr;
+    g_miEnemyGetIsBoss         = nullptr;
     g_fiDataNameCn             = nullptr;
     g_fiDataNameEn             = nullptr;
     g_fiDataTokenOrHostKey     = nullptr;
@@ -1859,6 +2522,9 @@ void Shutdown()
     g_miBcGetFixedFrameCnt     = nullptr;
     g_miBcGetIsPaused          = nullptr;
     g_miBcGetIsPausedOrNotPlay = nullptr;
+    g_miBcGetUnitMgr           = nullptr;
+    g_miUmGetCharacters        = nullptr;
+    g_miUmGetEnemies           = nullptr;
     g_miBcGetStageId           = nullptr;
     g_miBcGetStageData         = nullptr;
     g_clsStageData             = nullptr;
@@ -1872,12 +2538,16 @@ void Shutdown()
     g_openIntervals.clear();
     g_closedIntervals.clear();
     g_recentSamples.clear();
+    g_timeline.clear();
+    g_enemies.clear();
     g_inBattle        = false;
     g_isPaused        = false;
     g_activeBc        = nullptr;
     g_rawGameTimeSec  = 0.0;
     g_baseGameTimeSec = 0.0;
     g_durationSec     = 0.0;
+    g_lastSampleSec   = -1.0;
+    g_lastTimelineSec = -1.0;
     g_stageId         = "unknown_stage";
     Log("[dps_meter] shutdown");
 }

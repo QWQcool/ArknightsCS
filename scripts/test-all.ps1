@@ -164,10 +164,11 @@ def wait_log_marker(marker: str, timeout: float = 5.0) -> str:
 
 wait_loaded('initial')
 wait_log_marker('gen=1 initialized OK', timeout=5.0)
+wait_log_marker('[local_bridge] listening on http://127.0.0.1:', timeout=5.0)
 dll.AkBoot_RequestReload()
 wait_loaded('after reload')
 log_text = wait_log_marker('gen=2 initialized OK', timeout=5.0)
-import re
+import re, json, urllib.request
 bad_lines = [
     ln for ln in log_text.splitlines()
     if '[err]' in ln.lower()
@@ -175,7 +176,35 @@ bad_lines = [
 ]
 assert not bad_lines, f'Unexpected error/failure lines in ak_native.log: {bad_lines}'
 assert 'AkMod_Shutdown complete (clean=1' in log_text, 'Expected clean AkMod_Shutdown during reload'
-print(f'[OK] Native smoke passed: abi={abi}, loaded=1, reload gen=2 OK, log_bytes={len(log_text)}')
+assert '[local_bridge] stopped cleanly' in log_text, 'Expected clean local_bridge stop during reload'
+
+# Verify gen=2 local_bridge HTTP endpoints & static UI serving
+wait_log_marker('[local_bridge] stopped cleanly', timeout=3.0)
+def wait_bridge_url(timeout: float = 5.0) -> str:
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        txt = wait_log_marker('gen=2 initialized OK', timeout=1.0)
+        matches = re.findall(r'\[local_bridge\] listening on (http://127\.0\.0\.1:\d+)', txt)
+        if len(matches) >= 2:
+            return matches[-1]
+        time.sleep(0.05)
+    raise AssertionError('Timed out waiting for gen=2 local_bridge port')
+
+bridge_url = wait_bridge_url()
+local_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+with local_opener.open(bridge_url + '/api/live/status', timeout=3) as r:
+    st = json.loads(r.read().decode('utf-8'))
+    assert st.get('ok') is True and st.get('ui_ready') is True, f'Unexpected bridge status: {st}'
+with local_opener.open(bridge_url + '/api/live/snapshot', timeout=3) as r:
+    snap = json.loads(r.read().decode('utf-8'))
+    assert snap.get('schema') == 1 and 'team' in snap and 'trainer' in snap, f'Unexpected snapshot: {snap}'
+with local_opener.open(bridge_url + '/', timeout=3) as r:
+    html = r.read().decode('utf-8')
+    assert 'ArknightsCS' in html, 'Expected ak-ui/index.html from local_bridge'
+req = urllib.request.Request(bridge_url + '/api/live/dps/reset', data=b'{}', method='POST')
+with local_opener.open(req, timeout=3) as r:
+    assert json.loads(r.read().decode('utf-8')).get('ok') is True
+print(f'[OK] Native smoke passed: abi={abi}, loaded=1, reload gen=2 OK, bridge={bridge_url}, log_bytes={len(log_text)}')
 "@
         if ($LASTEXITCODE -ne 0) {
             $logPath = Join-Path $smokeDir "ak_native.log"

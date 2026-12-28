@@ -415,7 +415,13 @@ def test_studio_optional_vs_required_missing(tmp_path: Path, monkeypatch):
             "name": "Entity",
             "namespace": "Torappu.Battle",
             "byval": 2004,
-            "methods": [("get_id", 0), ("get_attributes", 0)],
+            "methods": [("get_id", 0), ("get_hp", 0), ("get_maxHp", 0), ("get_attributes", 0)],
+        },
+        {
+            "name": "Enemy",
+            "namespace": "Torappu.Battle",
+            "byval": 2027,
+            "methods": [("get_data", 0), ("get_isBoss", 0)],
         },
         {
             "name": "BattleController",
