@@ -25,7 +25,7 @@ std::atomic<bool>          g_studioPollInFlight{false};
 std::atomic<bool>          g_studioEndpointMissing{false};
 std::atomic<bool>          g_levelPollInFlight{false};
 std::atomic<bool>          g_levelEndpointMissing{false};
-int                        g_tickCounter = 0;
+std::atomic<int>           g_tickCounter{0};
 
 ServerStatus                  g_status;
 Rlv2State                     g_rlv2;
@@ -258,10 +258,18 @@ void HandleTrainerResponse(const ak::json::Value &root, bool quiet)
         }
     }
 
-    if (!g_initialTrainerLogged || !quiet || rev != g_lastLoggedTrainerRev)
+    bool shouldLog = false;
     {
-        g_initialTrainerLogged = true;
-        g_lastLoggedTrainerRev = rev;
+        std::lock_guard<std::mutex> lk(g_mu);
+        if (!g_initialTrainerLogged || !quiet || rev != g_lastLoggedTrainerRev)
+        {
+            g_initialTrainerLogged = true;
+            g_lastLoggedTrainerRev = rev;
+            shouldLog = true;
+        }
+    }
+    if (shouldLog)
+    {
         Log("[gm_store] GET /api/admin/trainer/state -> HTTP 200 (rev=%d, pending=%d, acking=%d)",
             rev, pendingTotal, (int)ackIds.size());
     }
@@ -292,12 +300,12 @@ void Init()
         g_profileSlots.clear();
         g_activeModCount = 0;
         g_toast = ToastNotice{};
-        g_tickCounter = 0;
         g_initialStatusLogged = false;
         g_initialTrainerLogged = false;
         g_initialSpecialOpsLogged = false;
         g_lastLoggedTrainerRev = -1;
     }
+    g_tickCounter.store(0, std::memory_order_relaxed);
     g_statusPollInFlight.store(false);
     g_trainerPollInFlight.store(false);
     g_modsPollInFlight.store(false);
@@ -326,19 +334,19 @@ void OnWorkerTick()
 {
     if (!g_active.load()) return;
 
-    ++g_tickCounter;
+    int tick = g_tickCounter.fetch_add(1, std::memory_order_relaxed) + 1;
     // Every 2.0s (20 ticks x 100ms): poll /api/admin/trainer/state (non-blocking)
-    if (g_tickCounter % 20 == 0)
+    if (tick % 20 == 0)
     {
         SyncTrainerState(true);
     }
     // Every 10.0s (100 ticks x 100ms): refresh /api/admin/status
-    if (g_tickCounter % 100 == 0)
+    if (tick % 100 == 0)
     {
         RefreshStatusAndConfig(true);
     }
     // Every 30.0s (300 ticks x 100ms): refresh active operator mod count & studio runtime if available
-    if (g_tickCounter % 300 == 0)
+    if (tick % 300 == 0)
     {
         bool connected = false;
         {
@@ -357,9 +365,14 @@ void OnWorkerTick()
     }
 }
 
+void StopCallbacks()
+{
+    g_active.store(false, std::memory_order_release);
+}
+
 void Shutdown()
 {
-    g_active.store(false);
+    StopCallbacks();
     g_statusPollInFlight.store(false);
     g_trainerPollInFlight.store(false);
     g_modsPollInFlight.store(false);
@@ -400,17 +413,20 @@ void RefreshStatusAndConfig(bool quiet)
         if (!r.ok)
         {
             bool wasConnected = false;
+            bool shouldLog = false;
             {
                 std::lock_guard<std::mutex> lk(g_mu);
                 wasConnected = g_status.connected;
                 g_status.connected = false;
                 g_status.last_error = ExtractErrorDetail(r);
+                if (!quiet || wasConnected || !g_initialStatusLogged)
+                {
+                    g_initialStatusLogged = true;
+                    shouldLog = true;
+                }
             }
-            if (!quiet || wasConnected || !g_initialStatusLogged)
-            {
-                g_initialStatusLogged = true;
+            if (shouldLog)
                 Log("[gm_store] WARN: GET /api/admin/status failed (%s)", r.error.c_str());
-            }
             return;
         }
 
@@ -450,9 +466,17 @@ void RefreshStatusAndConfig(bool quiet)
             defPlayer = g_status.default_player;
         }
 
-        if (!g_initialStatusLogged || !quiet || firstConnect)
+        bool shouldLog = false;
         {
-            g_initialStatusLogged = true;
+            std::lock_guard<std::mutex> lk(g_mu);
+            if (!g_initialStatusLogged || !quiet || firstConnect)
+            {
+                g_initialStatusLogged = true;
+                shouldLog = true;
+            }
+        }
+        if (shouldLog)
+        {
             Log("[gm_store] GET /api/admin/status -> HTTP %d (players=%d, default=%s)",
                 r.status_code, playerCount, defPlayer.empty() ? "-" : defPlayer.c_str());
         }
@@ -895,11 +919,17 @@ void RefreshSpecialOps(bool quiet)
         if (!g_active.load()) return;
         if (!r.ok)
         {
-            if (!quiet || !g_initialSpecialOpsLogged)
+            bool shouldLog = false;
             {
-                g_initialSpecialOpsLogged = true;
-                Log("[gm_store] WARN: GET /api/admin/special-ops failed (%s)", r.error.c_str());
+                std::lock_guard<std::mutex> lk(g_mu);
+                if (!quiet || !g_initialSpecialOpsLogged)
+                {
+                    g_initialSpecialOpsLogged = true;
+                    shouldLog = true;
+                }
             }
+            if (shouldLog)
+                Log("[gm_store] WARN: GET /api/admin/special-ops failed (%s)", r.error.c_str());
             return;
         }
         ak::json::Value v;
@@ -928,15 +958,18 @@ void RefreshSpecialOps(bool quiet)
             }
         }
         int total = (int)list.size();
+        bool shouldLog = false;
         {
             std::lock_guard<std::mutex> lk(g_mu);
             g_specialOps = std::move(list);
+            if (!g_initialSpecialOpsLogged || !quiet)
+            {
+                g_initialSpecialOpsLogged = true;
+                shouldLog = true;
+            }
         }
-        if (!g_initialSpecialOpsLogged || !quiet)
-        {
-            g_initialSpecialOpsLogged = true;
+        if (shouldLog)
             Log("[gm_store] GET /api/admin/special-ops -> HTTP %d (total=%d)", r.status_code, total);
-        }
     });
 }
 
@@ -1407,11 +1440,17 @@ void SyncTrainerState(bool quiet)
         if (!g_active.load()) return;
         if (!r.ok)
         {
-            if (!quiet || !g_initialTrainerLogged)
+            bool shouldLog = false;
             {
-                g_initialTrainerLogged = true;
-                Log("[gm_store] WARN: GET /api/admin/trainer/state failed (%s)", r.error.c_str());
+                std::lock_guard<std::mutex> lk(g_mu);
+                if (!quiet || !g_initialTrainerLogged)
+                {
+                    g_initialTrainerLogged = true;
+                    shouldLog = true;
+                }
             }
+            if (shouldLog)
+                Log("[gm_store] WARN: GET /api/admin/trainer/state failed (%s)", r.error.c_str());
             return;
         }
         ak::json::Value v;

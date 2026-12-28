@@ -211,6 +211,7 @@ def validate_story_pack(data: dict[str, Any]) -> dict[str, Any]:
             if not label:
                 raise ValueError(f"Choice {choice_id!r} in scene {scene_id!r} requires a label")
             desc = str(c_raw.get("desc") or c_raw.get("description") or "").strip()
+            hint = str(c_raw.get("hint") or "").strip()
             next_sid = str(c_raw.get("next_scene_id") or "").strip() or None
             cond = _normalize_cond(c_raw.get("cond"), scene_id, choice_id)
 
@@ -221,16 +222,16 @@ def validate_story_pack(data: dict[str, Any]) -> dict[str, Any]:
                 _normalize_effect(e, scene_id, choice_id) for e in effects_raw
             ]
 
-            norm_choices.append(
-                {
-                    "choice_id": choice_id,
-                    "label": label,
-                    "desc": desc,
-                    "next_scene_id": next_sid,
-                    "cond": cond,
-                    "effects": norm_effects,
-                }
-            )
+            choice_entry: dict[str, Any] = {
+                "choice_id": choice_id,
+                "label": label,
+                "desc": desc,
+                "hint": hint,
+                "next_scene_id": next_sid,
+                "cond": cond,
+                "effects": norm_effects,
+            }
+            norm_choices.append(choice_entry)
 
         scene_entry: dict[str, Any] = {
             "scene_id": scene_id,
@@ -727,6 +728,7 @@ def _render_story_overrides(
         for cid_carrier, ch in zip(carrier_cids, scene.get("choices") or []):
             r_label = render_story_template(ch.get("label", ""), ctx)
             r_desc = render_story_template(ch.get("desc", ""), ctx)
+            r_hint = render_story_template(ch.get("hint", ""), ctx)
             choice_overrides[cid_carrier] = {"title": r_label, "description": r_desc}
             rendered_choices.append(
                 {
@@ -734,6 +736,7 @@ def _render_story_overrides(
                     "carrier_choice_id": cid_carrier,
                     "label": r_label,
                     "desc": r_desc,
+                    "hint": r_hint,
                     "cond": ch.get("cond") or {},
                     "state": _eval_choice_cond(ch.get("cond") or {}, ctx, use_flags),
                     "effects": ch.get("effects") or [],
@@ -864,34 +867,66 @@ def _build_bound_pending_scene(
     return pending_obj, carrier_sid, choice_map, scene_overrides, choice_overrides
 
 
-def _pending_has_scene(player: Any) -> tuple[bool, str | None]:
+def _pending_has_scene(player: Any) -> tuple[bool, str | None, str]:
     raw_pending = _mget(player, "pending")
     pending_plain = raw_pending.copy() if hasattr(raw_pending, "copy") else (raw_pending or [])
     if not isinstance(pending_plain, list):
-        return False, None
+        return False, None, ""
     for p_obj in pending_plain:
         if isinstance(p_obj, dict) and p_obj.get("type") == "SCENE":
-            return True, str(p_obj.get("index") or "e_31")
-    return False, None
+            scene_obj = _copy_mapping(_mget(_mget(p_obj, "content"), "scene"))
+            scene_id = str(scene_obj.get("id") or "")
+            return True, str(p_obj.get("index") or "e_31"), scene_id
+    return False, None, ""
 
 
-def _is_cursor_encounter_node(cur: Any) -> bool:
+def _get_cursor_node_type(cur: Any) -> int | None:
     try:
         player = _mget(cur, "player")
         cursor = _mget(player, "cursor")
         zone_idx = _mget(cursor, "zone")
         pos = _copy_mapping(_mget(cursor, "position"))
         if zone_idx is None or "x" not in pos or "y" not in pos:
-            return False
+            return None
         x, y = int(pos["x"]), int(pos["y"])
         nid = f"{y}" if x == 0 else f"{x}0{y}"
         zones = _copy_mapping(_mget(_mget(cur, "map"), "zones"))
         zone_obj = _copy_mapping(zones.get(str(zone_idx)))
         nodes = _copy_mapping(zone_obj.get("nodes"))
         node_obj = _copy_mapping(nodes.get(nid))
-        return int(node_obj.get("type") or 0) == 32
+        if not node_obj or node_obj.get("type") is None:
+            return None
+        return int(node_obj["type"])
     except Exception:
-        return False
+        return None
+
+
+def _is_cursor_encounter_node(cur: Any) -> bool:
+    return _get_cursor_node_type(cur) == 32
+
+
+def _preview_effects_state(
+    ctx: dict[str, Any],
+    flags: dict[str, Any],
+    effects: list[dict[str, Any]],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    sim_ctx = dict(ctx)
+    sim_flags = dict(flags)
+    for eff in effects or []:
+        eff_type = eff.get("type")
+        if eff_type == "add_gold":
+            sim_ctx["gold"] = max(0, int(sim_ctx.get("gold", 0) or 0) + int(eff.get("value") or 0))
+        elif eff_type == "add_hope":
+            sim_ctx["hope"] = max(0, int(sim_ctx.get("hope", 0) or 0) + int(eff.get("value") or 0))
+        elif eff_type == "add_hp":
+            sim_ctx["hp"] = max(1, int(sim_ctx.get("hp", 0) or 0) + int(eff.get("value") or 0))
+        elif eff_type == "add_shield":
+            sim_ctx["shield"] = max(0, int(sim_ctx.get("shield", 0) or 0) + int(eff.get("value") or 0))
+        elif eff_type == "set_flag":
+            flag_name = str(eff.get("flag") or "").strip()
+            if flag_name:
+                sim_flags[flag_name] = eff.get("value", True)
+    return sim_ctx, sim_flags
 
 
 def _inject_special_op_into_rlv2(player_data: Any, char_id: str) -> str | None:
@@ -980,9 +1015,18 @@ def on_rlv2_move_to_story(player_data: Any) -> bool:
         return False
 
     player = cur["player"]
-    has_scene, existing_idx = _pending_has_scene(player)
-    if not has_scene and not _is_cursor_encounter_node(cur):
-        return False
+    has_scene, existing_idx, existing_scene_id = _pending_has_scene(player)
+    node_type = _get_cursor_node_type(cur)
+    if node_type is not None:
+        # Only hijack ENCOUNTER (32); explicitly skip REST (16), WISH (512), SACRIFICE (1024), FINAL/BOSS (4), etc.
+        if node_type != 32:
+            return False
+    else:
+        if not has_scene:
+            return False
+        sid_low = existing_scene_id.lower()
+        if any(tok in sid_low for tok in ("final", "_fin", "rest_", "wish_", "sacrifice_")):
+            return False
 
     flags: dict[str, Any] = {}
     ctx = _build_template_ctx(player_data=player_data, theme=story.get("theme", "rogue_5"))
@@ -998,13 +1042,17 @@ def on_rlv2_move_to_story(player_data: Any) -> bool:
 
     player["pending"] = [pending_obj]
     player["state"] = "PENDING"
-    cur["game"]["_studio_story_ctx"] = {
-        "story_id": story["id"],
-        "scene_id": entry_scene["scene_id"],
-        "carrier_scene_id": carrier_sid,
-        "choice_map": choice_map,
-        "flags": flags,
-    }
+    replace_overlay_dict(
+        cur["game"],
+        "_studio_story_ctx",
+        {
+            "story_id": story["id"],
+            "scene_id": entry_scene["scene_id"],
+            "carrier_scene_id": carrier_sid,
+            "choice_map": choice_map,
+            "flags": flags,
+        },
+    )
 
     state["runtime_scene_overrides"] = {
         **state.get("runtime_scene_overrides", {}),
@@ -1058,33 +1106,46 @@ def on_rlv2_select_choice_story(
 
     flags = dict(story_ctx.get("flags") or {})
     theme_id = _safe_theme_id(player_data, story.get("theme"))
-    _apply_story_effects(player_data, chosen.get("effects") or [], flags, theme_id)
+    ctx_before = _build_template_ctx(player_data=player_data, theme=story.get("theme", theme_id))
+    if not _eval_choice_cond(chosen.get("cond") or {}, ctx_before, flags):
+        return True
 
-    player = cur["player"]
+    effects = chosen.get("effects") or []
     next_scene_id = str(chosen.get("next_scene_id") or "").strip()
+    next_payload: tuple[dict[str, Any], str, dict[str, str], dict[str, dict[str, str]], dict[str, dict[str, str]]] | None = None
     if next_scene_id:
         next_idx, next_scene = _get_scene_by_id(story, next_scene_id)
         if next_scene.get("scene_id") == next_scene_id:
-            ctx = _build_template_ctx(player_data=player_data, theme=story.get("theme", theme_id))
-            pending_obj, carrier_sid, next_choice_map, s_ov, c_ov = (
-                _build_bound_pending_scene(
-                    story,
-                    next_idx,
-                    next_scene,
-                    ctx,
-                    flags,
-                    pending_index="e_32",
-                )
+            sim_ctx, sim_flags = _preview_effects_state(ctx_before, flags, effects)
+            next_payload = _build_bound_pending_scene(
+                story,
+                next_idx,
+                next_scene,
+                sim_ctx,
+                sim_flags,
+                pending_index="e_32",
             )
+
+    _apply_story_effects(player_data, effects, flags, theme_id)
+
+    # Effects already mutated player_data: never return False from here onward.
+    player = cur["player"]
+    if next_payload is not None:
+        try:
+            pending_obj, carrier_sid, next_choice_map, s_ov, c_ov = next_payload
             player["pending"] = [pending_obj]
             player["state"] = "PENDING"
-            game["_studio_story_ctx"] = {
-                "story_id": story["id"],
-                "scene_id": next_scene_id,
-                "carrier_scene_id": carrier_sid,
-                "choice_map": next_choice_map,
-                "flags": flags,
-            }
+            replace_overlay_dict(
+                game,
+                "_studio_story_ctx",
+                {
+                    "story_id": story["id"],
+                    "scene_id": next_scene_id,
+                    "carrier_scene_id": carrier_sid,
+                    "choice_map": next_choice_map,
+                    "flags": flags,
+                },
+            )
             state = get_story_state()
             state["runtime_scene_overrides"] = {
                 **state.get("runtime_scene_overrides", {}),
@@ -1096,18 +1157,23 @@ def on_rlv2_select_choice_story(
             }
             state["revision"] += 1
             _save_story_state(state)
-            return True
+        except Exception:
+            pass
+        return True
 
     # Terminal choice: clear pending & story context, advance node
-    player["pending"] = []
-    player["state"] = "WAIT_MOVE"
     try:
-        if "_studio_story_ctx" in game:
-            del game["_studio_story_ctx"]
-    except Exception:
-        game["_studio_story_ctx"] = null
+        player["pending"] = []
+        player["state"] = "WAIT_MOVE"
+        try:
+            if "_studio_story_ctx" in game:
+                del game["_studio_story_ctx"]
+        except Exception:
+            game["_studio_story_ctx"] = null
 
-    cursor_pos = _mget(_mget(player, "cursor"), "position")
-    if cursor_pos is not None and rlv2_manager is not None and hasattr(rlv2_manager, "leave_node"):
-        rlv2_manager.leave_node()
+        cursor_pos = _mget(_mget(player, "cursor"), "position")
+        if cursor_pos is not None and rlv2_manager is not None and hasattr(rlv2_manager, "leave_node"):
+            rlv2_manager.leave_node()
+    except Exception:
+        pass
     return True

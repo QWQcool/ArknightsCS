@@ -20,8 +20,9 @@ namespace ak::level_injector {
 
 namespace {
 
-// ECMA-335 MethodAttributes.Static
+// ECMA-335 MethodAttributes.Static / FieldAttributes.Static
 constexpr uint32_t kMethodAttributeStatic = 0x0010u;
+constexpr uint32_t kFieldAttributeStatic  = 0x0010u;
 
 // Static x64 IL2CPP ABI has NO `self` pointer: (Il2CppString *levelId, const MethodInfo *method)
 using LoadLevelFn = Il2CppObject *(*)(Il2CppString *levelId, const MethodInfo *method);
@@ -30,6 +31,12 @@ enum class ParseParamKind {
     None,
     String,
     TextAsset,
+};
+
+struct DetourScope {
+    std::atomic<int> &cnt;
+    explicit DetourScope(std::atomic<int> &c) : cnt(c) { cnt.fetch_add(1, std::memory_order_acq_rel); }
+    ~DetourScope() { cnt.fetch_sub(1, std::memory_order_acq_rel); }
 };
 
 struct ReentrancyGuard {
@@ -57,21 +64,24 @@ std::atomic<bool>     g_il2cppReady{false};
 std::atomic<bool>     g_hooksInstalled{false};
 std::atomic<uint64_t> g_injectHits{0};
 std::atomic<uint64_t> g_injectErrors{0};
+std::atomic<int>      g_inFlightDetours{0};
 
 // Reflected IL2CPP handles (zero hardcoded struct offsets)
-Il2CppClass    *g_clsLevelData         = nullptr;
-Il2CppClass    *g_clsTextAsset         = nullptr;
-MethodInfo     *g_miParseLevelData     = nullptr;
-MethodInfo     *g_miTextAssetCtor      = nullptr;
-MethodInfo     *g_miJsonDeserialize    = nullptr;
-ParseParamKind  g_parseParamKind       = ParseParamKind::None;
-Il2CppObject   *g_typeObjLevelData     = nullptr;
-uint32_t        g_typeObjGcHandle      = 0;
-bool            g_typeObjGcHandleValid = false;
+std::mutex             g_gcHandleMu;
+Il2CppClass           *g_clsLevelData         = nullptr;
+Il2CppClass           *g_clsTextAsset         = nullptr;
+MethodInfo            *g_miParseLevelData     = nullptr;
+MethodInfo            *g_miTextAssetCtor      = nullptr;
+MethodInfo            *g_miJsonDeserialize    = nullptr;
+MethodInfo            *g_miLevelDataGetMapData = nullptr;
+FieldInfo             *g_fiLevelDataMapData   = nullptr;
+ParseParamKind         g_parseParamKind       = ParseParamKind::None;
+std::atomic<uint32_t>  g_typeObjGcHandle{0};
+std::atomic<bool>      g_typeObjGcHandleValid{false};
 
 // Detour trampoline and target address (for clean removal in Shutdown)
-LoadLevelFn g_origLoadLevel = nullptr;
-void       *g_hookTarget    = nullptr;
+std::atomic<LoadLevelFn> g_origLoadLevel{nullptr};
+void                    *g_hookTarget = nullptr;
 
 std::string NormalizeLevelKey(const std::string &raw)
 {
@@ -365,16 +375,122 @@ bool IsLevelDataObject(Il2CppObject *obj, std::string *actualNameOut)
     return match;
 }
 
+void ResolveLevelDataMapDataAccessor(Il2CppClass *levelDataCls,
+                                     MethodInfo *&outGetter,
+                                     FieldInfo *&outField)
+{
+    outGetter = nullptr;
+    outField = nullptr;
+    if (!levelDataCls) return;
+    Il2CppApi &api = ir::Api();
+    Il2CppClass *cur = levelDataCls;
+    for (int depth = 0; cur && depth < 8; ++depth)
+    {
+        if (api.il2cpp_class_get_property_from_name && api.il2cpp_property_get_get_method)
+        {
+            if (PropertyInfo *prop = api.il2cpp_class_get_property_from_name(cur, "mapData"))
+            {
+                MethodInfo *gm = api.il2cpp_property_get_get_method(prop);
+                if (gm && !IsMethodStatic(gm) &&
+                    (!api.il2cpp_method_get_param_count || api.il2cpp_method_get_param_count(gm) == 0u) &&
+                    ((MethodInfoHeader *)gm)->methodPointer != nullptr)
+                {
+                    outGetter = gm;
+                    return;
+                }
+            }
+        }
+        if (MethodInfo *gm = api.il2cpp_class_get_method_from_name
+                ? api.il2cpp_class_get_method_from_name(cur, "get_mapData", 0)
+                : nullptr)
+        {
+            if (!IsMethodStatic(gm) &&
+                (!api.il2cpp_method_is_generic || !api.il2cpp_method_is_generic(gm)) &&
+                ((MethodInfoHeader *)gm)->methodPointer != nullptr)
+            {
+                outGetter = gm;
+                return;
+            }
+        }
+        if (api.il2cpp_class_get_field_from_name)
+        {
+            if (FieldInfo *fi = api.il2cpp_class_get_field_from_name(cur, "mapData"))
+            {
+                bool isStatic = api.il2cpp_field_get_flags &&
+                                ((api.il2cpp_field_get_flags(fi) & kFieldAttributeStatic) != 0);
+                if (!isStatic)
+                {
+                    outField = fi;
+                    return;
+                }
+            }
+        }
+        if (!api.il2cpp_class_get_parent)
+            break;
+        cur = api.il2cpp_class_get_parent(cur);
+    }
+}
+
+bool HasNonNullMapData(Il2CppObject *levelDataObj, std::string &errOut)
+{
+    if (!levelDataObj)
+    {
+        errOut = "LevelData object is null";
+        return false;
+    }
+
+    MethodInfo *miGet = g_miLevelDataGetMapData;
+    FieldInfo *fi = g_fiLevelDataMapData;
+    if (!miGet && !fi)
+    {
+        Il2CppApi &api = ir::Api();
+        if (api.il2cpp_object_get_class)
+            ResolveLevelDataMapDataAccessor(api.il2cpp_object_get_class(levelDataObj), miGet, fi);
+    }
+
+    if (miGet)
+    {
+        std::string invokeErr;
+        Il2CppObject *mapData = InvokeChecked(miGet, levelDataObj, nullptr, &invokeErr);
+        if (!mapData)
+        {
+            errOut = invokeErr.empty()
+                ? "deserialized LevelData.mapData getter returned null"
+                : ("LevelData.mapData getter threw: " + invokeErr);
+            return false;
+        }
+        return true;
+    }
+    if (fi)
+    {
+        Il2CppObject *mapData = ir::ReadFieldObject(levelDataObj, fi);
+        if (!mapData)
+        {
+            errOut = "deserialized LevelData.mapData field is null";
+            return false;
+        }
+        return true;
+    }
+
+    errOut = "Torappu.LevelData.mapData field/property not found";
+    return false;
+}
+
 Il2CppObject *GetLevelDataTypeObject()
 {
     Il2CppApi &api = ir::Api();
-    if (g_typeObjGcHandleValid && api.il2cpp_gchandle_get_target)
     {
-        if (Il2CppObject *pinned = api.il2cpp_gchandle_get_target(g_typeObjGcHandle))
-            return pinned;
+        std::lock_guard<std::mutex> lk(g_gcHandleMu);
+        if (g_typeObjGcHandleValid.load(std::memory_order_acquire) && api.il2cpp_gchandle_get_target)
+        {
+            uint32_t handle = g_typeObjGcHandle.load(std::memory_order_acquire);
+            if (handle != 0)
+            {
+                if (Il2CppObject *pinned = api.il2cpp_gchandle_get_target(handle))
+                    return pinned;
+            }
+        }
     }
-    if (g_typeObjGcHandleValid && g_typeObjLevelData)
-        return g_typeObjLevelData;
     if (g_clsLevelData && api.il2cpp_class_get_type && api.il2cpp_type_get_object)
     {
         if (Il2CppType *t = api.il2cpp_class_get_type(g_clsLevelData))
@@ -512,8 +628,9 @@ Il2CppObject *DeserializeLevelJson(const std::string &levelJson,
 
 Il2CppObject *DetourLoadLevel(Il2CppString *levelIdStr, const MethodInfo *method)
 {
+    DetourScope scope(g_inFlightDetours);
     thread_local bool t_inDetour = false;
-    LoadLevelFn orig = g_origLoadLevel;
+    LoadLevelFn orig = g_origLoadLevel.load(std::memory_order_acquire);
     if (t_inDetour || !g_hasBindings.load(std::memory_order_acquire) || !levelIdStr)
         return orig ? orig(levelIdStr, method) : nullptr;
 
@@ -528,7 +645,7 @@ Il2CppObject *DetourLoadLevel(Il2CppString *levelIdStr, const MethodInfo *method
     const char *usedMode = nullptr;
     std::string errMsg;
     Il2CppObject *injected = DeserializeLevelJson(binding->level_json, usedMode, errMsg);
-    if (injected)
+    if (injected && HasNonNullMapData(injected, errMsg))
     {
         g_injectHits.fetch_add(1, std::memory_order_relaxed);
         {
@@ -643,6 +760,8 @@ void OnIl2CppReady()
     g_clsTextAsset             = ir::FindClass("UnityEngine.TextAsset");
     Il2CppClass *clsJsonConv   = ir::FindClass("Newtonsoft.Json.JsonConvert");
 
+    ResolveLevelDataMapDataAccessor(g_clsLevelData, g_miLevelDataGetMapData, g_fiLevelDataMapData);
+
     // Verify LevelUtils::LoadLevel(string) exists and is static
     bool loadSawNonStatic = false;
     MethodInfo *miLoadLevel = FindStaticMethod1(clsLevelUtils, "LoadLevel", "System", "String", &loadSawNonStatic);
@@ -680,11 +799,15 @@ void OnIl2CppReady()
             {
                 if (Il2CppObject *typeObj = api.il2cpp_type_get_object(t))
                 {
-                    g_typeObjLevelData = typeObj;
                     if (api.il2cpp_gchandle_new)
                     {
-                        g_typeObjGcHandle      = api.il2cpp_gchandle_new(typeObj, true);
-                        g_typeObjGcHandleValid = true;
+                        uint32_t handle = api.il2cpp_gchandle_new(typeObj, true);
+                        if (handle != 0)
+                        {
+                            std::lock_guard<std::mutex> lk(g_gcHandleMu);
+                            g_typeObjGcHandle.store(handle, std::memory_order_release);
+                            g_typeObjGcHandleValid.store(true, std::memory_order_release);
+                        }
                     }
                 }
             }
@@ -739,9 +862,9 @@ void OnIl2CppReady()
         void *tramp = ih::Detour(addr, (void *)DetourLoadLevel);
         if (tramp)
         {
-            g_origLoadLevel = (LoadLevelFn)tramp;
-            g_hookTarget    = addr;
-            active          = 1;
+            g_origLoadLevel.store((LoadLevelFn)tramp, std::memory_order_release);
+            g_hookTarget = addr;
+            active       = 1;
         }
         else
         {
@@ -758,10 +881,12 @@ void OnIl2CppReady()
     }
     g_il2cppReady.store(ready, std::memory_order_release);
 
-    Log("[level_injector] IL2CPP ready=%d hooks=%d/%d mode=%s levelData=%s typePin=%s stringNew=%s",
+    const char *mapDataMode = g_miLevelDataGetMapData ? "prop" : (g_fiLevelDataMapData ? "field" : "miss");
+    Log("[level_injector] IL2CPP ready=%d hooks=%d/%d mode=%s levelData=%s mapData=%s typePin=%s stringNew=%s",
         ready ? 1 : 0, active, total, mode.c_str(),
         g_clsLevelData ? "ok" : "miss",
-        g_typeObjGcHandleValid ? "pinned" : "dynamic",
+        mapDataMode,
+        g_typeObjGcHandleValid.load(std::memory_order_acquire) ? "pinned" : "dynamic",
         canAllocStr ? "ok" : "miss");
 }
 
@@ -784,6 +909,45 @@ LevelInjectorSummary GetSummary()
     return s;
 }
 
+void FlushGCHandles()
+{
+    if (!g_typeObjGcHandleValid.load(std::memory_order_acquire))
+        return;
+    if (!ir::Ready() || ir::Domain() == nullptr)
+        return;
+    Il2CppApi &api = ir::Api();
+    if (!api.il2cpp_gchandle_free)
+        return;
+
+    std::lock_guard<std::mutex> lk(g_gcHandleMu);
+    if (!g_typeObjGcHandleValid.exchange(false, std::memory_order_acq_rel))
+        return;
+    uint32_t handle = g_typeObjGcHandle.exchange(0, std::memory_order_acq_rel);
+    if (handle == 0)
+        return;
+
+    bool attachedTemporarily = false;
+    Il2CppThread *th = nullptr;
+    if (api.il2cpp_thread_current && !api.il2cpp_thread_current())
+    {
+        if (api.il2cpp_thread_attach)
+        {
+            th = api.il2cpp_thread_attach(ir::Domain());
+            attachedTemporarily = (th != nullptr);
+        }
+    }
+
+    api.il2cpp_gchandle_free(handle);
+
+    if (attachedTemporarily && th && api.il2cpp_thread_detach)
+        api.il2cpp_thread_detach(th);
+}
+
+int InFlightCount()
+{
+    return g_inFlightDetours.load(std::memory_order_acquire);
+}
+
 void Shutdown()
 {
     g_hasBindings.store(false, std::memory_order_release);
@@ -796,21 +960,18 @@ void Shutdown()
         ih::RemoveDetour(g_hookTarget);
         g_hookTarget = nullptr;
     }
-    g_origLoadLevel = nullptr;
+    g_origLoadLevel.store(nullptr, std::memory_order_release);
 
-    Il2CppApi &api = ir::Api();
-    if (g_typeObjGcHandleValid && ir::Ready() && api.il2cpp_gchandle_free)
-        api.il2cpp_gchandle_free(g_typeObjGcHandle);
-    g_typeObjGcHandleValid = false;
-    g_typeObjGcHandle      = 0;
-    g_typeObjLevelData     = nullptr;
+    FlushGCHandles();
 
-    g_clsLevelData      = nullptr;
-    g_clsTextAsset      = nullptr;
-    g_miParseLevelData  = nullptr;
-    g_miTextAssetCtor   = nullptr;
-    g_miJsonDeserialize = nullptr;
-    g_parseParamKind    = ParseParamKind::None;
+    g_clsLevelData          = nullptr;
+    g_clsTextAsset          = nullptr;
+    g_miParseLevelData      = nullptr;
+    g_miTextAssetCtor       = nullptr;
+    g_miJsonDeserialize     = nullptr;
+    g_miLevelDataGetMapData = nullptr;
+    g_fiLevelDataMapData    = nullptr;
+    g_parseParamKind        = ParseParamKind::None;
 
     g_injectHits.store(0, std::memory_order_relaxed);
     g_injectErrors.store(0, std::memory_order_relaxed);

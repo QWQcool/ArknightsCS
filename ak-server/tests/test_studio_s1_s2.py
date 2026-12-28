@@ -607,6 +607,7 @@ def test_hooks_tech_tree_rules_and_endless_mode(isolated_studio_dirs, studio_cli
     assert cur["player"]["property"]["shield"] == 1
 
     # Re-mark win before finishBattleReward to test Endless Mode spawning zone 1003
+    cur["player"]["pending"] = []
     sr_mod.on_rlv2_battle_finish(pd, is_win=True)
     gold_pre_reward = cur["player"]["property"]["gold"]
     sr_mod.on_rlv2_finish_battle_reward(pd, None)

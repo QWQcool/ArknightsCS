@@ -20,7 +20,15 @@ namespace ak::story_injector {
 
 namespace {
 
+constexpr uint32_t kFieldAttrStatic = 0x0010u;
+
 using GetStringFn = Il2CppString *(*)(Il2CppObject *self, const MethodInfo *method);
+
+struct DetourScope {
+    std::atomic<int> &cnt;
+    explicit DetourScope(std::atomic<int> &c) : cnt(c) { cnt.fetch_add(1, std::memory_order_acq_rel); }
+    ~DetourScope() { cnt.fetch_sub(1, std::memory_order_acq_rel); }
+};
 
 std::mutex                                      g_mu;
 std::unordered_map<std::string, SceneOverride>  g_sceneOverrides;
@@ -41,19 +49,20 @@ std::atomic<bool>     g_il2cppReady{false};
 std::atomic<bool>     g_hooksInstalled{false};
 std::atomic<uint64_t> g_sceneHits{0};
 std::atomic<uint64_t> g_choiceHits{0};
+std::atomic<int>      g_inFlightDetours{0};
 
 // Reflected IL2CPP handles (zero hardcoded offsets)
-MethodInfo             *g_miSceneGetId         = nullptr;
-MethodInfo             *g_miModelGetChoiceData = nullptr;
-Il2CppClass            *g_clsChoiceData        = nullptr;
-std::atomic<FieldInfo *> g_fiChoiceDataId{nullptr};
+MethodInfo                  *g_miSceneGetId         = nullptr;
+MethodInfo                  *g_miModelGetChoiceData = nullptr;
+std::atomic<Il2CppClass *>   g_clsChoiceData{nullptr};
+std::atomic<FieldInfo *>     g_fiChoiceDataId{nullptr};
 
 // Detour trampolines and target addresses (for clean removal in Shutdown)
-GetStringFn g_origSceneGetTitle    = nullptr;
-GetStringFn g_origSceneGetContent  = nullptr;
-GetStringFn g_origChoiceGetTitle   = nullptr;
-GetStringFn g_origChoiceGetContent = nullptr;
-GetStringFn g_origChoiceGetHint    = nullptr;
+std::atomic<GetStringFn> g_origSceneGetTitle{nullptr};
+std::atomic<GetStringFn> g_origSceneGetContent{nullptr};
+std::atomic<GetStringFn> g_origChoiceGetTitle{nullptr};
+std::atomic<GetStringFn> g_origChoiceGetContent{nullptr};
+std::atomic<GetStringFn> g_origChoiceGetHint{nullptr};
 
 void *g_hookTargets[5] = {};
 
@@ -127,6 +136,28 @@ MethodInfo *FindConcreteMethod(Il2CppClass *klass, const char *name, int argc)
     return nullptr;
 }
 
+bool IsInstanceOf(Il2CppObject *obj, Il2CppClass *baseCls)
+{
+    if (!obj || !baseCls) return false;
+    Il2CppApi &api = ir::Api();
+    if (!api.il2cpp_object_get_class || !api.il2cpp_class_is_assignable_from)
+        return false;
+    Il2CppClass *objCls = api.il2cpp_object_get_class(obj);
+    return objCls && api.il2cpp_class_is_assignable_from(baseCls, objCls);
+}
+
+bool IsInstanceStringField(FieldInfo *fi)
+{
+    if (!fi) return false;
+    Il2CppApi &api = ir::Api();
+    if (!api.il2cpp_field_get_flags || !api.il2cpp_field_get_type || !api.il2cpp_type_get_type)
+        return false;
+    if ((api.il2cpp_field_get_flags(fi) & kFieldAttrStatic) != 0)
+        return false;
+    Il2CppType *ft = api.il2cpp_field_get_type(fi);
+    return ft && api.il2cpp_type_get_type(ft) == IL2CPP_TYPE_STRING;
+}
+
 FieldInfo *FindIdFieldWithHierarchy(Il2CppClass *klass)
 {
     Il2CppApi &api = ir::Api();
@@ -136,7 +167,7 @@ FieldInfo *FindIdFieldWithHierarchy(Il2CppClass *klass)
     for (int depth = 0; cur && depth < 8; ++depth)
     {
         if (FieldInfo *fi = api.il2cpp_class_get_field_from_name(cur, "id"))
-            return fi;
+            return IsInstanceStringField(fi) ? fi : nullptr;
         if (!api.il2cpp_class_get_parent)
             break;
         cur = api.il2cpp_class_get_parent(cur);
@@ -151,13 +182,19 @@ std::string ReadChoiceDataId(Il2CppObject *choiceData)
     if (!api.il2cpp_field_get_value)
         return {};
 
-    FieldInfo *fi = g_fiChoiceDataId.load(std::memory_order_acquire);
-    if (!fi && api.il2cpp_object_get_class)
+    FieldInfo *fi = nullptr;
+    FieldInfo *cached = g_fiChoiceDataId.load(std::memory_order_acquire);
+    Il2CppClass *baseCls = g_clsChoiceData.load(std::memory_order_acquire);
+    if (cached && baseCls && IsInstanceOf(choiceData, baseCls))
+    {
+        fi = cached;
+    }
+    else if (api.il2cpp_object_get_class)
     {
         Il2CppClass *objCls = api.il2cpp_object_get_class(choiceData);
         fi = FindIdFieldWithHierarchy(objCls);
     }
-    if (!fi)
+    if (!fi || !IsInstanceStringField(fi))
         return {};
 
     Il2CppString *idStr = nullptr;
@@ -200,6 +237,7 @@ std::string LookupChoiceReplacement(Il2CppObject *self, int fieldKind)
 
 Il2CppString *DetourSceneGetTitle(Il2CppObject *self, const MethodInfo *method)
 {
+    DetourScope scope(g_inFlightDetours);
     std::string rep = LookupSceneReplacement(self, true);
     if (!rep.empty())
     {
@@ -209,11 +247,13 @@ Il2CppString *DetourSceneGetTitle(Il2CppObject *self, const MethodInfo *method)
             return s;
         }
     }
-    return g_origSceneGetTitle ? g_origSceneGetTitle(self, method) : nullptr;
+    GetStringFn orig = g_origSceneGetTitle.load(std::memory_order_acquire);
+    return orig ? orig(self, method) : nullptr;
 }
 
 Il2CppString *DetourSceneGetContent(Il2CppObject *self, const MethodInfo *method)
 {
+    DetourScope scope(g_inFlightDetours);
     std::string rep = LookupSceneReplacement(self, false);
     if (!rep.empty())
     {
@@ -223,11 +263,13 @@ Il2CppString *DetourSceneGetContent(Il2CppObject *self, const MethodInfo *method
             return s;
         }
     }
-    return g_origSceneGetContent ? g_origSceneGetContent(self, method) : nullptr;
+    GetStringFn orig = g_origSceneGetContent.load(std::memory_order_acquire);
+    return orig ? orig(self, method) : nullptr;
 }
 
 Il2CppString *DetourChoiceGetTitle(Il2CppObject *self, const MethodInfo *method)
 {
+    DetourScope scope(g_inFlightDetours);
     std::string rep = LookupChoiceReplacement(self, 0);
     if (!rep.empty())
     {
@@ -237,11 +279,13 @@ Il2CppString *DetourChoiceGetTitle(Il2CppObject *self, const MethodInfo *method)
             return s;
         }
     }
-    return g_origChoiceGetTitle ? g_origChoiceGetTitle(self, method) : nullptr;
+    GetStringFn orig = g_origChoiceGetTitle.load(std::memory_order_acquire);
+    return orig ? orig(self, method) : nullptr;
 }
 
 Il2CppString *DetourChoiceGetContent(Il2CppObject *self, const MethodInfo *method)
 {
+    DetourScope scope(g_inFlightDetours);
     std::string rep = LookupChoiceReplacement(self, 1);
     if (!rep.empty())
     {
@@ -251,11 +295,13 @@ Il2CppString *DetourChoiceGetContent(Il2CppObject *self, const MethodInfo *metho
             return s;
         }
     }
-    return g_origChoiceGetContent ? g_origChoiceGetContent(self, method) : nullptr;
+    GetStringFn orig = g_origChoiceGetContent.load(std::memory_order_acquire);
+    return orig ? orig(self, method) : nullptr;
 }
 
 Il2CppString *DetourChoiceGetHint(Il2CppObject *self, const MethodInfo *method)
 {
+    DetourScope scope(g_inFlightDetours);
     std::string rep = LookupChoiceReplacement(self, 2);
     if (!rep.empty())
     {
@@ -265,12 +311,13 @@ Il2CppString *DetourChoiceGetHint(Il2CppObject *self, const MethodInfo *method)
             return s;
         }
     }
-    return g_origChoiceGetHint ? g_origChoiceGetHint(self, method) : nullptr;
+    GetStringFn orig = g_origChoiceGetHint.load(std::memory_order_acquire);
+    return orig ? orig(self, method) : nullptr;
 }
 
 template <typename Fn>
 bool TryHook(Il2CppClass *cls, const char *methodName, int argc, void *detourFn,
-             Fn &outOrig, void *&outTarget, int &active, int &total)
+             std::atomic<Fn> &outOrig, void *&outTarget, int &active, int &total)
 {
     ++total;
     if (!cls) return false;
@@ -291,7 +338,7 @@ bool TryHook(Il2CppClass *cls, const char *methodName, int argc, void *detourFn,
             methodName, argc, addr);
         return false;
     }
-    outOrig = (Fn)tramp;
+    outOrig.store((Fn)tramp, std::memory_order_release);
     outTarget = addr;
     ++active;
     return true;
@@ -353,6 +400,9 @@ void UpdateFromRuntimeJson(const ak::json::Value &root)
 
     bool hasAny = (!scenes.empty() || !choices.empty());
     bool shouldLog = false;
+    size_t loggedScenes = 0;
+    size_t loggedChoices = 0;
+    size_t loggedNames = 0;
     {
         std::lock_guard<std::mutex> lk(g_mu);
         g_revision        = rev;
@@ -372,7 +422,10 @@ void UpdateFromRuntimeJson(const ak::json::Value &root)
             g_lastLoggedScenes  = g_sceneOverrides.size();
             g_lastLoggedChoices = g_choiceOverrides.size();
             g_lastLoggedNames   = g_charNames.size();
-            shouldLog = true;
+            loggedScenes        = g_lastLoggedScenes;
+            loggedChoices       = g_lastLoggedChoices;
+            loggedNames         = g_lastLoggedNames;
+            shouldLog           = true;
         }
     }
     g_hasOverrides.store(hasAny, std::memory_order_release);
@@ -384,7 +437,7 @@ void UpdateFromRuntimeJson(const ak::json::Value &root)
     {
         Log("[story_injector] runtime updated rev=%d story='%s' scenes=%zu choices=%zu char_names=%zu",
             rev, activeStoryId.c_str(),
-            g_lastLoggedScenes, g_lastLoggedChoices, g_lastLoggedNames);
+            loggedScenes, loggedChoices, loggedNames);
     }
 }
 
@@ -399,11 +452,12 @@ void OnIl2CppReady()
 
     Il2CppClass *clsScene = ir::FindClass("Torappu.UI.Roguelike.RoguelikeChoiceScene");
     Il2CppClass *clsModel = ir::FindClass("Torappu.UI.Roguelike.RoguelikeDefaultChoiceModel");
-    g_clsChoiceData       = ir::FindClass("Torappu.RoguelikeChoiceData");
+    Il2CppClass *clsChoiceData = ir::FindClass("Torappu.RoguelikeChoiceData");
+    g_clsChoiceData.store(clsChoiceData, std::memory_order_release);
 
     g_miSceneGetId         = FindConcreteMethod(clsScene, "get_sceneId", 0);
     g_miModelGetChoiceData = FindConcreteMethod(clsModel, "get_choiceData", 0);
-    g_fiChoiceDataId.store(FindIdFieldWithHierarchy(g_clsChoiceData), std::memory_order_release);
+    g_fiChoiceDataId.store(FindIdFieldWithHierarchy(clsChoiceData), std::memory_order_release);
 
     const bool canAllocStr = (api.il2cpp_string_new != nullptr);
     if (!canAllocStr)
@@ -488,6 +542,11 @@ std::string LookupCharName(const std::string &charId)
     return (it != g_charNames.end()) ? it->second : std::string{};
 }
 
+int InFlightCount()
+{
+    return g_inFlightDetours.load(std::memory_order_acquire);
+}
+
 void Shutdown()
 {
     g_hasOverrides.store(false, std::memory_order_release);
@@ -504,15 +563,15 @@ void Shutdown()
         }
     }
 
-    g_origSceneGetTitle    = nullptr;
-    g_origSceneGetContent  = nullptr;
-    g_origChoiceGetTitle   = nullptr;
-    g_origChoiceGetContent = nullptr;
-    g_origChoiceGetHint    = nullptr;
+    g_origSceneGetTitle.store(nullptr, std::memory_order_release);
+    g_origSceneGetContent.store(nullptr, std::memory_order_release);
+    g_origChoiceGetTitle.store(nullptr, std::memory_order_release);
+    g_origChoiceGetContent.store(nullptr, std::memory_order_release);
+    g_origChoiceGetHint.store(nullptr, std::memory_order_release);
 
     g_miSceneGetId         = nullptr;
     g_miModelGetChoiceData = nullptr;
-    g_clsChoiceData        = nullptr;
+    g_clsChoiceData.store(nullptr, std::memory_order_release);
     g_fiChoiceDataId.store(nullptr, std::memory_order_release);
 
     g_sceneHits.store(0, std::memory_order_relaxed);

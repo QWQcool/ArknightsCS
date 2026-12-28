@@ -23,6 +23,7 @@ from .snapshots import _atomic_write_json
 from .trainer_state import trainer_state_store
 
 OPERATOR_MODS_PATH = Path("save/operator_mods.json")
+MAX_BUNDLE_ITEMS = 200
 
 
 def compute_bundle_sha256(payload: dict[str, Any]) -> str:
@@ -32,6 +33,7 @@ def compute_bundle_sha256(payload: dict[str, Any]) -> str:
         sort_keys=True,
         ensure_ascii=False,
         separators=(",", ":"),
+        allow_nan=False,
     )
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
@@ -271,11 +273,33 @@ def validate_studio_bundle(bundle: dict[str, Any]) -> dict[str, Any]:
             "warnings": [],
         }
 
-    computed_sha = compute_bundle_sha256(payload)
+    try:
+        computed_sha = compute_bundle_sha256(payload)
+    except (TypeError, ValueError) as exc:
+        errors.append(f"Bundle payload is not strictly JSON-serializable: {exc}")
+        return {
+            "ok": False,
+            "schema_ok": schema_ok,
+            "sha256_ok": False,
+            "expected_sha256": "",
+            "counts": {},
+            "errors": errors,
+            "conflicts": [],
+            "missing_refs": [],
+            "warnings": [],
+        }
     claimed_sha = str(bundle.get("sha256") or "").strip().lower()
     sha256_ok = bool(claimed_sha) and claimed_sha == computed_sha
     if not sha256_ok:
         errors.append("Bundle sha256 mismatch")
+
+    for section in ("roguelike_packs", "story_packs", "custom_chars", "custom_levels", "tech_tree_enabled_ids"):
+        sec_val = payload.get(section)
+        if isinstance(sec_val, list) and len(sec_val) > MAX_BUNDLE_ITEMS:
+            errors.append(f"payload.{section} exceeds max {MAX_BUNDLE_ITEMS} items")
+    mods_check = payload.get("operator_mods")
+    if isinstance(mods_check, dict) and len(mods_check) > MAX_BUNDLE_ITEMS:
+        errors.append(f"payload.operator_mods exceeds max {MAX_BUNDLE_ITEMS} items")
 
     known_stages = _known_stage_ids()
     known_chars, known_skills = _known_char_and_skill_ids()
@@ -290,6 +314,8 @@ def validate_studio_bundle(bundle: dict[str, Any]) -> dict[str, Any]:
     packs_raw = payload.get("roguelike_packs") or []
     if not isinstance(packs_raw, list):
         errors.append("payload.roguelike_packs must be a list")
+        packs_raw = []
+    elif len(packs_raw) > MAX_BUNDLE_ITEMS:
         packs_raw = []
     for idx, p_raw in enumerate(packs_raw):
         try:
@@ -315,6 +341,8 @@ def validate_studio_bundle(bundle: dict[str, Any]) -> dict[str, Any]:
     stories_raw = payload.get("story_packs") or []
     if not isinstance(stories_raw, list):
         errors.append("payload.story_packs must be a list")
+        stories_raw = []
+    elif len(stories_raw) > MAX_BUNDLE_ITEMS:
         stories_raw = []
     for idx, s_raw in enumerate(stories_raw):
         try:
@@ -342,6 +370,8 @@ def validate_studio_bundle(bundle: dict[str, Any]) -> dict[str, Any]:
     chars_raw = payload.get("custom_chars") or []
     if not isinstance(chars_raw, list):
         errors.append("payload.custom_chars must be a list")
+        chars_raw = []
+    elif len(chars_raw) > MAX_BUNDLE_ITEMS:
         chars_raw = []
     for idx, c_raw in enumerate(chars_raw):
         try:
@@ -380,6 +410,8 @@ def validate_studio_bundle(bundle: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(levels_raw, list):
         errors.append("payload.custom_levels must be a list")
         levels_raw = []
+    elif len(levels_raw) > MAX_BUNDLE_ITEMS:
+        levels_raw = []
     for idx, lv_raw in enumerate(levels_raw):
         try:
             norm = studio_levels.validate_aklevel(lv_raw)
@@ -405,6 +437,8 @@ def validate_studio_bundle(bundle: dict[str, Any]) -> dict[str, Any]:
         mods_raw = {}
     if not isinstance(mods_raw, dict):
         errors.append("payload.operator_mods must be an object")
+        mods_raw = {}
+    elif len(mods_raw) > MAX_BUNDLE_ITEMS:
         mods_raw = {}
     for cid, raw_mod in mods_raw.items():
         if not studio_chars._is_char_id(str(cid)):

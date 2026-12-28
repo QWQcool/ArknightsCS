@@ -10,6 +10,7 @@
 //   ak_mod.dll always use ak_bootstrap.dll's heap and shared ImGuiContext.
 // ============================================================================
 #include <windows.h>
+#include <atomic>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
@@ -55,13 +56,14 @@ volatile LONG g_shutdownDone = 0;
 volatile LONG g_il2cppReady = 0;
 volatile LONG g_exportsResolved = 0;
 volatile LONG g_classFromNameHits = 0;
+volatile LONG g_classFromNameInFlight = 0;
 volatile LONG g_imguiSynced = 0;
 volatile LONG g_imguiAllocSynced = 0;
 
 char          g_statusText[128] = "initializing";
 
 using ClassFromNameFn = Il2CppClass *(*)(Il2CppImage *, const char *, const char *);
-ClassFromNameFn g_origClassFromName = nullptr;
+std::atomic<ClassFromNameFn> g_origClassFromName{nullptr};
 
 void SetStatusText(const char *s)
 {
@@ -147,9 +149,14 @@ bool WaitForGameAssembly()
 // Game-thread entry hook (il2cpp_class_from_name)
 Il2CppClass *DetourClassFromName(Il2CppImage *image, const char *ns, const char *name)
 {
+    struct InFlightScope {
+        InFlightScope()  { InterlockedIncrement(&g_classFromNameInFlight); }
+        ~InFlightScope() { InterlockedDecrement(&g_classFromNameInFlight); }
+    } scope;
     InterlockedIncrement(&g_classFromNameHits);
     AkMod_OnGameThread();
-    return g_origClassFromName ? g_origClassFromName(image, ns, name) : nullptr;
+    ClassFromNameFn orig = g_origClassFromName.load(std::memory_order_acquire);
+    return orig ? orig(image, ns, name) : nullptr;
 }
 
 DWORD WINAPI ModWorkerThread(LPVOID)
@@ -159,9 +166,13 @@ DWORD WINAPI ModWorkerThread(LPVOID)
 
     // 1. Admin client, GM state store, TrainerState, and illust config start immediately
     //    (works cleanly even in headless mode before GameAssembly.dll loads!)
+    if (InterlockedCompareExchange(&g_stop, 0, 0))
+        return 0;
     ak::admin_client::Init(g_cfg.admin_url);
     ak::battle_trainer::Init(&g_cfg);
     ak::illust_fallback::InitConfig(&g_cfg);
+    if (InterlockedCompareExchange(&g_stop, 0, 0))
+        return 0;
     ak::gm_store::Init();
 
     // 2. Wait for GameAssembly.dll
@@ -214,33 +225,40 @@ DWORD WINAPI ModWorkerThread(LPVOID)
     Log("[mod] IL2CPP domain attached: domain=%p thread=%p",
         (void *)ir::Domain(), (void *)ir::Api().il2cpp_thread_current());
 
-    // 6. Install class_from_name game-thread detour
-    if (ir::Api().il2cpp_class_from_name)
+    if (!InterlockedCompareExchange(&g_stop, 0, 0))
     {
-        void *fn = (void *)ir::Api().il2cpp_class_from_name;
-        g_origClassFromName = (ClassFromNameFn)ih::Detour(fn, (void *)DetourClassFromName);
-        if (g_origClassFromName)
-            Log("[mod] class_from_name detour installed @ %p -> tramp %p", fn, (void *)g_origClassFromName);
-        else
-            Log("[mod] WARN: class_from_name detour failed @ %p", fn);
+        // 6. Install class_from_name game-thread detour
+        if (ir::Api().il2cpp_class_from_name)
+        {
+            void *fn = (void *)ir::Api().il2cpp_class_from_name;
+            auto tramp = (ClassFromNameFn)ih::Detour(fn, (void *)DetourClassFromName);
+            g_origClassFromName.store(tramp, std::memory_order_release);
+            if (tramp)
+                Log("[mod] class_from_name detour installed @ %p -> tramp %p", fn, (void *)tramp);
+            else
+                Log("[mod] WARN: class_from_name detour failed @ %p", fn);
+        }
+
+        // 7. Build IL2CPP Toolbox index & load tools config
+        SetStatusText("building class index");
+        ToolboxBridge_OnIl2CppReady();
+
+        // 8. Initialize IL2CPP-dependent feature modules
+        if (!InterlockedCompareExchange(&g_stop, 0, 0))
+        {
+            SetStatusText("initializing modules");
+            ak::net_redirect::Init(&g_cfg);
+            ak::illust_fallback::InstallHooks();
+            ak::battle_trainer::OnIl2CppReady();
+            ak::story_injector::OnIl2CppReady();
+            ak::level_injector::OnIl2CppReady();
+
+            SetStatusText("ready");
+            InterlockedExchange(&g_il2cppReady, 1);
+            Log("[mod] ===== ak_mod.dll ready (gen=%u) =====",
+                g_api.get_generation ? g_api.get_generation() : 0U);
+        }
     }
-
-    // 7. Build IL2CPP Toolbox index & load tools config
-    SetStatusText("building class index");
-    ToolboxBridge_OnIl2CppReady();
-
-    // 8. Initialize IL2CPP-dependent feature modules
-    SetStatusText("initializing modules");
-    ak::net_redirect::Init(&g_cfg);
-    ak::illust_fallback::InstallHooks();
-    ak::battle_trainer::OnIl2CppReady();
-    ak::story_injector::OnIl2CppReady();
-    ak::level_injector::OnIl2CppReady();
-
-    SetStatusText("ready");
-    InterlockedExchange(&g_il2cppReady, 1);
-    Log("[mod] ===== ak_mod.dll ready (gen=%u) =====",
-        g_api.get_generation ? g_api.get_generation() : 0U);
 
     // 9. Worker maintenance loop (attached to IL2CPP domain):
     //    - 100ms slice: pump Worker-eligible ArkTaskBus tasks
@@ -279,6 +297,7 @@ DWORD WINAPI ModWorkerThread(LPVOID)
     }
 
     ak::illust_fallback::FlushPendingGCHandles();
+    ak::level_injector::FlushGCHandles();
     ir::Detach();
     Log("[mod] worker thread detached from IL2CPP and exiting");
     return 0;
@@ -421,7 +440,10 @@ void AkMod_OnFrame(void)
     if (InterlockedCompareExchange(&g_stop, 0, 0))
         return;
     if (SyncImGuiFromBootstrap())
+    {
+        ak::battle_trainer::SetWantCaptureKeyboard(ImGui::GetIO().WantCaptureKeyboard);
         ak::dps_meter::DrawOverlay();
+    }
     ToolboxBridge_OnFrame();
 }
 
@@ -443,28 +465,54 @@ void AkMod_Shutdown(void)
     Log("[mod] AkMod_Shutdown begin...");
     InterlockedExchange(&g_stop, 1);
 
+    // 1. Stop async HTTP callbacks immediately so no callback touches modules during teardown.
+    ak::gm_store::StopCallbacks();
+    ak::admin_client::Shutdown();
+
+    // 2. Join worker thread cleanly (its loops abort on g_stop and flush GC handles before detach).
     if (g_initThread)
     {
         if (GetCurrentThreadId() != GetThreadId(g_initThread))
-            WaitForSingleObject(g_initThread, 3000);
+        {
+            DWORD wr = WaitForSingleObject(g_initThread, 5000);
+            if (wr != WAIT_OBJECT_0)
+                Log("[mod] WARN: ModWorkerThread did not exit within 5000ms (wait=%lu)", (unsigned long)wr);
+        }
         CloseHandle(g_initThread);
         g_initThread = nullptr;
     }
-
-    // Reverse-order module shutdown
+    // Close any race where ModWorkerThread entered admin_client::Init() before observing g_stop.
+    ak::admin_client::Shutdown();
     ak::gm_store::Shutdown();
+
+    // 3. Restore all IL2CPP inline detours and drain any active detour calls BEFORE clearing pointers or FreeLibrary!
+    int restored = ih::RemoveAllDetours();
+    Log("[mod] Restored %d IL2CPP inline detour(s)", restored);
+
+    Sleep(60);
+    int inFlight = 0;
+    for (int i = 0; i < 50; ++i)
+    {
+        inFlight = ak::story_injector::InFlightCount() +
+                   ak::level_injector::InFlightCount() +
+                   ak::battle_trainer::InFlightCount() +
+                   (int)InterlockedCompareExchange(&g_classFromNameInFlight, 0, 0);
+        if (inFlight <= 0)
+            break;
+        Sleep(10);
+    }
+    if (inFlight > 0)
+        Log("[mod] WARN: %d detour invocation(s) still in-flight after drain timeout", inFlight);
+
+    g_origClassFromName.store(nullptr, std::memory_order_release);
+
+    // 4. Shut down feature modules only after detours are restored and drained.
     ak::level_injector::Shutdown();
     ak::story_injector::Shutdown();
     ak::battle_trainer::Shutdown();
     ak::illust_fallback::Shutdown();
     ak::net_redirect::Shutdown();
-    ak::admin_client::Shutdown();
     ToolboxBridge_Shutdown();
-
-    // Restore all IL2CPP inline detours BEFORE FreeLibrary!
-    int restored = ih::RemoveAllDetours();
-    g_origClassFromName = nullptr;
-    Log("[mod] Restored %d IL2CPP inline detour(s)", restored);
 
     // Remove VEH/UEF handlers BEFORE FreeLibrary!
     ArkGuardUninstall();

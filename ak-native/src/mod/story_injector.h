@@ -51,6 +51,9 @@ StoryInjectorSummary GetSummary();
 // Look up a custom operator display name by raw char_id (empty if unmapped).
 std::string          LookupCharName(const std::string &charId);
 
+// Number of detour invocations currently executing (for safe hot-reload drain).
+int                  InFlightCount();
+
 // Remove installed detours and clear all cached handles/state cleanly.
 void                 Shutdown();
 

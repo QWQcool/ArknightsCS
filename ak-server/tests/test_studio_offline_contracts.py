@@ -579,3 +579,52 @@ def test_subprocess_import_without_res_excel(tmp_path):
     )
     assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
     assert "OFFLINE_OK" in proc.stdout
+
+
+def test_subprocess_blocks_heavy_3p_deps(tmp_path):
+    """Ensure offline admin/studio modules never import heavy 3P dependencies."""
+    conf_dir = tmp_path / "conf"
+    conf_dir.mkdir(parents=True, exist_ok=True)
+    (conf_dir / "config.json").write_text('{"debug": false}', encoding="utf-8")
+
+    repo_src = str((Path(__file__).resolve().parents[1] / "src").resolve())
+    env = dict(os.environ)
+    env["PYTHONPATH"] = repo_src
+    env["PROD_FLAG"] = "1"
+    code = (
+        "import sys\n"
+        "BLOCKED = ('pathvalidate', 'Crypto', 'aiofiles', 'httpx', 'fastapi', 'pydantic', 'psycopg')\n"
+        "class _Blocker:\n"
+        "    def find_spec(self, fullname, path, target=None):\n"
+        "        top = fullname.split('.')[0]\n"
+        "        if top in BLOCKED:\n"
+        "            raise ImportError(f'Blocked heavy 3P dep in offline mode: {fullname}')\n"
+        "        return None\n"
+        "sys.meta_path.insert(0, _Blocker())\n"
+        "import openbachelors.admin as adm\n"
+        "from openbachelors.util import log_helper\n"
+        "assert log_helper.IS_DEBUG is False\n"
+        "from openbachelors.admin import (\n"
+        "    special_ops, battle_reports, studio_roguelike,\n"
+        "    studio_stories, studio_chars, studio_levels, studio_bundle,\n"
+        ")\n"
+        "assert special_ops.is_char_id('char_002_amiya') is True\n"
+        "assert len(studio_levels.list_levels()['levels']) == 2\n"
+        "assert len(studio_stories.list_stories()['stories']) >= 2\n"
+        "assert len(studio_chars.list_custom_chars()['chars']) >= 2\n"
+        "assert battle_reports.list_battle_reports()['ok'] is True\n"
+        "assert studio_levels.get_level_runtime_payload()['ok'] is True\n"
+        "assert studio_bundle.get_studio_runtime_payload()['ok'] is True\n"
+        "assert 'get_special_ops_catalog' in adm.__all__\n"
+        "print('NO_HEAVY_DEPS_OK')\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=str(tmp_path),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    assert "NO_HEAVY_DEPS_OK" in proc.stdout

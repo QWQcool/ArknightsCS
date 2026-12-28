@@ -9,7 +9,7 @@ ArknightsCS/
 │   │   ├── bp/                        # 主业务蓝图、六期肉鸽 (bp_rlv2.py + r*.py)、B 服与支付路由
 │   │   ├── admin/                     # 隔离端口 :8444 肉鸽/结局/预设/抽卡/生息演算/槽位/立绘/干员魔改/录像/LAN
 │   │   └── admin_app.py               # 独立管理端 FastAPI 应用（严禁挂载到游戏端口 :8443）
-│   ├── web-gm/                        # 100% 离线暗黑工业风 10 页 Web GM 单页控制台（零 CDN）
+│   ├── web-gm/                        # 100% 离线暗黑工业风 10 页 Web GM 控制台（原生 ES Modules: js/*.js，零 CDN/零构建）
 │   ├── conf/ & data/                  # 服务配置与非版权模板
 │   ├── res/excel/                     # (.gitignore) 版权数据表，通过 scripts/sync-gamedata.py 本地同步
 │   └── tests/                         # 六期肉鸽模拟测试 + 11 套无头 pytest 回归测试（含无版权表 CI 契约测试）

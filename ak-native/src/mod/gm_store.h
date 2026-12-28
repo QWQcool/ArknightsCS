@@ -182,6 +182,7 @@ struct ToastNotice {
 // Lifecycle
 void Init();
 void OnWorkerTick();
+void StopCallbacks();
 void Shutdown();
 
 // Player selection

@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import asynccontextmanager
 from pathlib import Path
+import re
 import sys
 
 if sys.platform == "win32":
@@ -30,6 +31,7 @@ from .util.db_manager import IS_DB_READY, clear_db_pool, get_db_conn_or_pool
 from .util.helper import is_app_frozen
 
 WEB_GM_DIR = Path(__file__).resolve().parents[2] / "web-gm"
+_JS_MODULE_RE = re.compile(r"^[A-Za-z0-9_.-]+\.js$")
 
 
 @asynccontextmanager
@@ -87,6 +89,17 @@ async def web_gm_css():
 @app.get("/app.js", include_in_schema=False)
 async def web_gm_js():
     return _serve_web_gm_file("app.js", "application/javascript; charset=utf-8")
+
+
+@app.get("/js/{filename}", include_in_schema=False)
+async def web_gm_js_module(filename: str):
+    if not _JS_MODULE_RE.fullmatch(filename) or ".." in filename:
+        raise HTTPException(status_code=400, detail=f"Invalid JS module filename: {filename}")
+    js_dir = (WEB_GM_DIR / "js").resolve()
+    target = (js_dir / filename).resolve()
+    if target.parent != js_dir or not target.is_file():
+        raise HTTPException(status_code=404, detail=f"Web GM JS module not found: {filename}")
+    return FileResponse(target, media_type="application/javascript; charset=utf-8")
 
 
 if WEB_GM_DIR.is_dir():

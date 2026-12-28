@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 from .battle_reports import (
     clear_battle_reports,
@@ -41,6 +41,7 @@ from .studio_levels import (
     get_simulator_bridge_config,
     import_arksim_v2_to_aklevel,
     import_official_leveldata_to_aklevel,
+    list_level_bindings,
     list_levels,
     probe_simulator_bridge,
     save_level,
@@ -100,12 +101,36 @@ class BattleReportCreateReq(BaseModel):
 
 
 class StudioPackSaveReq(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
     id: str | None = None
     name: str | None = None
     description: str = ""
+    desc: str | None = None
     theme: str = "rogue_5"
     start_bonus: dict[str, Any] = {}
     zones: list[dict[str, Any]] = []
+
+
+class StudioStorySaveReq(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    description: str = ""
+    desc: str | None = None
+
+
+class StudioCharSaveReq(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    description: str = ""
+    desc: str | None = None
+
+
+class StudioLevelSaveReq(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    description: str = ""
+    desc: str | None = None
 
 
 class StudioPackApplyReq(BaseModel):
@@ -164,11 +189,32 @@ class StudioSimulatorConfigReq(BaseModel):
     simulator_host: str | None = None
     use_https: bool | None = None
     export_dir: str | None = None
+    notes: str | None = None
 
 
 class StudioSimulatorProbeReq(BaseModel):
     simulator_host: str | None = None
     use_https: bool | None = None
+
+
+class StudioExportToSimReq(BaseModel):
+    export_dir: str | None = None
+
+
+def _normalize_desc_alias(payload: dict[str, Any]) -> dict[str, Any]:
+    out = dict(payload)
+    desc_val = out.pop("desc", None)
+    if not str(out.get("description") or "").strip() and desc_val is not None:
+        out["description"] = str(desc_val)
+    return out
+
+
+def _normalize_char_desc_alias(payload: dict[str, Any]) -> dict[str, Any]:
+    out = dict(payload)
+    description_val = out.pop("description", None)
+    if not str(out.get("desc") or "").strip() and description_val is not None:
+        out["desc"] = str(description_val)
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -250,7 +296,7 @@ async def studio_get_pack(pack_id: str):
 @router.post("/studio/packs")
 async def studio_save_pack(req: StudioPackSaveReq):
     try:
-        pack = save_pack(req.model_dump(exclude_none=True))
+        pack = save_pack(_normalize_desc_alias(req.model_dump(exclude_none=True)))
         return {"ok": True, "pack": pack}
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -347,9 +393,9 @@ async def studio_get_story(story_id: str):
 
 
 @router.post("/studio/stories")
-async def studio_save_story(req: dict[str, Any]):
+async def studio_save_story(req: StudioStorySaveReq):
     try:
-        return {"ok": True, "story": save_story(req)}
+        return {"ok": True, "story": save_story(_normalize_desc_alias(req.model_dump(exclude_none=True)))}
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -419,9 +465,9 @@ async def studio_get_char(profile_id: str):
 
 
 @router.post("/studio/chars")
-async def studio_save_char(req: dict[str, Any]):
+async def studio_save_char(req: StudioCharSaveReq):
     try:
-        return {"ok": True, "char": save_custom_char(req)}
+        return {"ok": True, "char": save_custom_char(_normalize_char_desc_alias(req.model_dump(exclude_none=True)))}
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -533,7 +579,14 @@ async def studio_search_enemies(
 
 @router.get("/studio/levels")
 async def studio_list_levels():
-    return list_levels()
+    data = list_levels()
+    data["bindings"] = list_level_bindings()["bindings"]
+    return data
+
+
+@router.get("/studio/levels/bindings")
+async def studio_list_level_bindings():
+    return list_level_bindings()
 
 
 @router.get("/studio/levels/runtime")
@@ -548,13 +601,18 @@ async def studio_import_official_level(req: dict[str, Any]):
             raw_official = req
         elif isinstance(req.get("level_json"), dict):
             raw_official = req["level_json"]
+        elif isinstance(req.get("level_data"), dict):
+            raw_official = req["level_data"]
         elif isinstance(req.get("data"), dict):
             raw_official = req["data"]
         else:
             raw_official = req
+        level_id_arg = req.get("level_id")
+        if not level_id_arg and raw_official is not req:
+            level_id_arg = req.get("id")
         level = import_official_leveldata_to_aklevel(
             raw_official,
-            level_id=req.get("level_id"),
+            level_id=level_id_arg,
             name=req.get("name"),
         )
         do_save = bool(req.get("save", True)) if raw_official is not req else True
@@ -576,9 +634,13 @@ async def studio_import_arksim_v2_level(req: dict[str, Any]):
             raw_v2 = req["arksim"]
         else:
             raw_v2 = req
+        level_id_arg = req.get("level_id")
+        if not level_id_arg and raw_v2 is not req:
+            level_id_arg = req.get("id")
         level = import_arksim_v2_to_aklevel(
             raw_v2,
-            level_id=req.get("level_id"),
+            level_id=level_id_arg,
+            name=req.get("name") if raw_v2 is not req else None,
         )
         do_save = bool(req.get("save", True)) if raw_v2 is not req else True
         if do_save:
@@ -609,9 +671,9 @@ async def studio_get_level(level_id: str):
 
 
 @router.post("/studio/levels")
-async def studio_save_level(req: dict[str, Any]):
+async def studio_save_level(req: StudioLevelSaveReq):
     try:
-        return {"ok": True, "level": save_level(req)}
+        return {"ok": True, "level": save_level(_normalize_desc_alias(req.model_dump(exclude_none=True)))}
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -670,9 +732,15 @@ async def studio_export_level_arksim_v2(level_id: str):
 
 
 @router.post("/studio/levels/{level_id}/export-to-simulator")
-async def studio_export_level_to_sim(level_id: str):
+async def studio_export_level_to_sim(
+    level_id: str,
+    req: StudioExportToSimReq | None = None,
+):
     try:
-        return export_level_to_simulator_dir(level_id)
+        return export_level_to_simulator_dir(
+            level_id,
+            export_dir=req.export_dir if req is not None else None,
+        )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except KeyError as e:

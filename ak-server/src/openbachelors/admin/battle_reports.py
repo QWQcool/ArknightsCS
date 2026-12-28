@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 import re
 import time
@@ -15,14 +16,21 @@ from .snapshots import _atomic_write_json
 
 BATTLE_REPORTS_DIR = Path("save/studio/battle_reports")
 MAX_BATTLE_REPORTS = 50
+MAX_REPORT_OPERATORS = 64
 
 _SAFE_ID_RE = re.compile(r"[^A-Za-z0-9._-]")
 _INDEX_FILENAME = "index.json"
 
 
 def _sanitize_report_id(raw_id: str) -> str:
-    cleaned = _SAFE_ID_RE.sub("", (raw_id or "").strip())
-    if not cleaned or cleaned in (".", "..") or cleaned != (raw_id or "").strip():
+    stripped = (raw_id or "").strip()
+    cleaned = _SAFE_ID_RE.sub("", stripped)
+    if (
+        not cleaned
+        or cleaned in (".", "..")
+        or cleaned != stripped
+        or cleaned.lower() == "index"
+    ):
         raise ValueError(f"Invalid report_id: {raw_id!r}")
     return cleaned[:96]
 
@@ -58,7 +66,7 @@ def _write_index(entries: list[dict[str, Any]]) -> None:
 def _to_number(value: Any) -> float:
     try:
         num = float(value or 0.0)
-        return num if num >= 0.0 else 0.0
+        return num if math.isfinite(num) and num >= 0.0 else 0.0
     except (TypeError, ValueError):
         return 0.0
 
@@ -163,6 +171,8 @@ def save_battle_report(payload: dict[str, Any]) -> dict[str, Any]:
     raw_ops = payload.get("operators") or []
     if not isinstance(raw_ops, list):
         raise ValueError("operators must be a list")
+    if len(raw_ops) > MAX_REPORT_OPERATORS:
+        raise ValueError(f"operators supports at most {MAX_REPORT_OPERATORS} entries")
 
     now_ms = int(time.time() * 1000)
     created_at = int(now_ms // 1000)
@@ -276,8 +286,14 @@ def get_battle_report(report_id: str) -> dict[str, Any]:
     path = _report_path(report_id)
     if not path.is_file():
         raise KeyError(f"Battle report not found: {report_id}")
-    with open(path, "r", encoding="utf-8") as f:
-        return json.load(f)
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (json.JSONDecodeError, OSError) as exc:
+        raise ValueError(f"Corrupt battle report JSON for {report_id}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"Corrupt battle report payload for {report_id}")
+    return data
 
 
 def delete_battle_report(report_id: str) -> dict[str, Any]:

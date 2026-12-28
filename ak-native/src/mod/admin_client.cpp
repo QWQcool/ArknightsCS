@@ -27,6 +27,7 @@ std::mutex              g_mu;
 std::condition_variable g_cv;
 std::deque<PendingReq>  g_queue;
 HANDLE                  g_workerHandle = nullptr;
+HINTERNET               g_activeReq = nullptr;
 std::atomic<bool>       g_running{false};
 
 ClientStatus            g_status;
@@ -42,7 +43,8 @@ std::wstring Utf8ToWide(const std::string &s)
 }
 
 HttpResponse ExecuteRequest(const std::string &baseUrl, const std::string &method,
-                            const std::string &path, const std::string &jsonBody)
+                            const std::string &path, const std::string &jsonBody,
+                            bool trackForAbort)
 {
     HttpResponse res;
 
@@ -112,6 +114,20 @@ HttpResponse ExecuteRequest(const std::string &baseUrl, const std::string &metho
         return res;
     }
 
+    if (trackForAbort)
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        if (!g_running.load(std::memory_order_acquire))
+        {
+            WinHttpCloseHandle(hReq);
+            WinHttpCloseHandle(hConnect);
+            WinHttpCloseHandle(hSession);
+            res.error = "aborted during shutdown";
+            return res;
+        }
+        g_activeReq = hReq;
+    }
+
     const bool hasBody = (method == "POST" || method == "PUT" || method == "PATCH");
     const wchar_t *headers = hasBody
                                  ? L"Content-Type: application/json; charset=utf-8\r\nAccept: application/json\r\n"
@@ -159,7 +175,17 @@ HttpResponse ExecuteRequest(const std::string &baseUrl, const std::string &metho
             res.error = "HTTP " + std::to_string(res.status_code);
     }
 
-    WinHttpCloseHandle(hReq);
+    bool closeReq = true;
+    if (trackForAbort)
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        if (g_activeReq == hReq)
+            g_activeReq = nullptr;
+        else
+            closeReq = false; // Shutdown() already took ownership and closed hReq.
+    }
+    if (closeReq)
+        WinHttpCloseHandle(hReq);
     WinHttpCloseHandle(hConnect);
     WinHttpCloseHandle(hSession);
     return res;
@@ -183,7 +209,7 @@ void WorkerLoop()
             g_status.last_endpoint = req.path;
         }
 
-        HttpResponse resp = ExecuteRequest(baseUrl, req.method, req.path, req.body);
+        HttpResponse resp = ExecuteRequest(baseUrl, req.method, req.path, req.body, true);
 
         {
             std::lock_guard<std::mutex> lk(g_mu);
@@ -232,37 +258,56 @@ std::string UrlEncode(const std::string &utf8)
 bool Init(const std::string &adminUrl)
 {
     Shutdown();
+    std::string initUrl;
     {
         std::lock_guard<std::mutex> lk(g_mu);
         g_status = ClientStatus{};
         g_status.admin_url = adminUrl.empty() ? "http://127.0.0.1:8444" : adminUrl;
         while (!g_status.admin_url.empty() && g_status.admin_url.back() == '/')
             g_status.admin_url.pop_back();
+        initUrl = g_status.admin_url;
         g_queue.clear();
     }
-    g_running.store(true);
-    g_workerHandle = CreateThread(nullptr, 0, WorkerThreadProc, nullptr, 0, nullptr);
-    Log("[admin_client] initialized (url=%s)", g_status.admin_url.c_str());
-    return g_workerHandle != nullptr;
+    g_running.store(true, std::memory_order_release);
+    HANDLE th = CreateThread(nullptr, 0, WorkerThreadProc, nullptr, 0, nullptr);
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        g_workerHandle = th;
+    }
+    Log("[admin_client] initialized (url=%s)", initUrl.c_str());
+    return th != nullptr;
 }
 
 void Shutdown()
 {
-    if (!g_running.exchange(false))
-        return;
+    g_running.store(false, std::memory_order_release);
+    HINTERNET reqToClose = nullptr;
+    HANDLE workerToJoin = nullptr;
     {
         std::lock_guard<std::mutex> lk(g_mu);
         g_queue.clear();
-    }
-    g_cv.notify_all();
-    if (g_workerHandle)
-    {
-        if (GetCurrentThreadId() != GetThreadId(g_workerHandle))
-            WaitForSingleObject(g_workerHandle, 2500);
-        CloseHandle(g_workerHandle);
+        reqToClose = g_activeReq;
+        g_activeReq = nullptr;
+        workerToJoin = g_workerHandle;
         g_workerHandle = nullptr;
     }
-    Log("[admin_client] shutdown");
+    if (reqToClose)
+        WinHttpCloseHandle(reqToClose);
+    g_cv.notify_all();
+    if (workerToJoin)
+    {
+        if (GetCurrentThreadId() != GetThreadId(workerToJoin))
+        {
+            DWORD wr = WaitForSingleObject(workerToJoin, 5000);
+            if (wr != WAIT_OBJECT_0)
+            {
+                Log("[admin_client] WARN: worker thread did not exit within 5000ms (wait=%lu)",
+                    (unsigned long)wr);
+            }
+        }
+        CloseHandle(workerToJoin);
+        Log("[admin_client] shutdown");
+    }
 }
 
 void SetAdminUrl(const std::string &adminUrl)
@@ -283,7 +328,7 @@ HttpResponse Request(const std::string &method, const std::string &path,
                      const std::string &jsonBody)
 {
     std::string url = GetAdminUrl();
-    return ExecuteRequest(url, method, path, jsonBody);
+    return ExecuteRequest(url, method, path, jsonBody, false);
 }
 
 HttpResponse Get(const std::string &path)
@@ -304,12 +349,29 @@ HttpResponse Delete(const std::string &path)
 void RequestAsync(const std::string &method, const std::string &path,
                   const std::string &jsonBody, ResponseCallback cb)
 {
-    if (!g_running.load()) return;
+    const char *rejectErr = nullptr;
     {
         std::lock_guard<std::mutex> lk(g_mu);
-        if (g_queue.size() >= 64) return;
-        g_queue.push_back(PendingReq{method, path, jsonBody, std::move(cb)});
-        g_status.busy = true;
+        if (!g_running.load(std::memory_order_acquire))
+            rejectErr = "admin_client stopped";
+        else if (g_queue.size() >= 64)
+            rejectErr = "queue full";
+        else
+        {
+            g_queue.push_back(PendingReq{method, path, jsonBody, std::move(cb)});
+            g_status.busy = true;
+        }
+    }
+    if (rejectErr)
+    {
+        if (cb)
+        {
+            HttpResponse fail;
+            fail.ok = false;
+            fail.error = rejectErr;
+            cb(fail);
+        }
+        return;
     }
     g_cv.notify_one();
 }

@@ -366,11 +366,12 @@ def test_bundle_roundtrip_summary_and_port_isolation(s5_client):
     assert imp["imported"]["custom_levels"] == ["bundle_test_lv"]
     assert s5_client.get("/api/admin/studio/levels/bundle_test_lv").status_code == 200
 
-    # Port isolation: NONE of the 16 S5 routes exist on game_app
+    # Port isolation: NONE of the S5 routes exist on game_app
     with TestClient(game_app) as gclient:
         for path in (
             "/api/admin/studio/enemies",
             "/api/admin/studio/levels",
+            "/api/admin/studio/levels/bindings",
             "/api/admin/studio/levels/runtime",
             "/api/admin/studio/levels/rhodes_gauntlet_01",
             "/api/admin/studio/levels/rhodes_gauntlet_01/compile",
@@ -393,3 +394,132 @@ def test_bundle_roundtrip_summary_and_port_isolation(s5_client):
             "/api/admin/studio/levels/rhodes_gauntlet_01",
         ):
             assert gclient.delete(path).status_code == 404, f"DELETE {path} leaked onto game_app!"
+
+
+def test_s5_security_aliases_bindings_and_report_id_guard(isolated_s5, s5_client, monkeypatch):
+    # GET /studio/levels/bindings is NOT shadowed by /studio/levels/{level_id}, and /levels includes bindings
+    b0 = s5_client.get("/api/admin/studio/levels/bindings")
+    assert b0.status_code == 200
+    assert b0.json() == {"ok": True, "revision": 0, "bindings": []}
+    assert s5_client.get("/api/admin/studio/levels").json()["bindings"] == []
+
+    assert (
+        s5_client.post(
+            "/api/admin/studio/levels/rhodes_gauntlet_01/bind",
+            json={"stage_id": "main_00-01"},
+        ).status_code
+        == 200
+    )
+    b1 = s5_client.get("/api/admin/studio/levels/bindings").json()
+    assert b1["revision"] == 1
+    assert len(b1["bindings"]) == 1
+    assert b1["bindings"][0]["stage_id"] == "main_00-01"
+    assert len(s5_client.get("/api/admin/studio/levels").json()["bindings"]) == 1
+
+    # SSRF guard blocks link-local metadata IP, public IPs, and IPv4-mapped metadata IP
+    for bad_host in ("169.254.169.254:80", "8.8.8.8:443", "[::ffff:169.254.169.254]:80"):
+        r_ssrf = s5_client.post(
+            "/api/admin/studio/simulator/probe",
+            json={"simulator_host": bad_host},
+        )
+        assert r_ssrf.status_code == 400, f"Expected SSRF 400 for {bad_host}, got {r_ssrf.status_code}"
+
+    # Simulator config notes field roundtrip + export-to-simulator export_dir override
+    override_dir = isolated_s5["tmp_path"] / "override_export"
+    override_dir.mkdir(parents=True, exist_ok=True)
+    cfg_res = s5_client.post(
+        "/api/admin/studio/simulator/config",
+        json={"notes": "local bridge note"},
+    )
+    assert cfg_res.status_code == 200
+    assert cfg_res.json()["config"]["notes"] == "local bridge note"
+
+    exp_ov = s5_client.post(
+        "/api/admin/studio/levels/rhodes_gauntlet_01/export-to-simulator",
+        json={"export_dir": str(override_dir)},
+    )
+    assert exp_ov.status_code == 200
+    assert Path(exp_ov.json()["written_path"]) == override_dir / "rhodes_gauntlet_01.json"
+
+    # Nonexistent export_dir override -> 400
+    assert (
+        s5_client.post(
+            "/api/admin/studio/levels/rhodes_gauntlet_01/export-to-simulator",
+            json={"export_dir": str(isolated_s5["tmp_path"] / "missing_dir")},
+        ).status_code
+        == 400
+    )
+
+    # Symlink target refusal on export_level_to_simulator_dir
+    target_path = override_dir / "rhodes_gauntlet_01.json"
+    orig_is_symlink = Path.is_symlink
+
+    def _fake_is_symlink(self: Path) -> bool:
+        if self == target_path:
+            return True
+        return orig_is_symlink(self)
+
+    monkeypatch.setattr(Path, "is_symlink", _fake_is_symlink)
+    assert (
+        s5_client.post(
+            "/api/admin/studio/levels/rhodes_gauntlet_01/export-to-simulator",
+            json={"export_dir": str(override_dir)},
+        ).status_code
+        == 400
+    )
+    monkeypatch.setattr(Path, "is_symlink", orig_is_symlink)
+
+    # Traversal / escape detection on resolved parent mismatch
+    outside_target = isolated_s5["tmp_path"] / "escape.json"
+    orig_resolve = Path.resolve
+
+    def _fake_resolve(self: Path, strict: bool = False) -> Path:
+        if self == target_path:
+            return outside_target
+        return orig_resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", _fake_resolve)
+    assert (
+        s5_client.post(
+            "/api/admin/studio/levels/rhodes_gauntlet_01/export-to-simulator",
+            json={"export_dir": str(override_dir)},
+        ).status_code
+        == 400
+    )
+    monkeypatch.setattr(Path, "resolve", orig_resolve)
+
+    # Request aliases: import/official (level_data + id) and import/arksim-v2 (id + name)
+    official = s5_client.get("/api/admin/studio/levels/rhodes_gauntlet_01/compile").json()["level_json"]
+    imp_off = s5_client.post(
+        "/api/admin/studio/levels/import/official",
+        json={"level_data": official, "id": "alias_off_lv", "save": True},
+    )
+    assert imp_off.status_code == 200
+    assert imp_off.json()["level"]["id"] == "alias_off_lv"
+
+    v2_data = s5_client.get("/api/admin/studio/levels/rhodes_gauntlet_01/export/arksim-v2").json()
+    imp_v2 = s5_client.post(
+        "/api/admin/studio/levels/import/arksim-v2",
+        json={"data": v2_data, "id": "alias_v2_lv", "name": "Alias V2 Name", "save": False},
+    )
+    assert imp_v2.status_code == 200
+    assert imp_v2.json()["level"]["id"] == "alias_v2_lv"
+    assert imp_v2.json()["level"]["name"] == "Alias V2 Name"
+
+    # battle_reports rejects reserved report_id "index" (case-insensitive)
+    with pytest.raises(ValueError):
+        br_mod.get_battle_report("index")
+    with pytest.raises(ValueError):
+        br_mod.delete_battle_report("INDEX")
+    assert s5_client.get("/api/admin/reports/index").status_code == 400
+    assert s5_client.delete("/api/admin/reports/INDEX").status_code == 400
+
+    # desc alias accepted on level save without breaking description
+    custom_lv = s5_client.get("/api/admin/studio/levels/rhodes_gauntlet_01").json()["level"]
+    custom_lv["id"] = "desc_alias_lv"
+    custom_lv["builtin"] = False
+    custom_lv["description"] = ""
+    custom_lv["desc"] = "via desc alias"
+    lv_saved = s5_client.post("/api/admin/studio/levels", json=custom_lv)
+    assert lv_saved.status_code == 200
+    assert lv_saved.json()["level"]["description"] == "via desc alias"

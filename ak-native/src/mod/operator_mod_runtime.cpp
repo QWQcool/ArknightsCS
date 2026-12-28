@@ -31,6 +31,15 @@ enum class NumKind : int {
     Bool8    = 5,
 };
 
+enum class EntityIdKind : int {
+    None   = 0,
+    String = 1,
+    Int32  = 2,
+    UInt32 = 3,
+    Int64  = 4,
+    UInt64 = 5,
+};
+
 struct AttrIds {
     bool    has_max_hp           = false; int32_t max_hp           = 0;
     bool    has_atk              = false; int32_t atk              = 0;
@@ -46,7 +55,7 @@ struct AttrIds {
 
 std::mutex                                     g_mu;
 std::unordered_map<std::string, OperatorModRule> g_rules;
-std::unordered_set<uintptr_t>                  g_patchedUnits;
+std::unordered_set<std::string>                g_patchedUnits;
 int                                            g_revision = 0;
 std::atomic<int>                               g_activeCount{0};
 std::atomic<int>                               g_injectedUnitCount{0};
@@ -60,6 +69,7 @@ MethodInfo  *g_miCharGetId           = nullptr;
 MethodInfo  *g_miCharGetIsPlayer     = nullptr;
 MethodInfo  *g_miCharGetSkill        = nullptr;
 MethodInfo  *g_miEntGetAttributes    = nullptr;
+MethodInfo  *g_miEntGetId            = nullptr;
 MethodInfo  *g_miEntGetHp            = nullptr;
 MethodInfo  *g_miEntGetMaxHp         = nullptr;
 MethodInfo  *g_miEntSetHpDirectly    = nullptr;
@@ -73,15 +83,17 @@ std::atomic<bool> g_cardLookupProbed{false};
 MethodInfo       *g_miCardGetCharId  = nullptr;
 MethodInfo       *g_miCardGetData    = nullptr;
 MethodInfo       *g_miCardDataGetId  = nullptr;
+Il2CppClass      *g_clsCardData      = nullptr;
 FieldInfo        *g_fiCardDataCharId = nullptr;
 
 // Detected numeric ABI kinds
-NumKind g_attrReadKind     = NumKind::Unknown;
-NumKind g_attrWriteValKind = NumKind::Unknown;
-NumKind g_attrWriteArg2Kind = NumKind::Unknown;
-NumKind g_maxHpRetKind     = NumKind::Unknown;
-NumKind g_setHpArgKind     = NumKind::Unknown;
-bool    g_readUsesRawValue = true;
+NumKind      g_attrReadKind      = NumKind::Unknown;
+NumKind      g_attrWriteValKind  = NumKind::Unknown;
+NumKind      g_attrWriteArg2Kind = NumKind::Unknown;
+NumKind      g_maxHpRetKind      = NumKind::Unknown;
+NumKind      g_setHpArgKind      = NumKind::Unknown;
+EntityIdKind g_entIdKind         = EntityIdKind::None;
+bool         g_readUsesRawValue  = true;
 AttrIds g_attrs;
 
 Il2CppObject *InvokeChecked(MethodInfo *mi, void *obj, void **params)
@@ -164,43 +176,148 @@ MethodInfo *FindConcreteMethod(Il2CppClass *klass, const char *name, int argc)
     return nullptr;
 }
 
+bool IsByRefType(Il2CppType *type)
+{
+    if (!type) return false;
+    Il2CppApi &api = ir::Api();
+    if (api.il2cpp_type_get_type && api.il2cpp_type_get_type(type) == IL2CPP_TYPE_BYREF)
+        return true;
+    if (api.il2cpp_type_get_name)
+    {
+        // Note: ownership of il2cpp_type_get_name varies across Unity versions; do not free.
+        if (const char *nm = api.il2cpp_type_get_name(type))
+        {
+            size_t len = std::strlen(nm);
+            if (len > 0 && nm[len - 1] == '&')
+                return true;
+        }
+    }
+    return false;
+}
+
+bool IsClassValueType(Il2CppClass *cls)
+{
+    Il2CppApi &api = ir::Api();
+    return cls && api.il2cpp_class_is_valuetype && api.il2cpp_class_is_valuetype(cls);
+}
+
+bool IsValueParam(MethodInfo *mi, uint32_t idx)
+{
+    Il2CppApi &api = ir::Api();
+    if (!mi || !api.il2cpp_method_get_param || !api.il2cpp_type_get_type)
+        return false;
+    Il2CppType *pt = api.il2cpp_method_get_param(mi, idx);
+    if (!pt || IsByRefType(pt))
+        return false;
+    int t = api.il2cpp_type_get_type(pt);
+    switch (t)
+    {
+    case IL2CPP_TYPE_BOOLEAN:
+    case IL2CPP_TYPE_CHAR:
+    case IL2CPP_TYPE_I1:
+    case IL2CPP_TYPE_U1:
+    case IL2CPP_TYPE_I2:
+    case IL2CPP_TYPE_U2:
+    case IL2CPP_TYPE_I4:
+    case IL2CPP_TYPE_U4:
+    case IL2CPP_TYPE_I8:
+    case IL2CPP_TYPE_U8:
+    case IL2CPP_TYPE_R4:
+    case IL2CPP_TYPE_R8:
+    case IL2CPP_TYPE_I:
+    case IL2CPP_TYPE_U:
+        return true;
+    case IL2CPP_TYPE_ENUM:
+    case IL2CPP_TYPE_VALUETYPE:
+        if (!api.il2cpp_class_from_type)
+            return false;
+        return IsClassValueType(api.il2cpp_class_from_type(pt));
+    default:
+        return false;
+    }
+}
+
+bool IsInstanceStringField(FieldInfo *fi)
+{
+    if (!fi) return false;
+    Il2CppApi &api = ir::Api();
+    if (!api.il2cpp_field_get_flags || !api.il2cpp_field_get_type || !api.il2cpp_type_get_type)
+        return false;
+    if ((api.il2cpp_field_get_flags(fi) & kFieldAttrStatic) != 0)
+        return false;
+    Il2CppType *ft = api.il2cpp_field_get_type(fi);
+    return ft && api.il2cpp_type_get_type(ft) == IL2CPP_TYPE_STRING;
+}
+
+int32_t ClampToInt32(double v)
+{
+    if (!std::isfinite(v)) return 0;
+    if (v >= (double)INT32_MAX) return INT32_MAX;
+    if (v <= (double)INT32_MIN) return INT32_MIN;
+    return (int32_t)std::llround(v);
+}
+
 NumKind DetectNumKind(Il2CppType *type)
 {
-    if (!type) return NumKind::Unknown;
+    if (!type || IsByRefType(type)) return NumKind::Unknown;
     Il2CppApi &api = ir::Api();
-    if (api.il2cpp_type_get_type)
+    if (!api.il2cpp_type_get_type) return NumKind::Unknown;
+
+    int t = api.il2cpp_type_get_type(type);
+    switch (t)
     {
-        int t = api.il2cpp_type_get_type(type);
-        switch (t)
+    case IL2CPP_TYPE_BOOLEAN: return NumKind::Bool8;
+    case IL2CPP_TYPE_R4:      return NumKind::Float32;
+    case IL2CPP_TYPE_R8:      return NumKind::Double64;
+    case IL2CPP_TYPE_I4:
+    case IL2CPP_TYPE_U4:      return NumKind::Int32;
+    case IL2CPP_TYPE_ENUM:
+        if (api.il2cpp_class_from_type && api.il2cpp_class_value_size)
         {
-        case IL2CPP_TYPE_BOOLEAN: return NumKind::Bool8;
-        case IL2CPP_TYPE_R4:      return NumKind::Float32;
-        case IL2CPP_TYPE_R8:      return NumKind::Double64;
-        case IL2CPP_TYPE_I4:
-        case IL2CPP_TYPE_U4:      return NumKind::Int32;
-        case IL2CPP_TYPE_I8:
-        case IL2CPP_TYPE_U8:      return NumKind::Fp64;
-        default:
-            break;
-        }
-    }
-    if (api.il2cpp_class_from_type && api.il2cpp_class_value_size)
-    {
-        if (Il2CppClass *cls = api.il2cpp_class_from_type(type))
-        {
-            uint32_t align = 0;
-            int32_t sz = api.il2cpp_class_value_size(cls, &align);
-            if (sz == 8) return NumKind::Fp64;
-            if (sz == 4)
+            if (Il2CppClass *cls = api.il2cpp_class_from_type(type))
             {
-                const char *nm = api.il2cpp_class_get_name ? api.il2cpp_class_get_name(cls) : nullptr;
-                if (nm && std::strcmp(nm, "Single") == 0) return NumKind::Float32;
-                return NumKind::Float32;
+                if (IsClassValueType(cls))
+                {
+                    uint32_t align = 0;
+                    int32_t sz = api.il2cpp_class_value_size(cls, &align);
+                    if (sz == 4) return NumKind::Int32;
+                }
             }
-            if (sz == 1) return NumKind::Bool8;
         }
+        return NumKind::Unknown;
+    case IL2CPP_TYPE_VALUETYPE:
+        if (api.il2cpp_class_from_type && api.il2cpp_class_value_size)
+        {
+            if (Il2CppClass *cls = api.il2cpp_class_from_type(type))
+            {
+                if (IsClassValueType(cls))
+                {
+                    uint32_t align = 0;
+                    int32_t sz = api.il2cpp_class_value_size(cls, &align);
+                    const char *nm = api.il2cpp_class_get_name ? api.il2cpp_class_get_name(cls) : nullptr;
+                    const char *ns = api.il2cpp_class_get_namespace ? api.il2cpp_class_get_namespace(cls) : nullptr;
+                    if (sz == 8 && nm && std::strcmp(nm, "FP") == 0 &&
+                        (!ns || std::strcmp(ns, "Torappu") == 0))
+                        return NumKind::Fp64;
+                    if (sz == 4 && nm && std::strcmp(nm, "Single") == 0 &&
+                        ns && std::strcmp(ns, "System") == 0)
+                        return NumKind::Float32;
+                    if (sz == 8 && nm && std::strcmp(nm, "Double") == 0 &&
+                        ns && std::strcmp(ns, "System") == 0)
+                        return NumKind::Double64;
+                    if (sz == 4 && nm && (std::strcmp(nm, "Int32") == 0 || std::strcmp(nm, "UInt32") == 0) &&
+                        ns && std::strcmp(ns, "System") == 0)
+                        return NumKind::Int32;
+                    if (sz == 1 && nm && std::strcmp(nm, "Boolean") == 0 &&
+                        ns && std::strcmp(ns, "System") == 0)
+                        return NumKind::Bool8;
+                }
+            }
+        }
+        return NumKind::Unknown;
+    default:
+        return NumKind::Unknown;
     }
-    return NumKind::Unknown;
 }
 
 const char *NumKindName(NumKind k)
@@ -353,13 +470,16 @@ bool ReadAttrValue(Il2CppObject *attrs, int32_t attrType, double &outVal)
 
 bool WriteAttrValue(Il2CppObject *attrs, int32_t attrType, double newVal)
 {
-    if (!attrs || !g_miAttrOverwriteRaw || g_attrWriteValKind == NumKind::Unknown)
+    if (!attrs || !g_miAttrOverwriteRaw ||
+        g_attrWriteValKind == NumKind::Unknown ||
+        g_attrWriteArg2Kind == NumKind::Unknown ||
+        !std::isfinite(newVal))
         return false;
 
     int64_t fpVal = DoubleToFp(newVal);
     float fVal = (float)newVal;
     double dVal = newVal;
-    int32_t iVal = (int32_t)std::llround(newVal);
+    int32_t iVal = ClampToInt32(newVal);
 
     void *valPtr = nullptr;
     switch (g_attrWriteValKind)
@@ -376,11 +496,16 @@ bool WriteAttrValue(Il2CppObject *attrs, int32_t attrType, double newVal)
     int64_t fpZero = 0;
     float   fZero  = 0.0f;
     double  dZero  = 0.0;
-    void *arg2Ptr = &bForce;
-    if (g_attrWriteArg2Kind == NumKind::Int32)         arg2Ptr = &iForce;
-    else if (g_attrWriteArg2Kind == NumKind::Fp64)     arg2Ptr = &fpZero;
-    else if (g_attrWriteArg2Kind == NumKind::Float32)  arg2Ptr = &fZero;
-    else if (g_attrWriteArg2Kind == NumKind::Double64) arg2Ptr = &dZero;
+    void *arg2Ptr = nullptr;
+    switch (g_attrWriteArg2Kind)
+    {
+    case NumKind::Bool8:    arg2Ptr = &bForce; break;
+    case NumKind::Int32:    arg2Ptr = &iForce; break;
+    case NumKind::Fp64:     arg2Ptr = &fpZero; break;
+    case NumKind::Float32:  arg2Ptr = &fZero;  break;
+    case NumKind::Double64: arg2Ptr = &dZero;  break;
+    default: return false;
+    }
 
     void *p[3] = { &attrType, valPtr, arg2Ptr };
     InvokeChecked(g_miAttrOverwriteRaw, attrs, p);
@@ -418,13 +543,18 @@ void ProbeCardCharIdReflection(Il2CppObject *card)
         {
             if (Il2CppClass *dataCls = api.il2cpp_class_from_type(rt))
             {
+                g_clsCardData = dataCls;
                 g_miCardDataGetId = FindConcreteMethod(dataCls, "get_charId", 0);
                 if (!g_miCardDataGetId)
                     g_miCardDataGetId = FindConcreteMethod(dataCls, "get_characterId", 0);
                 if (!g_miCardDataGetId)
-                    g_fiCardDataCharId = ir::ClassField(dataCls, "charId");
-                if (!g_miCardDataGetId && !g_fiCardDataCharId)
-                    g_fiCardDataCharId = ir::ClassField(dataCls, "characterId");
+                {
+                    FieldInfo *fi = ir::ClassField(dataCls, "charId");
+                    if (!fi)
+                        fi = ir::ClassField(dataCls, "characterId");
+                    if (fi && IsInstanceStringField(fi))
+                        g_fiCardDataCharId = fi;
+                }
             }
         }
     }
@@ -453,7 +583,10 @@ std::string TryGetCardCharId(Il2CppObject *card)
         if (!data) return {};
         if (g_miCardDataGetId)
             return Il2CppStringToUtf8(InvokeChecked(g_miCardDataGetId, data, nullptr));
-        return Il2CppStringToUtf8(ir::ReadFieldObject(data, g_fiCardDataCharId));
+        if (g_fiCardDataCharId && IsInstanceOf(data, g_clsCardData) &&
+            IsInstanceStringField(g_fiCardDataCharId))
+            return Il2CppStringToUtf8(ir::ReadFieldObject(data, g_fiCardDataCharId));
+        return {};
     }
     return {};
 }
@@ -530,6 +663,7 @@ void OnIl2CppReady(int64_t fpOneRaw)
     g_miCharGetSkill     = FindConcreteMethod(g_clsCharacter, "get_skill", 0);
 
     g_miEntGetAttributes = FindConcreteMethod(clsEntity, "get_attributes", 0);
+    g_miEntGetId         = FindConcreteMethod(clsEntity, "get_id", 0);
     g_miEntGetHp         = FindConcreteMethod(clsEntity, "get_hp", 0);
     g_miEntGetMaxHp      = FindConcreteMethod(clsEntity, "get_maxHp", 0);
     g_miEntSetHpDirectly = FindConcreteMethod(clsEntity, "SetHpDirectly", 1);
@@ -539,7 +673,43 @@ void OnIl2CppReady(int64_t fpOneRaw)
     g_miAttrOverwriteRaw = FindConcreteMethod(clsAttrs, "OverwriteRawData", 3);
     g_miAttrMarkDirty    = FindConcreteMethod(clsAttrs, "MarkAttributeDirty", 1);
 
+    // Reject byref/reference param 0 on AttributeType methods before calling runtime_invoke.
+    if (g_miAttrGetRawValue && !IsValueParam(g_miAttrGetRawValue, 0))
+        g_miAttrGetRawValue = nullptr;
+    if (g_miAttrGetValue && !IsValueParam(g_miAttrGetValue, 0))
+        g_miAttrGetValue = nullptr;
+    if (g_miAttrOverwriteRaw && !IsValueParam(g_miAttrOverwriteRaw, 0))
+        g_miAttrOverwriteRaw = nullptr;
+    if (g_miAttrMarkDirty && !IsValueParam(g_miAttrMarkDirty, 0))
+        g_miAttrMarkDirty = nullptr;
+
     Il2CppApi &api = ir::Api();
+    g_entIdKind = EntityIdKind::None;
+    if (g_miEntGetId && api.il2cpp_method_get_return_type && api.il2cpp_type_get_type)
+    {
+        if (Il2CppType *rt = api.il2cpp_method_get_return_type(g_miEntGetId))
+        {
+            if (!IsByRefType(rt))
+            {
+                switch (api.il2cpp_type_get_type(rt))
+                {
+                case IL2CPP_TYPE_STRING: g_entIdKind = EntityIdKind::String; break;
+                case IL2CPP_TYPE_I4:     g_entIdKind = EntityIdKind::Int32;  break;
+                case IL2CPP_TYPE_U4:     g_entIdKind = EntityIdKind::UInt32; break;
+                case IL2CPP_TYPE_I8:     g_entIdKind = EntityIdKind::Int64;  break;
+                case IL2CPP_TYPE_U8:     g_entIdKind = EntityIdKind::UInt64; break;
+                default:                 g_entIdKind = EntityIdKind::None;   break;
+                }
+            }
+        }
+    }
+
+    g_attrReadKind      = NumKind::Unknown;
+    g_attrWriteValKind  = NumKind::Unknown;
+    g_attrWriteArg2Kind = NumKind::Unknown;
+    g_maxHpRetKind      = NumKind::Unknown;
+    g_setHpArgKind      = NumKind::Unknown;
+
     g_readUsesRawValue = (g_miAttrGetRawValue != nullptr);
     MethodInfo *miRead = g_readUsesRawValue ? g_miAttrGetRawValue : g_miAttrGetValue;
     if (miRead && api.il2cpp_method_get_return_type)
@@ -562,16 +732,18 @@ void OnIl2CppReady(int64_t fpOneRaw)
     g_miCardGetCharId  = nullptr;
     g_miCardGetData    = nullptr;
     g_miCardDataGetId  = nullptr;
+    g_clsCardData      = nullptr;
     g_fiCardDataCharId = nullptr;
 
     bool ready = (g_clsCharacter && g_miCharGetId && g_miEntGetAttributes &&
                   miRead && g_miAttrOverwriteRaw &&
                   g_attrReadKind != NumKind::Unknown &&
                   g_attrWriteValKind != NumKind::Unknown &&
+                  g_attrWriteArg2Kind != NumKind::Unknown &&
                   g_attrs.resolved_count > 0);
     g_il2cppReady.store(ready, std::memory_order_release);
 
-    Log("[op_mods] IL2CPP ready=%d attrs=%d/9 read=%s(%s) write=(%s,%s) setHp=%s charId=%s isPlayer=%s skill=%s",
+    Log("[op_mods] IL2CPP ready=%d attrs=%d/9 read=%s(%s) write=(%s,%s) setHp=%s entId=%d charId=%s isPlayer=%s skill=%s",
         ready ? 1 : 0,
         g_attrs.resolved_count,
         g_readUsesRawValue ? "GetRawValue" : "GetValue",
@@ -579,6 +751,7 @@ void OnIl2CppReady(int64_t fpOneRaw)
         NumKindName(g_attrWriteValKind),
         NumKindName(g_attrWriteArg2Kind),
         NumKindName(g_setHpArgKind),
+        (int)g_entIdKind,
         g_miCharGetId ? "ok" : "miss",
         g_miCharGetIsPlayer ? "ok" : "miss",
         g_miCharGetSkill ? "ok" : "miss");
@@ -599,6 +772,36 @@ void OnUnitBorn(Il2CppObject *unit)
     if (charId.empty())
         return;
 
+    std::string unitKey;
+    if (g_miEntGetId && g_entIdKind != EntityIdKind::None)
+    {
+        if (Il2CppObject *idObj = InvokeChecked(g_miEntGetId, unit, nullptr))
+        {
+            if (g_entIdKind == EntityIdKind::String)
+            {
+                std::string s = Il2CppStringToUtf8(idObj);
+                if (!s.empty())
+                    unitKey = "s:" + s;
+            }
+            else if (ir::Api().il2cpp_object_unbox)
+            {
+                if (void *p = ir::Api().il2cpp_object_unbox(idObj))
+                {
+                    switch (g_entIdKind)
+                    {
+                    case EntityIdKind::Int32:  { int32_t v = 0;  std::memcpy(&v, p, sizeof(v)); unitKey = "i:" + std::to_string(v); break; }
+                    case EntityIdKind::UInt32: { uint32_t v = 0; std::memcpy(&v, p, sizeof(v)); unitKey = "u:" + std::to_string(v); break; }
+                    case EntityIdKind::Int64:  { int64_t v = 0;  std::memcpy(&v, p, sizeof(v)); unitKey = "l:" + std::to_string(v); break; }
+                    case EntityIdKind::UInt64: { uint64_t v = 0; std::memcpy(&v, p, sizeof(v)); unitKey = "q:" + std::to_string(v); break; }
+                    default: break;
+                    }
+                }
+            }
+        }
+    }
+    if (unitKey.empty())
+        unitKey = "ptr:" + std::to_string((uintptr_t)unit);
+
     OperatorModRule rule;
     bool alreadyPatched = false;
     {
@@ -606,15 +809,10 @@ void OnUnitBorn(Il2CppObject *unit)
         auto it = g_rules.find(charId);
         if (it == g_rules.end() || !it->second.enabled)
             return;
-        if (g_patchedUnits.find((uintptr_t)unit) != g_patchedUnits.end())
-        {
+        if (g_patchedUnits.find(unitKey) != g_patchedUnits.end())
             alreadyPatched = true;
-        }
         else
-        {
-            g_patchedUnits.insert((uintptr_t)unit);
             rule = it->second;
-        }
     }
     if (alreadyPatched)
         return;
@@ -647,7 +845,7 @@ void OnUnitBorn(Il2CppObject *unit)
                     int64_t fpHp = DoubleToFp(targetHp);
                     float fHp = (float)targetHp;
                     double dHp = targetHp;
-                    int32_t iHp = (int32_t)std::llround(targetHp);
+                    int32_t iHp = ClampToInt32(targetHp);
                     void *hpPtr = &fpHp;
                     if (g_setHpArgKind == NumKind::Float32)       hpPtr = &fHp;
                     else if (g_setHpArgKind == NumKind::Double64) hpPtr = &dHp;
@@ -703,9 +901,15 @@ void OnUnitBorn(Il2CppObject *unit)
 
     if (appliedAny)
     {
-        g_injectedUnitCount.fetch_add(1, std::memory_order_relaxed);
-        Log("[op_mods] applied mod to %s (hp=%.2fx atk=%.2fx def=%.2fx res=%+.1f blk=%+d aspd=%+.1f)",
-            charId.c_str(), rule.hp_mult, rule.atk_mult, rule.def_mult,
+        bool newlyInserted = false;
+        {
+            std::lock_guard<std::mutex> lk(g_mu);
+            newlyInserted = g_patchedUnits.insert(unitKey).second;
+        }
+        if (newlyInserted)
+            g_injectedUnitCount.fetch_add(1, std::memory_order_relaxed);
+        Log("[op_mods] applied mod to %s (%s) (hp=%.2fx atk=%.2fx def=%.2fx res=%+.1f blk=%+d aspd=%+.1f)",
+            charId.c_str(), unitKey.c_str(), rule.hp_mult, rule.atk_mult, rule.def_mult,
             rule.res_add, rule.block_add, rule.atk_speed_add);
     }
 }
@@ -761,6 +965,7 @@ void Shutdown()
     g_miCharGetIsPlayer  = nullptr;
     g_miCharGetSkill     = nullptr;
     g_miEntGetAttributes = nullptr;
+    g_miEntGetId         = nullptr;
     g_miEntGetHp         = nullptr;
     g_miEntGetMaxHp      = nullptr;
     g_miEntSetHpDirectly = nullptr;
@@ -771,7 +976,14 @@ void Shutdown()
     g_miCardGetCharId    = nullptr;
     g_miCardGetData      = nullptr;
     g_miCardDataGetId    = nullptr;
+    g_clsCardData        = nullptr;
     g_fiCardDataCharId   = nullptr;
+    g_entIdKind          = EntityIdKind::None;
+    g_attrReadKind       = NumKind::Unknown;
+    g_attrWriteValKind   = NumKind::Unknown;
+    g_attrWriteArg2Kind  = NumKind::Unknown;
+    g_maxHpRetKind       = NumKind::Unknown;
+    g_setHpArgKind       = NumKind::Unknown;
     g_attrs              = AttrIds{};
 
     std::lock_guard<std::mutex> lk(g_mu);

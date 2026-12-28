@@ -44,6 +44,12 @@ void                 OnIl2CppReady();
 // Thread-safe telemetry snapshot for ImGui panel.
 LevelInjectorSummary GetSummary();
 
+// Free pinned GC handles on a thread attached to the IL2CPP domain.
+void                 FlushGCHandles();
+
+// Number of detour invocations currently executing (for safe hot-reload drain).
+int                  InFlightCount();
+
 // Remove installed detours, free pinned GC handles, and clear all cached state cleanly.
 void                 Shutdown();
 

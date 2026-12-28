@@ -20,7 +20,10 @@ STUDIO_PACKS_DIR = Path("save/studio/roguelike_packs")
 TECH_TREE_PATH = Path("save/studio/tech_tree.json")
 STUDIO_RULES_PATH = Path("save/studio/runtime_rules.json")
 
-_SAFE_ID_RE = re.compile(r"[^A-Za-z0-9._-]")
+_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
+MAX_ZONES = 16
+MAX_NODES_PER_ZONE = 64
+MAX_RELICS = 100
 
 NODE_TYPE_NAME_TO_INT: dict[str, int] = {
     "BATTLE": 1,
@@ -205,10 +208,10 @@ _BUILTIN_PACKS_CACHE: dict[str, dict[str, Any]] | None = None
 
 
 def _sanitize_pack_id(raw_id: str) -> str:
-    cleaned = _SAFE_ID_RE.sub("_", (raw_id or "").strip()).strip(".")
-    if not cleaned or cleaned in (".", ".."):
+    val = str(raw_id or "").strip()
+    if not val or ".." in val or not _SLUG_RE.fullmatch(val):
         raise ValueError(f"Invalid pack_id: {raw_id!r}")
-    return cleaned[:80]
+    return val
 
 
 def make_node_id(x: int, y: int) -> str:
@@ -472,6 +475,10 @@ def _normalize_pack(pack_data: dict[str, Any], *, builtin: bool) -> dict[str, An
     if not isinstance(bonus_raw, dict):
         raise ValueError("start_bonus must be a dict")
     relics_raw = bonus_raw.get("relics") or []
+    if not isinstance(relics_raw, list):
+        raise ValueError("start_bonus.relics must be a list")
+    if len(relics_raw) > MAX_RELICS:
+        raise ValueError(f"start_bonus.relics supports at most {MAX_RELICS} items")
     start_bonus = {
         "gold": int(bonus_raw.get("gold") or 0),
         "hope": int(bonus_raw.get("hope") or 0),
@@ -483,6 +490,8 @@ def _normalize_pack(pack_data: dict[str, Any], *, builtin: bool) -> dict[str, An
     zones_raw = pack_data.get("zones") or []
     if not isinstance(zones_raw, list) or not zones_raw:
         raise ValueError("Pack must contain at least one zone")
+    if len(zones_raw) > MAX_ZONES:
+        raise ValueError(f"Pack supports at most {MAX_ZONES} zones")
 
     norm_zones: list[dict[str, Any]] = []
     seen_zone_indices: set[int] = set()
@@ -499,6 +508,8 @@ def _normalize_pack(pack_data: dict[str, Any], *, builtin: bool) -> dict[str, An
         nodes_raw = z.get("nodes") or []
         if not isinstance(nodes_raw, list) or not nodes_raw:
             raise ValueError(f"Zone {zi} must contain at least one node")
+        if len(nodes_raw) > MAX_NODES_PER_ZONE:
+            raise ValueError(f"Zone {zi} supports at most {MAX_NODES_PER_ZONE} nodes")
 
         valid_coords: set[tuple[int, int]] = set()
         coord_by_id: dict[str, tuple[int, int]] = {}
@@ -882,8 +893,13 @@ def get_pack(pack_id: str) -> dict[str, Any]:
     fp = _pack_file(safe_id)
     if not fp.is_file():
         raise KeyError(f"Pack not found: {safe_id}")
-    with open(fp, "r", encoding="utf-8") as f:
-        data = json.load(f)
+    try:
+        with open(fp, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (json.JSONDecodeError, OSError) as exc:
+        raise ValueError(f"Corrupt pack JSON for {safe_id}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"Corrupt pack payload for {safe_id}")
     data["builtin"] = False
     return data
 
@@ -1273,7 +1289,7 @@ def on_rlv2_create_game(player_data: Any, theme_id: str | None = None) -> None:
     custom_seed = str(rules.get("custom_seed") or "").strip()
     if custom_seed:
         game["_studio_seed"] = custom_seed
-        random.seed(custom_seed)
+        _ = random.Random(custom_seed)
 
     if "eco_start_gold_30" in enabled:
         prop["gold"] = int(_mget(prop, "gold", 0) or 0) + 30
@@ -1373,6 +1389,8 @@ def on_rlv2_move_to(player_data: Any) -> None:
 
     theme_id = _safe_theme_id(player_data)
     relic_pool = _get_theme_relic_pool(theme_id) if blind_shop else []
+    seed_val = str(_mget(_mget(cur, "game"), "_studio_seed") or "").strip()
+    rng = random.Random(f"{seed_val}:shop") if seed_val else random.Random()
     modified = False
 
     for p_obj in pending_plain:
@@ -1395,7 +1413,7 @@ def on_rlv2_move_to(player_data: Any) -> None:
                 good["priceCount"] = 1
                 item_id = str(good.get("itemId") or "")
                 if relic_pool and "recruit_ticket" not in item_id.lower():
-                    good["itemId"] = random.choice(relic_pool)
+                    good["itemId"] = rng.choice(relic_pool)
                 modified = True
             elif eco_half:
                 orig_price = int(good.get("priceCount") or 1)
@@ -1450,7 +1468,9 @@ def on_rlv2_battle_finish(player_data: Any, is_win: bool = True) -> None:
         if "exp_boss_relic" in enabled:
             pool = _get_theme_relic_pool(theme_id)
             if pool:
-                _grant_relics_to_player_data(player_data, [random.choice(pool)])
+                seed_val = str(_mget(game, "_studio_seed") or "").strip()
+                rng = random.Random(f"{seed_val}:boss:{zone_idx}") if seed_val else random.Random()
+                _grant_relics_to_player_data(player_data, [rng.choice(pool)])
 
     if (
         "rec_free_6star_z3" in enabled
@@ -1539,7 +1559,12 @@ def on_rlv2_finish_battle_reward(player_data: Any, rlv2_manager: Any = None) -> 
         and str(cur_zone_idx + 1) not in zones
     )
 
-    should_spawn_endless = endless_mode and (
+    raw_pending = _mget(player, "pending")
+    pending_plain = raw_pending.copy() if hasattr(raw_pending, "copy") else (raw_pending or [])
+    if not isinstance(pending_plain, list):
+        pending_plain = []
+
+    should_spawn_endless = endless_mode and not pending_plain and (
         _mget(player, "state") != "WAIT_MOVE"
         or standing_on_final_end
         or (last_was_end and last_zone >= max_zone_idx)

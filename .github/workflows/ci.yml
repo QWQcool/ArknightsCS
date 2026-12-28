@@ -27,29 +27,31 @@ jobs:
         run: python -m pip install --upgrade pip pytest lief
 
       - name: Syntax-check Web GM JavaScript
-        run: node --check ak-server/web-gm/app.js
+        shell: pwsh
+        run: |
+          Get-ChildItem -Path "ak-server/web-gm" -Include "*.js","*.mjs" -Recurse -File | ForEach-Object {
+            node --check $_.FullName
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+          }
+          Write-Host "[OK] node --check passed for all JS/MJS files in ak-server/web-gm"
 
       - name: Verify Web GM has zero external HTTP(S) URLs and xmlns references
         shell: pwsh
         run: |
-          $files = @(
-            "ak-server/web-gm/index.html",
-            "ak-server/web-gm/style.css",
-            "ak-server/web-gm/app.js"
-          )
+          $files = @(Get-ChildItem -Path "ak-server/web-gm" -Include "*.html","*.css","*.js","*.mjs" -Recurse -File | Select-Object -ExpandProperty FullName)
           $hits = Select-String -Path $files -Pattern "https?://|xmlns"
           if ($hits) {
             Write-Host "Unexpected external URL(s) or xmlns reference(s) found in ak-server/web-gm:" -ForegroundColor Red
             $hits | ForEach-Object { Write-Host "  $($_.Path):$($_.LineNumber): $($_.Line.Trim())" }
             exit 1
           }
-          Write-Host "[OK] Zero https?:// or xmlns references in ak-server/web-gm"
+          Write-Host "[OK] Zero https?:// or xmlns references in ak-server/web-gm ($($files.Count) files)"
 
       - name: Run copyright-table-free unit tests
         working-directory: ak-server
         env:
           PYTHONPATH: src
-        run: pytest tests/test_verify_client_symbols.py tests/test_sync_gamedata.py tests/test_studio_offline_contracts.py -v
+        run: pytest -W ignore::pytest.PytestConfigWarning tests/test_verify_client_symbols.py tests/test_sync_gamedata.py tests/test_studio_offline_contracts.py -v
 
       - name: Parse PowerShell AST for scripts and native build
         shell: pwsh
@@ -112,7 +114,7 @@ jobs:
           mod = Path(r'ak-native\build\ak_mod.dll')
           for path, required in [
               (boot, {'_ak_bootstrap_init', 'AkBoot_RequestReload', 'AkBoot_IsLoaded', 'AkBoot_GetAbiVersion'}),
-              (mod, {'AkMod_Init', 'AkMod_Tick', 'AkMod_OnGameThread', 'AkMod_DrawTabs', 'AkMod_Shutdown'}),
+              (mod, {'AkMod_Init', 'AkMod_Tick', 'AkMod_OnGameThread', 'AkMod_OnFrame', 'AkMod_DrawTabs', 'AkMod_Shutdown'}),
           ]:
               pe = lief.PE.parse(path)
               assert pe is not None, f'Failed to parse {path}'

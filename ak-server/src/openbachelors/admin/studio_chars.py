@@ -153,7 +153,23 @@ def validate_custom_char_pack(data: dict[str, Any]) -> dict[str, Any]:
     raw_skills = data.get("grafted_skills") or []
     if not isinstance(raw_skills, list):
         raise ValueError("grafted_skills must be a list")
-    grafted_skills = [str(s).strip() for s in raw_skills if str(s or "").strip()]
+    grafted_skills: list[str] = []
+    for idx, entry in enumerate(raw_skills):
+        if isinstance(entry, str):
+            sid = entry.strip()
+        elif isinstance(entry, dict):
+            raw_sid = entry.get("skill_id") if "skill_id" in entry else entry.get("skillId")
+            if not isinstance(raw_sid, str) or not raw_sid.strip():
+                raise ValueError(
+                    f"grafted_skills[{idx}] dict must contain non-empty string 'skill_id'"
+                )
+            sid = raw_sid.strip()
+        else:
+            raise ValueError(
+                f"grafted_skills[{idx}] must be a skill_id string or dict with 'skill_id'"
+            )
+        if sid:
+            grafted_skills.append(sid)
     if len(grafted_skills) > 3:
         raise ValueError("grafted_skills supports at most 3 skills")
 
@@ -351,8 +367,13 @@ def get_custom_char(profile_id: str) -> dict[str, Any]:
     fp = _char_file(safe_id)
     if not fp.is_file():
         raise KeyError(f"Custom char profile not found: {safe_id}")
-    with open(fp, "r", encoding="utf-8") as f:
-        data = json.load(f)
+    try:
+        with open(fp, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (json.JSONDecodeError, OSError) as exc:
+        raise ValueError(f"Corrupt custom char JSON for {safe_id}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"Corrupt custom char payload for {safe_id}")
     data["builtin"] = False
     return data
 
@@ -556,6 +577,12 @@ def apply_custom_char(
         game_dict = game.copy() if hasattr(game, "copy") else (game or {})
         if isinstance(game_dict, dict) and game_dict:
             from ..bp.bp_rlv2 import build_special_rlv2_char_obj
+
+            char_num_id = _get_char_num_id(base_char_id)
+            if str(char_num_id) not in player_data["troop"]["chars"]:
+                raise ValueError(
+                    f"Operator {base_char_id} is not owned in player box; enable inject_box before inject_rlv2"
+                )
 
             troop = cur["troop"]
             raw_chars = troop["chars"]

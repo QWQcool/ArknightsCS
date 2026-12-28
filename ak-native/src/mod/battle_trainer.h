@@ -80,6 +80,8 @@ bool         Init(const AkConfig *cfg);
 void         OnIl2CppReady();
 void         OnGameThread();
 void         OnWorkerTick();
+void         SetWantCaptureKeyboard(bool want);
+int          InFlightCount();
 void         Shutdown();
 
 void         RegisterUserTickHook(UserTickCallback cb);

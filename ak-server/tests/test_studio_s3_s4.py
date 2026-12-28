@@ -283,6 +283,13 @@ def test_story_branching_lifecycle_real_player_data_overlay_json(
     # Unmapped choice falls back cleanly (returns False)
     assert ss_mod.on_rlv2_select_choice_story(pd, "choice_not_mapped", None) is False
 
+    # Re-validate unmet condition: if gold drops below min_gold, return True no-op without mutating state
+    player["property"]["gold"] = 5
+    assert ss_mod.on_rlv2_select_choice_story(pd, unlock_carrier, None) is True
+    assert int(player["property"]["gold"]) == 5
+    assert cur["game"]["_studio_story_ctx"].copy()["scene_id"] == "scene_entry"
+    player["property"]["gold"] = 15
+
     # Select c_unlock_vault -> gold -10, flag opened_vault=True, transition to scene_vault
     assert ss_mod.on_rlv2_select_choice_story(pd, unlock_carrier, None) is True
     assert int(player["property"]["gold"]) == 5
@@ -318,6 +325,7 @@ def test_story_branching_lifecycle_real_player_data_overlay_json(
     # Now test babel_black_market -> grant_special_op (char_618_acrbot)
     ss_mod.activate_story("babel_black_market")
     player["property"]["hp"]["current"] = 10
+    player["cursor"]["position"] = None
     player["pending"] = [{"index": "e_31", "type": "SCENE", "content": {"scene": {"id": "orig"}}}]
     assert ss_mod.on_rlv2_move_to_story(pd) is True
     m_ctx = cur["game"]["_studio_story_ctx"].copy()
@@ -459,6 +467,59 @@ def test_custom_chars_skills_apply_runtime_and_report_enrichment(
     # Delete custom char -> builtin name takes back over
     assert studio_client.delete("/api/admin/studio/chars/ironhide_prime").status_code == 200
     assert sc_mod.get_custom_char_name_map()["char_618_acrbot"] == "超载铁皮 Mk.II"
+
+
+def test_story_hint_preserved_and_non_encounter_skipped(isolated_s3_s4, studio_client):
+    res = studio_client.post(
+        "/api/admin/studio/stories",
+        json={
+            "schema": "akstory/v1",
+            "id": "hint_story_01",
+            "name": "Hint Test",
+            "desc": "via desc alias",
+            "theme": "rogue_5",
+            "scenes": [
+                {
+                    "scene_id": "s0",
+                    "title": "Start",
+                    "body": "Body {{captain}}",
+                    "choices": [
+                        {
+                            "choice_id": "c0",
+                            "label": "Act",
+                            "hint": "Cost hint for {{captain}}",
+                        }
+                    ],
+                }
+            ],
+        },
+    )
+    assert res.status_code == 200
+    assert res.json()["story"]["description"] == "via desc alias"
+    assert res.json()["story"]["scenes"][0]["choices"][0]["hint"] == "Cost hint for {{captain}}"
+
+    prev = studio_client.post("/api/admin/studio/stories/hint_story_01/preview").json()
+    assert prev["scenes"][0]["choices"][0]["hint"] == "Cost hint for 博士"
+
+    # Skip REST (16), WISH (512), SACRIFICE (1024), BOSS/FINAL (4) nodes
+    ss_mod.activate_story("hint_story_01")
+    for ntype in (4, 16, 512, 1024):
+        fake_pd = {
+            "rlv2": {
+                "current": {
+                    "game": {"theme": "rogue_5"},
+                    "player": {
+                        "state": "PENDING",
+                        "cursor": {"zone": 1000, "position": {"x": 0, "y": 0}},
+                        "pending": [{"index": "e_1", "type": "SCENE", "content": {"scene": {"id": "stock_scene"}}}],
+                        "property": {"gold": 10, "shield": 0, "hp": {"current": 5, "max": 5}, "population": {"cost": 0, "max": 4}},
+                    },
+                    "map": {"zones": {"1000": {"nodes": {"0": {"type": ntype}}}}},
+                }
+            }
+        }
+        assert ss_mod.on_rlv2_move_to_story(fake_pd) is False
+        assert fake_pd["rlv2"]["current"]["player"]["pending"][0]["content"]["scene"]["id"] == "stock_scene"
 
 
 # ---------------------------------------------------------------------------

@@ -94,10 +94,11 @@ MethodInfo  *g_miModGetIsElemHeal  = nullptr;
 MethodInfo  *g_miModGetDamageType  = nullptr;
 
 // Optional stage ID reflection
-MethodInfo *g_miBcGetStageId   = nullptr;
-MethodInfo *g_miBcGetStageData = nullptr;
-MethodInfo *g_miSdGetStageId   = nullptr;
-FieldInfo  *g_fiSdStageId      = nullptr;
+MethodInfo  *g_miBcGetStageId   = nullptr;
+MethodInfo  *g_miBcGetStageData = nullptr;
+Il2CppClass *g_clsStageData     = nullptr;
+MethodInfo  *g_miSdGetStageId   = nullptr;
+FieldInfo   *g_fiSdStageId      = nullptr;
 
 Il2CppObject *InvokeChecked(MethodInfo *mi, void *obj, void **params)
 {
@@ -190,20 +191,45 @@ MethodInfo *FindConcreteMethod(Il2CppClass *klass, const char *name, int argc)
     return nullptr;
 }
 
-int32_t DetectReturnValueSize(MethodInfo *mi, int32_t fallback)
+bool IsInstanceStringField(FieldInfo *fi)
+{
+    if (!fi) return false;
+    Il2CppApi &api = ir::Api();
+    if (!api.il2cpp_field_get_flags || !api.il2cpp_field_get_type || !api.il2cpp_type_get_type)
+        return false;
+    if ((api.il2cpp_field_get_flags(fi) & kFieldAttrStatic) != 0)
+        return false;
+    Il2CppType *ft = api.il2cpp_field_get_type(fi);
+    return ft && api.il2cpp_type_get_type(ft) == IL2CPP_TYPE_STRING;
+}
+
+int32_t DetectReturnValueSize(MethodInfo *mi)
 {
     Il2CppApi &api = ir::Api();
-    if (!mi || !api.il2cpp_method_get_return_type ||
-        !api.il2cpp_class_from_type || !api.il2cpp_class_value_size)
-        return fallback;
+    if (!mi || !api.il2cpp_method_get_return_type || !api.il2cpp_type_get_type)
+        return 0;
     Il2CppType *rt = api.il2cpp_method_get_return_type(mi);
-    if (!rt) return fallback;
-    Il2CppClass *rcls = api.il2cpp_class_from_type(rt);
-    if (!rcls) return fallback;
-    uint32_t align = 0;
-    int32_t sz = api.il2cpp_class_value_size(rcls, &align);
-    if (sz == 4 || sz == 8) return sz;
-    return fallback;
+    if (!rt) return 0;
+    int t = api.il2cpp_type_get_type(rt);
+    if (t == IL2CPP_TYPE_R4)
+        return 4;
+    if (t == IL2CPP_TYPE_VALUETYPE)
+    {
+        if (!api.il2cpp_class_from_type || !api.il2cpp_class_is_valuetype || !api.il2cpp_class_value_size)
+            return 0;
+        Il2CppClass *rcls = api.il2cpp_class_from_type(rt);
+        if (!rcls || !api.il2cpp_class_is_valuetype(rcls))
+            return 0;
+        uint32_t align = 0;
+        int32_t sz = api.il2cpp_class_value_size(rcls, &align);
+        const char *nm = api.il2cpp_class_get_name ? api.il2cpp_class_get_name(rcls) : nullptr;
+        const char *ns = api.il2cpp_class_get_namespace ? api.il2cpp_class_get_namespace(rcls) : nullptr;
+        if (sz == 8 && nm && std::strcmp(nm, "FP") == 0 && (!ns || std::strcmp(ns, "Torappu") == 0))
+            return 8;
+        if (sz == 4 && nm && std::strcmp(nm, "Single") == 0 && ns && std::strcmp(ns, "System") == 0)
+            return 4;
+    }
+    return 0;
 }
 
 bool UnboxFpOrFloat(Il2CppObject *boxed, int32_t valSize, double &outVal)
@@ -269,7 +295,21 @@ void ResolveDamageTypeEnum()
         uint8_t buf[8] = {};
         api.il2cpp_field_static_get_value(fi, buf);
         int32_t val = 0;
-        std::memcpy(&val, buf, sizeof(val));
+        if (api.il2cpp_field_get_type && api.il2cpp_type_get_type)
+        {
+            int te = api.il2cpp_type_get_type(api.il2cpp_field_get_type(fi));
+            if (te == IL2CPP_TYPE_I1)      val = (int32_t)(*(const int8_t *)buf);
+            else if (te == IL2CPP_TYPE_U1) val = (int32_t)(*(const uint8_t *)buf);
+            else if (te == IL2CPP_TYPE_I2) val = (int32_t)(*(const int16_t *)buf);
+            else if (te == IL2CPP_TYPE_U2) val = (int32_t)(*(const uint16_t *)buf);
+            else if (te == IL2CPP_TYPE_I8) val = (int32_t)(*(const int64_t *)buf);
+            else if (te == IL2CPP_TYPE_U8) val = (int32_t)(*(const uint64_t *)buf);
+            else                           std::memcpy(&val, buf, sizeof(val));
+        }
+        else
+        {
+            std::memcpy(&val, buf, sizeof(val));
+        }
         if (std::strcmp(fname, "PHYSICAL") == 0)
             g_dmgPhys = val;
         else if (std::strcmp(fname, "MAGIC") == 0)
@@ -283,6 +323,7 @@ void ResolveStageIdReflection()
 {
     g_miBcGetStageId   = nullptr;
     g_miBcGetStageData = nullptr;
+    g_clsStageData     = nullptr;
     g_miSdGetStageId   = nullptr;
     g_fiSdStageId      = nullptr;
 
@@ -305,9 +346,14 @@ void ResolveStageIdReflection()
     Il2CppClass *sdCls = api.il2cpp_class_from_type(rt);
     if (!sdCls) return;
 
+    g_clsStageData = sdCls;
     g_miSdGetStageId = FindConcreteMethod(sdCls, "get_stageId", 0);
     if (!g_miSdGetStageId)
-        g_fiSdStageId = ir::ClassField(sdCls, "stageId");
+    {
+        FieldInfo *fi = ir::ClassField(sdCls, "stageId");
+        if (fi && IsInstanceStringField(fi))
+            g_fiSdStageId = fi;
+    }
 }
 
 std::string TryReadStageId(Il2CppObject *bc)
@@ -323,7 +369,8 @@ std::string TryReadStageId(Il2CppObject *bc)
         {
             if (g_miSdGetStageId)
                 sid = Il2CppStringToUtf8(InvokeChecked(g_miSdGetStageId, sd, nullptr));
-            else
+            else if (g_fiSdStageId && IsInstanceOf(sd, g_clsStageData) &&
+                     IsInstanceStringField(g_fiSdStageId))
                 sid = Il2CppStringToUtf8(ir::ReadFieldObject(sd, g_fiSdStageId));
         }
     }
@@ -482,15 +529,19 @@ void OnIl2CppReady(int64_t fpOneRaw, int32_t modValueSize)
     g_miModGetIsElemHeal  = FindConcreteMethod(clsMod, "get_isElementHeal", 0);
     g_miModGetDamageType  = FindConcreteMethod(clsMod, "get_damageType", 0);
 
+    g_deltaValSize = 0;
+    g_valueValSize = 0;
     if (g_miModGetFinalDelta)
-        g_deltaValSize = DetectReturnValueSize(g_miModGetFinalDelta, g_deltaValSize);
+        g_deltaValSize = DetectReturnValueSize(g_miModGetFinalDelta);
     if (g_miModGetValue)
-        g_valueValSize = DetectReturnValueSize(g_miModGetValue, g_valueValSize);
+        g_valueValSize = DetectReturnValueSize(g_miModGetValue);
 
     ResolveDamageTypeEnum();
     ResolveStageIdReflection();
 
-    bool ready = (g_clsCharacter && g_miCharGetId && (g_miModGetFinalDelta || g_miModGetValue) &&
+    bool hasValAccessor = (g_miModGetFinalDelta && g_deltaValSize != 0) ||
+                          (g_miModGetValue && g_valueValSize != 0);
+    bool ready = (g_clsCharacter && g_miCharGetId && hasValAccessor &&
                   (g_miModGetSource || g_miModGetOrigSource));
     g_il2cppReady.store(ready, std::memory_order_release);
 
@@ -957,6 +1008,7 @@ void Shutdown()
     g_miModGetDamageType  = nullptr;
     g_miBcGetStageId      = nullptr;
     g_miBcGetStageData    = nullptr;
+    g_clsStageData        = nullptr;
     g_miSdGetStageId      = nullptr;
     g_fiSdStageId         = nullptr;
 

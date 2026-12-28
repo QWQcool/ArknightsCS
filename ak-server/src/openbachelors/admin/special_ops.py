@@ -8,7 +8,10 @@ from typing import Any
 
 from ..const.filepath import CHARACTER_TABLE, SKIN_TABLE
 from ..util.const_json_loader import const_json_loader
-from ..util.helper import is_char_id
+
+
+def is_char_id(char_id: str) -> bool:
+    return char_id.startswith("char_")
 
 SPECIAL_NPC_IDS: frozenset[str] = frozenset(
     {

@@ -546,10 +546,9 @@ void SetLogger(LogFn fn)
     g_log = fn;
 }
 
-// 还原某个函数体的原始字节（撤掉 detour）。成功返回 true。
-// 由热重载的 EspUnload 调用 —— 必须在镜像被释放之前！
-bool RemoveDetour(void *target)
+static bool RestorePatch(void *target, void **outTramp)
 {
+    if (outTramp) *outTramp = nullptr;
     CRITICAL_SECTION *lk = SavedLock();
     EnterCriticalSection(lk);
     SavedPatch *sp = FindSaved(target, nullptr);
@@ -574,29 +573,64 @@ bool RemoveDetour(void *target)
     memcpy(target, orig, kLen);
     VirtualProtect(target, kLen, old, &old);
     FlushInstructionCache(GetCurrentProcess(), target, kLen);
+    if (outTramp) *outTramp = tramp;
+    HLog("RemoveDetour: restored %d bytes at %p (tramp %p deferred)", kLen, target, tramp);
+    return true;
+}
+
+// 还原某个函数体的原始字节（撤掉 detour）。成功返回 true。
+// 由热重载的 EspUnload 调用 —— 必须在镜像被释放之前！
+bool RemoveDetour(void *target)
+{
+    void *tramp = nullptr;
+    if (!RestorePatch(target, &tramp))
+        return false;
     // 跳板是独立 VirtualAlloc 的，不在镜像里 —— 不释放就是每次热重载漏 512 字节。
-    // 必须在字节还原之后：还原前别的线程还可能正在跳板里执行。
-    if (tramp) VirtualFree(tramp, 0, MEM_RELEASE);
-    HLog("RemoveDetour: restored %d bytes at %p (tramp %p freed)", kLen, target, tramp);
+    // 还原字节后再短暂等待，降低正在跳板中执行的线程踩到释放页的风险。
+    if (tramp)
+    {
+        Sleep(15);
+        VirtualFree(tramp, 0, MEM_RELEASE);
+    }
     return true;
 }
 
 int RemoveAllDetours()
 {
-    int n = 0;
-    for (;;)
+    void *targets[kMaxSavedPatches] = {};
+    int targetCount = 0;
     {
-        void *t = nullptr;
         CRITICAL_SECTION *lk = SavedLock();
         EnterCriticalSection(lk);
         for (int i = 0; i < kMaxSavedPatches; ++i)
-            if (g_saved[i].used) { t = g_saved[i].target; break; }
+        {
+            if (g_saved[i].used && targetCount < kMaxSavedPatches)
+                targets[targetCount++] = g_saved[i].target;
+        }
         LeaveCriticalSection(lk);
-        if (!t) break;
-        if (!RemoveDetour(t)) break;
-        ++n;
     }
-    return n;
+
+    void *tramps[kMaxSavedPatches] = {};
+    int trampCount = 0;
+    int restored = 0;
+    for (int i = 0; i < targetCount; ++i)
+    {
+        void *tramp = nullptr;
+        if (RestorePatch(targets[i], &tramp))
+        {
+            ++restored;
+            if (tramp && trampCount < kMaxSavedPatches)
+                tramps[trampCount++] = tramp;
+        }
+    }
+
+    if (trampCount > 0)
+    {
+        Sleep(50);
+        for (int i = 0; i < trampCount; ++i)
+            VirtualFree(tramps[i], 0, MEM_RELEASE);
+    }
+    return restored;
 }
 
 void *Detour(void *target, void *detour)

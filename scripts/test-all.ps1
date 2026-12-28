@@ -8,6 +8,9 @@ $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
 $ServerDir = Join-Path $Root "ak-server"
 $ServerPy = Join-Path $ServerDir ".venv\Scripts\python.exe"
+if (-not (Test-Path -LiteralPath $ServerPy)) {
+    throw "Server Python virtual environment not found: $ServerPy"
+}
 $TotalSteps = if ($NativeSmoke) { 5 } else { 4 }
 
 Write-Host "=== [1/$TotalSteps] Checking gamedata tables & versions ===" -ForegroundColor Cyan
@@ -28,7 +31,7 @@ boot = Path(r'$Root\ak-native\build\ak_bootstrap.dll')
 mod = Path(r'$Root\ak-native\build\ak_mod.dll')
 for path, required in [
     (boot, {'_ak_bootstrap_init', 'AkBoot_RequestReload', 'AkBoot_IsLoaded', 'AkBoot_GetAbiVersion'}),
-    (mod, {'AkMod_Init', 'AkMod_Tick', 'AkMod_OnGameThread', 'AkMod_DrawTabs', 'AkMod_Shutdown'}),
+    (mod, {'AkMod_Init', 'AkMod_Tick', 'AkMod_OnGameThread', 'AkMod_OnFrame', 'AkMod_DrawTabs', 'AkMod_Shutdown'}),
 ]:
     pe = lief.PE.parse(path)
     assert pe is not None, f'Failed to parse {path}'
@@ -132,15 +135,29 @@ def wait_loaded(label: str, timeout: float = 5.0) -> None:
         time.sleep(0.05)
     raise AssertionError(f'Timed out waiting for AkBoot_IsLoaded() == 1 ({label})')
 
+def wait_log_marker(marker: str, timeout: float = 5.0) -> str:
+    log_path = smoke_dir / 'ak_native.log'
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if log_path.exists():
+            text = log_path.read_text(encoding='utf-8', errors='replace')
+            if marker in text:
+                return text
+        time.sleep(0.05)
+    tail = log_path.read_text(encoding='utf-8', errors='replace')[-500:] if log_path.exists() else '<missing>'
+    raise AssertionError(f'Timed out waiting for log marker {marker!r}; tail={tail!r}')
+
 wait_loaded('initial')
-time.sleep(0.5)  # allow worker thread to finish initial ak_mod.dll load
+wait_log_marker('gen=1 initialized OK', timeout=5.0)
 dll.AkBoot_RequestReload()
 wait_loaded('after reload')
-time.sleep(0.5)  # allow worker thread to process reload request
-
-log_path = smoke_dir / 'ak_native.log'
-log_text = log_path.read_text(encoding='utf-8', errors='replace') if log_path.exists() else ''
-print(f'[OK] Native smoke passed: abi={abi}, loaded=1, reload requested, log_bytes={len(log_text)}')
+log_text = wait_log_marker('gen=2 initialized OK', timeout=5.0)
+bad_lines = [
+    ln for ln in log_text.splitlines()
+    if '[err]' in ln.lower() or 'failed' in ln.lower()
+]
+assert not bad_lines, f'Unexpected error/failure lines in ak_native.log: {bad_lines}'
+print(f'[OK] Native smoke passed: abi={abi}, loaded=1, reload gen=2 OK, log_bytes={len(log_text)}')
 "@
         if ($LASTEXITCODE -ne 0) {
             $logPath = Join-Path $smokeDir "ak_native.log"
