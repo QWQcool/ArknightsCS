@@ -166,7 +166,6 @@ bool ParseIniFile(const wchar_t *iniPath, AkConfig *cfg)
     {
         cfg->enable_net_redirect = 0;
         cfg->enable_admin_sync = 0;
-        cfg->enable_battle_trainer = 0;
     }
     return true;
 }

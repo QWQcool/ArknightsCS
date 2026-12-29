@@ -223,7 +223,7 @@ void DrawStatusTab()
     ImGui::Text("配置文件        : %s", iniSnap[0] ? iniSnap : "(默认配置，未找到 ak_native.ini)");
     if (cfgSnap.standalone_mode != 0)
         ImGui::TextColored(ImVec4(0.45f, 0.85f, 0.55f, 1.0f),
-                           "运行模式        : 独立/官服模式 (无私服/无 :8444/禁写修改器)");
+                           "运行模式        : 独立/官服模式 (无私服/无 :8444)");
     ImGui::Text("  server_url           = %s", cfgSnap.server_url);
     ImGui::Text("  admin_url            = %s", cfgSnap.admin_url);
     ImGui::Text("  custom_illust_dir    = %s", cfgSnap.custom_illust_dir);

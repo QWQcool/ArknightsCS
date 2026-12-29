@@ -1515,20 +1515,11 @@ void DrawTrainerSyncSubTab()
     auto st = ak::battle_trainer::GetState();
     const bool officialStandalone = IsOfficialStandalone();
     const bool offline = IsStandaloneOffline();
-    const bool trainerAllowed = (!officialStandalone && ak::battle_trainer::IsTrainerAllowed());
+    const bool trainerAllowed = ak::battle_trainer::IsTrainerAllowed();
     if (!offline)
         DrawToastBar();
 
-    if (officialStandalone)
-    {
-        ui::Dot(st.hooks_installed ? ui::kOk : ui::kWarn);
-        ImGui::SameLine(0, 6);
-        ImGui::TextColored(ui::kOk,
-                           "官服独立安全模式（已禁用战斗修改器写钩子与 F7–F10 热键，仅保留只读 DPS 统计与战况桥 | 遥测钩子=%d/%d | 战斗中=%s）",
-                           st.active_hooks, st.total_hooks,
-                           st.in_battle ? "是" : "否");
-    }
-    else if (!trainerAllowed)
+    if (!trainerAllowed)
     {
         ui::Dot(st.hooks_installed ? ui::kOk : ui::kWarn);
         ImGui::SameLine(0, 6);
@@ -1536,6 +1527,16 @@ void DrawTrainerSyncSubTab()
                            "战斗修改器写钩子已在配置中禁用（仅保留只读 DPS 遥测 | 遥测钩子=%d/%d | 战斗中=%s）",
                            st.active_hooks, st.total_hooks,
                            st.in_battle ? "是" : "否");
+    }
+    else if (officialStandalone)
+    {
+        ui::Dot(st.hooks_installed ? ui::kOk : ui::kWarn);
+        ImGui::SameLine(0, 6);
+        ImGui::TextColored(ui::kOk,
+                           "官服独立战斗修改器（无私服 / 无 :8444 | IL2CPP 钩子=%d/%d | 战斗中=%s | 已执行=%llu）",
+                           st.active_hooks, st.total_hooks,
+                           st.in_battle ? "是" : "否",
+                           (unsigned long long)st.commands_executed);
     }
     else if (offline)
     {
@@ -1900,26 +1901,6 @@ void DrawToolboxAndSyncTab()
 
 void DrawTabs()
 {
-    if (IsOfficialStandalone())
-    {
-        if (ImGui::BeginTabItem("实时战况 & 桥接"))
-        {
-            DrawTrainerSyncSubTab();
-            ImGui::EndTabItem();
-        }
-        if (ImGui::BeginTabItem("立绘替换"))
-        {
-            DrawIllustTab();
-            ImGui::EndTabItem();
-        }
-        if (ImGui::BeginTabItem("IL2CPP 工具箱 (只读)"))
-        {
-            ToolboxBridge_DrawTab(true);
-            ImGui::EndTabItem();
-        }
-        return;
-    }
-
     if (IsStandaloneOffline())
     {
         if (ImGui::BeginTabItem(ak::battle_trainer::IsTrainerAllowed() ? "战斗修改器" : "实时战况 & 桥接"))

@@ -683,12 +683,12 @@ std::string BuildSnapshotPayload()
     root["pid"]             = (int64_t)GetCurrentProcessId();
     root["standalone_mode"] = standalone;
 
-    // Embed live battle trainer state (read-only metadata in standalone mode)
+    // Embed live battle trainer state
     auto ts = ak::battle_trainer::GetState();
     ak::json::Value tr = ak::battle_trainer::ToAdminJsonValue();
     tr["enabled"]          = ts.enabled;
     tr["enable_hotkeys"]   = ts.enable_hotkeys;
-    tr["read_only"]        = (standalone || !ak::battle_trainer::IsTrainerAllowed());
+    tr["read_only"]        = !ak::battle_trainer::IsTrainerAllowed();
     tr["il2cpp_ready"]     = ts.il2cpp_ready;
     tr["hooks_installed"]  = ts.hooks_installed;
     tr["active_hooks"]     = ts.active_hooks;
@@ -717,7 +717,7 @@ std::string BuildStatusPayload()
     st["schema"]          = 1;
     st["mode"]            = mode;
     st["standalone_mode"] = standalone;
-    st["trainer_allowed"] = (!standalone && ak::battle_trainer::IsTrainerAllowed());
+    st["trainer_allowed"] = ak::battle_trainer::IsTrainerAllowed();
     st["port"]            = (int)g_port.load(std::memory_order_relaxed);
     st["pid"]             = (int64_t)GetCurrentProcessId();
     st["admin_url"]       = adminUrl;
@@ -726,12 +726,12 @@ std::string BuildStatusPayload()
     return ak::json::Dump(st);
 }
 
-HttpReply HandleTrainerStatePost(const std::string &body, bool standalone)
+HttpReply HandleTrainerStatePost(const std::string &body, bool /*standalone*/)
 {
-    if (standalone || !ak::battle_trainer::IsTrainerAllowed())
+    if (!ak::battle_trainer::IsTrainerAllowed())
     {
         return HttpReply{403, "Forbidden", "application/json; charset=utf-8",
-                         "{\"ok\":false,\"error\":\"disabled_in_standalone_mode\"}"};
+                         "{\"ok\":false,\"error\":\"trainer_disabled\"}"};
     }
 
     ak::json::Value req;
@@ -783,7 +783,7 @@ HttpReply HandleTrainerStatePost(const std::string &body, bool standalone)
     return HttpReply{200, "OK", "application/json; charset=utf-8", "{\"ok\":true}"};
 }
 
-HttpReply HandleTrainerCommandPost(const std::string &body, bool standalone)
+HttpReply HandleTrainerCommandPost(const std::string &body, bool /*standalone*/)
 {
     ak::json::Value req;
     if (!ak::json::Parse(body, req) || !req.IsObject())
@@ -808,10 +808,10 @@ HttpReply HandleTrainerCommandPost(const std::string &body, bool standalone)
                          "{\"ok\":false,\"error\":\"unknown_command\"}"};
     }
 
-    if (standalone || !ak::battle_trainer::IsTrainerAllowed())
+    if (!ak::battle_trainer::IsTrainerAllowed())
     {
         return HttpReply{403, "Forbidden", "application/json; charset=utf-8",
-                         "{\"ok\":false,\"error\":\"disabled_in_standalone_mode\"}"};
+                         "{\"ok\":false,\"error\":\"trainer_disabled\"}"};
     }
 
     bool ok = false;

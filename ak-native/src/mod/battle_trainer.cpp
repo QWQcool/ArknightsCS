@@ -1444,7 +1444,7 @@ void InstallBattleHooks()
     TryHook(g_clsBattleCtrl, "OnCharacterFinished", 2, (void *)DetourBcOnCharFinished, g_origBcOnCharFinishedRaw, active, total);
     TryHook(clsEntity, "ApplyModifier", 2, (void *)DetourEntApplyMod, g_origEntApplyModRaw, active, total);
 
-    // Install all 43 write/cheat detours ONLY when standalone_mode == 0 && enable_battle_trainer != 0
+    // Install all 43 write/cheat detours whenever enable_battle_trainer != 0 (both Private Server and Standalone)
     if (allowTrainer)
     {
         TryHook(g_clsBattleCtrl, "GetRemainingAvailableCharacterCnt", 1, (void *)DetourBcGetAvailCnt, g_origBcGetAvailCntRaw, active, total);
@@ -1532,7 +1532,7 @@ void InstallBattleHooks()
 bool Init(const AkConfig *cfg)
 {
     const bool standalone   = (cfg && cfg->standalone_mode != 0);
-    const bool allowTrainer = (!standalone && cfg && cfg->enable_battle_trainer != 0);
+    const bool allowTrainer = (cfg && cfg->enable_battle_trainer != 0);
 
     std::lock_guard<std::mutex> lk(g_mu);
     g_standaloneMode.store(standalone, std::memory_order_release);
