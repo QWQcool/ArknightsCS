@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "id": "char_1037_amiya3_sale#13",
+  "safe_id": "char_1037_amiya3_sale__13",
+  "char_id": "char_1037_amiya3",
+  "spine_version": "3.8.99",
+  "format": "skel",
+  "skel_file": "model.skel",
+  "atlas_file": "model.atlas",
+  "textures": [
+    "page_0.png"
+  ],
+  "pma": false,
+  "scale": 1.0,
+  "animations": [
+    "Idle",
+    "Interact",
+    "Special"
+  ],
+  "default_idle": "Idle",
+  "start_anim": null,
+  "interact_anims": [
+    "Interact",
+    "Special"
+  ]
+}

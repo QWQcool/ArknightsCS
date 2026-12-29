@@ -1,0 +1,2100 @@
+#!/usr/bin/env python3
+"""Zero-Config Local Arknights Asset Extractor for ArknightsCS Launcher.
+
+Extracts official local Arknights PC client assets on demand into a local cache:
+  - Dynamic Spine 3.8 characters (arts/dynchars/char_*.ab)
+  - Static HD character portraits (chararts/char_*.ab)
+  - Official home lobby backgrounds (arts/ui/homebackground/wrapper/bg_*.ab)
+  - Official operator voice clips (audio/sound_beta_2/voice_cn/ & voice/)
+
+Always prints a single UTF-8 JSON object to stdout.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import struct
+import sys
+import traceback
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, ByteString
+
+if TYPE_CHECKING:
+    from PIL import Image as PILImage
+
+SCHEMA_VERSION = 1
+
+DEFAULT_DYNCHAR_PREFS = [
+    "char_1037_amiya3_sale#13",
+    "char_1001_amiya2_sale#16",
+    "char_1012_skadi2_2",
+]
+
+DEFAULT_HOMEBG_PREFS = [
+    "bg_laterano_1",
+    "bg_lonetrail_1",
+    "bg_elitelounge_1",
+    "bg_anniversary_1",
+    "bg_rhodes_day",
+]
+
+PROFESSION_PATCH_TAG = {
+    "MEDIC": "医疗",
+    "WARRIOR": "近卫",
+    "CASTER": "术师",
+    "SNIPER": "狙击",
+    "TANK": "重装",
+    "SUPPORT": "辅助",
+    "SPECIAL": "特种",
+    "PIONEER": "先锋",
+}
+
+CURATED_VOICE_ORDER: list[tuple[str, str]] = [
+    ("CN_042", "greeting"),
+    ("CN_001", "greeting"),
+    ("CN_034", "touch"),
+    ("CN_036", "touch"),
+    ("CN_002", "talk"),
+    ("CN_003", "talk"),
+    ("CN_004", "talk"),
+    ("CN_007", "talk"),
+    ("CN_008", "talk"),
+    ("CN_010", "idle"),
+    ("CN_011", "greeting"),
+    ("CN_037", "title"),
+]
+
+_UNITYPY_PATCHED = False
+
+
+# ---------------------------------------------------------------------------
+# Arknights Custom LZ4AK Decompressor (UnityFS CompressionFlags.LZHAM = 4)
+# ---------------------------------------------------------------------------
+
+def decompress_lz4ak(data: ByteString, uncompressed_size: int) -> bytes:
+    """Decompress an Arknights v2.5+ LZ4AK block (swapped token nibbles + BE offset)."""
+    mv = memoryview(data)
+    ip = 0
+    end = len(mv)
+    out = bytearray(uncompressed_size)
+    op = 0
+
+    while ip < end:
+        token = mv[ip]
+        ip += 1
+        lit_len = token & 0x0F
+        match_len = (token >> 4) & 0x0F
+
+        if lit_len == 15:
+            while ip < end:
+                b = mv[ip]
+                ip += 1
+                lit_len += b
+                if b != 255:
+                    break
+
+        if lit_len:
+            if ip + lit_len > end or op + lit_len > uncompressed_size:
+                raise ValueError(
+                    f"LZ4AK literal out of bounds: ip={ip}+{lit_len}/{end}, op={op}+{lit_len}/{uncompressed_size}"
+                )
+            out[op : op + lit_len] = mv[ip : ip + lit_len]
+            op += lit_len
+            ip += lit_len
+
+        if ip >= end:
+            break
+
+        if ip + 2 > end:
+            raise ValueError("LZ4AK truncated match offset")
+        offset = (mv[ip] << 8) | mv[ip + 1]
+        ip += 2
+        if offset == 0 or offset > op:
+            raise ValueError(f"LZ4AK invalid match offset {offset} at op={op}")
+
+        if match_len == 15:
+            while ip < end:
+                b = mv[ip]
+                ip += 1
+                match_len += b
+                if b != 255:
+                    break
+        match_len += 4
+
+        if op + match_len > uncompressed_size:
+            raise ValueError(
+                f"LZ4AK match out of bounds: op={op}+{match_len}>{uncompressed_size}"
+            )
+
+        src = op - offset
+        if offset >= match_len:
+            out[op : op + match_len] = out[src : src + match_len]
+            op += match_len
+        else:
+            rem = match_len
+            while rem > 0:
+                chunk = min(offset, rem)
+                out[op : op + chunk] = out[src : src + chunk]
+                op += chunk
+                src += chunk
+                rem -= chunk
+
+    return bytes(out)
+
+
+def _load_unitypy():
+    """Import UnityPy lazily and register Arknights LZ4AK block decompression."""
+    global _UNITYPY_PATCHED
+    import UnityPy  # type: ignore
+
+    if not _UNITYPY_PATCHED:
+        from UnityPy.enums.BundleFile import CompressionFlags  # type: ignore
+        from UnityPy.helpers import CompressionHelper  # type: ignore
+
+        CompressionHelper.DECOMPRESSION_MAP[CompressionFlags.LZHAM] = decompress_lz4ak
+        _UNITYPY_PATCHED = True
+    return UnityPy
+
+
+# ---------------------------------------------------------------------------
+# Safe IDs, Paths & Atomic I/O
+# ---------------------------------------------------------------------------
+
+def sanitize_id(raw_id: str) -> str:
+    """Validate an asset ID against traversal and map it to a URL/FS-safe slug.
+
+    Replaces `#` with `__` and any char outside `[A-Za-z0-9._-]` with `_` so
+    filenames and `/cache/...` URLs never contain URL fragment characters.
+    """
+    if not isinstance(raw_id, str):
+        raise ValueError("asset id must be a string")
+    cleaned = raw_id.strip()
+    if not cleaned or len(cleaned) > 128:
+        raise ValueError("asset id is empty or too long")
+    if (
+        "\x00" in cleaned
+        or "/" in cleaned
+        or "\\" in cleaned
+        or ".." in cleaned
+        or cleaned.startswith(".")
+    ):
+        raise ValueError(f"invalid asset id: {raw_id!r}")
+    slug = cleaned.replace("#", "__")
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "_", slug).strip("._")
+    if not slug or ".." in slug:
+        raise ValueError(f"invalid asset id after sanitization: {raw_id!r}")
+    return slug
+
+
+def ensure_within(base: Path, target: Path) -> Path:
+    base_res = base.resolve()
+    target_res = target.resolve()
+    if base_res != target_res and base_res not in target_res.parents:
+        raise ValueError(f"path escapes cache root: {target}")
+    return target_res
+
+
+def atomic_write_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    try:
+        tmp.write_bytes(data)
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+
+def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    raw = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+    atomic_write_bytes(path, raw)
+
+
+def resolve_ab_roots(game_dir_arg: str) -> tuple[Path | None, Path | None, Path | None]:
+    """Resolve (game_root, streaming_ab_root, persistent_ab_root) from exe/dir/AB path."""
+    if not game_dir_arg:
+        return None, None, None
+    p = Path(game_dir_arg)
+    if p.is_file():
+        p = p.parent
+
+    if not p.exists():
+        return p, None, None
+
+    # Direct AB root (e.g. .../AB/Windows or a mock AB root with arts/chararts)
+    if (p / "arts").is_dir() or (p / "chararts").is_dir():
+        streaming = p
+        # Try to derive game_root & persistent root if standard layout
+        game_root = p
+        persistent: Path | None = None
+        parts_lower = [x.lower() for x in p.parts]
+        if "arknights_data" in parts_lower:
+            idx = parts_lower.index("arknights_data")
+            ak_data = Path(*p.parts[: idx + 1])
+            game_root = ak_data.parent
+            cand_pd = ak_data / "PersistentData" / "Bundles"
+            if cand_pd.is_dir():
+                persistent = cand_pd
+        return game_root, streaming, persistent
+
+    # Check Arknights_Data or game_root
+    ak_data = p if p.name.lower() == "arknights_data" else (p / "Arknights_Data")
+    if ak_data.is_dir():
+        game_root = ak_data.parent
+        streaming = ak_data / "StreamingAssets" / "AB" / "Windows"
+        persistent = ak_data / "PersistentData" / "Bundles"
+        return (
+            game_root,
+            streaming if streaming.is_dir() else None,
+            persistent if persistent.is_dir() else None,
+        )
+
+    return p, None, None
+
+
+def default_excel_dir() -> Path:
+    return Path(__file__).resolve().parent.parent / "ak-server" / "res" / "excel"
+
+
+# ---------------------------------------------------------------------------
+# Image Helpers: Split RGB + [alpha] Compositing, PMA Check, Luma Glass Tone
+# ---------------------------------------------------------------------------
+
+def _load_pil_image():
+    """Import Pillow lazily so offline CI and cache/catalog operations need no PIL."""
+    from PIL import Image
+
+    return Image
+
+
+def merge_rgb_alpha(
+    rgb_img: PILImage.Image, alpha_img: PILImage.Image | None
+) -> PILImage.Image:
+    """Composite an RGB/RGBA image with an optional Arknights `[alpha]` mask image.
+
+    Arknights split-alpha masks store opacity in the RGB luminance channels (often
+    at half resolution compared to the RGB texture).
+    """
+    Image = _load_pil_image()
+    rgba = rgb_img.convert("RGBA")
+    if alpha_img is None:
+        return rgba
+
+    mask_src = alpha_img
+    if mask_src.size != rgba.size:
+        mask_src = mask_src.resize(rgba.size, Image.Resampling.BILINEAR)
+
+    if mask_src.mode in ("L", "1"):
+        alpha_band = mask_src.convert("L")
+    else:
+        # Arknights [alpha] DXT1/BC7 textures carry the grayscale mask in RGB channels.
+        alpha_band = mask_src.convert("RGB").convert("L")
+
+    rgba.putalpha(alpha_band)
+    return rgba
+
+
+def detect_pma(img: PILImage.Image) -> bool:
+    """Heuristically detect whether an RGBA Spine atlas texture uses premultiplied alpha."""
+    rgba = img.convert("RGBA")
+    raw = rgba.tobytes()
+    total_px = len(raw) // 4
+    if total_px == 0:
+        return False
+    stride = max(1, total_px // 4096)
+    semi = 0
+    exceed = 0
+    for i in range(0, total_px, stride):
+        off = i * 4
+        r, g, b, a = raw[off], raw[off + 1], raw[off + 2], raw[off + 3]
+        if 8 < a < 220:
+            semi += 1
+            if max(r, g, b) > a + 10:
+                exceed += 1
+    if semi < 24:
+        return False
+    # Straight alpha routinely has RGB > alpha on anti-aliased bright edges.
+    return exceed <= semi * 0.05
+
+
+def compute_avg_luma(img: PILImage.Image) -> float:
+    """Compute average Rec.709 perceived luminance (0.0 .. 255.0)."""
+    Image = _load_pil_image()
+    small = img.convert("RGB")
+    if small.width > 320 or small.height > 320:
+        small = small.copy()
+        small.thumbnail((320, 320), Image.Resampling.BILINEAR)
+    raw = small.tobytes()
+    n = len(raw) // 3
+    if n == 0:
+        return 0.0
+    total = 0.0
+    for i in range(0, len(raw), 3):
+        total += 0.2126 * raw[i] + 0.7152 * raw[i + 1] + 0.0722 * raw[i + 2]
+    return round(total / n, 2)
+
+
+def classify_glass_tone(avg_luma: float, threshold: float = 125.0) -> str:
+    """Map background perceived luminance to adaptive Terra Glass tone."""
+    return "light" if avg_luma >= threshold else "dark"
+
+
+# ---------------------------------------------------------------------------
+# Pure-Python Spine 3.8 Binary (.skel) Metadata & Animation Name Reader
+# ---------------------------------------------------------------------------
+
+class _Spine38Reader:
+    def __init__(self, data: bytes):
+        self.data = data
+        self.pos = 0
+        self.end = len(data)
+        self.strings: list[str | None] = []
+
+    def read_byte(self) -> int:
+        b = self.data[self.pos]
+        self.pos += 1
+        return b
+
+    def read_bool(self) -> bool:
+        return self.read_byte() != 0
+
+    def read_int32(self) -> int:
+        v = struct.unpack_from(">i", self.data, self.pos)[0]
+        self.pos += 4
+        return v
+
+    def read_float(self) -> float:
+        v = struct.unpack_from(">f", self.data, self.pos)[0]
+        self.pos += 4
+        return v
+
+    def read_short(self) -> int:
+        v = struct.unpack_from(">H", self.data, self.pos)[0]
+        self.pos += 2
+        return v
+
+    def read_varint(self, optimize_positive: bool = True) -> int:
+        b = self.read_byte()
+        res = b & 0x7F
+        if b & 0x80:
+            b = self.read_byte()
+            res |= (b & 0x7F) << 7
+            if b & 0x80:
+                b = self.read_byte()
+                res |= (b & 0x7F) << 14
+                if b & 0x80:
+                    b = self.read_byte()
+                    res |= (b & 0x7F) << 21
+                    if b & 0x80:
+                        b = self.read_byte()
+                        res |= (b & 0x7F) << 28
+        if not optimize_positive:
+            res = (res >> 1) ^ -(res & 1)
+        return res
+
+    def read_string(self) -> str | None:
+        n = self.read_varint(True)
+        if n == 0:
+            return None
+        if n == 1:
+            return ""
+        n -= 1
+        s = self.data[self.pos : self.pos + n].decode("utf-8", errors="replace")
+        self.pos += n
+        return s
+
+    def read_string_ref(self) -> str | None:
+        idx = self.read_varint(True)
+        if idx == 0:
+            return None
+        return self.strings[idx - 1]
+
+    def skip_bytes(self, n: int) -> None:
+        self.pos += n
+
+    def skip_float_array(self, n: int) -> None:
+        self.pos += n * 4
+
+    def skip_short_array(self) -> None:
+        n = self.read_varint(True)
+        self.pos += n * 2
+
+    def skip_vertices(self, vertex_count: int) -> None:
+        if not self.read_bool():
+            self.skip_float_array(vertex_count << 1)
+            return
+        for _ in range(vertex_count):
+            bone_count = self.read_varint(True)
+            for _ in range(bone_count):
+                self.read_varint(True)
+                self.skip_bytes(12)  # 3 floats
+
+    def skip_curve(self) -> None:
+        ctype = self.read_byte()
+        if ctype == 2:  # CURVE_BEZIER
+            self.skip_bytes(16)  # 4 floats
+
+
+def parse_spine38_skel_meta(data: bytes) -> dict[str, Any]:
+    """Parse Spine 3.8 binary `.skel` header and animation names in pure Python."""
+    r = _Spine38Reader(data)
+    skel_hash = r.read_string() or ""
+    version = r.read_string() or "3.8"
+    meta: dict[str, Any] = {
+        "hash": skel_hash,
+        "version": version,
+        "animations": [],
+    }
+    try:
+        r.skip_bytes(16)  # x, y, width, height
+        nonessential = r.read_bool()
+        if nonessential:
+            r.skip_bytes(4)  # fps
+            r.read_string()  # imagesPath
+            r.read_string()  # audioPath
+
+        # Strings table
+        n = r.read_varint(True)
+        for _ in range(n):
+            r.strings.append(r.read_string())
+
+        # Bones
+        n = r.read_varint(True)
+        for i in range(n):
+            r.read_string()
+            if i != 0:
+                r.read_varint(True)
+            r.skip_bytes(32)  # 8 floats
+            r.read_varint(True)  # transformMode
+            r.read_bool()  # skinRequired
+            if nonessential:
+                r.skip_bytes(4)  # color
+
+        # Slots
+        n = r.read_varint(True)
+        for _ in range(n):
+            r.read_string()
+            r.read_varint(True)
+            r.skip_bytes(8)  # color, darkColor
+            r.read_string_ref()
+            r.read_varint(True)
+
+        # IK constraints
+        n = r.read_varint(True)
+        for _ in range(n):
+            r.read_string()
+            r.read_varint(True)
+            r.read_bool()
+            nn = r.read_varint(True)
+            for _ in range(nn):
+                r.read_varint(True)
+            r.read_varint(True)  # target
+            r.skip_bytes(8)  # mix, softness
+            r.skip_bytes(4)  # bendDirection, compress, stretch, uniform
+
+        # Transform constraints
+        n = r.read_varint(True)
+        for _ in range(n):
+            r.read_string()
+            r.read_varint(True)
+            r.read_bool()
+            nn = r.read_varint(True)
+            for _ in range(nn):
+                r.read_varint(True)
+            r.read_varint(True)  # target
+            r.skip_bytes(2)  # local, relative
+            r.skip_bytes(40)  # 10 floats
+
+        # Path constraints
+        n = r.read_varint(True)
+        for _ in range(n):
+            r.read_string()
+            r.read_varint(True)
+            r.read_bool()
+            nn = r.read_varint(True)
+            for _ in range(nn):
+                r.read_varint(True)
+            r.read_varint(True)  # target
+            r.read_varint(True)  # positionMode
+            r.read_varint(True)  # spacingMode
+            r.read_varint(True)  # rotateMode
+            r.skip_bytes(20)  # 5 floats
+
+        # Skins (default + named)
+        def skip_skin(default_skin: bool) -> None:
+            if default_skin:
+                slot_count = r.read_varint(True)
+                if slot_count == 0:
+                    return
+            else:
+                r.read_string_ref()
+                for _ in range(r.read_varint(True)):
+                    r.read_varint(True)
+                for _ in range(r.read_varint(True)):
+                    r.read_varint(True)
+                for _ in range(r.read_varint(True)):
+                    r.read_varint(True)
+                for _ in range(r.read_varint(True)):
+                    r.read_varint(True)
+                slot_count = r.read_varint(True)
+
+            for _ in range(slot_count):
+                r.read_varint(True)  # slotIndex
+                for _ in range(r.read_varint(True)):
+                    r.read_string_ref()  # attachmentName
+                    r.read_string_ref()  # name
+                    atype = r.read_byte()
+                    if atype == 0:  # Region
+                        r.read_string_ref()
+                        r.skip_bytes(32)  # 7 floats + int32 color
+                    elif atype == 1:  # BoundingBox
+                        vc = r.read_varint(True)
+                        r.skip_vertices(vc)
+                        if nonessential:
+                            r.skip_bytes(4)
+                    elif atype == 2:  # Mesh
+                        r.read_string_ref()
+                        r.skip_bytes(4)  # color
+                        vc = r.read_varint(True)
+                        r.skip_float_array(vc << 1)
+                        r.skip_short_array()
+                        r.skip_vertices(vc)
+                        r.read_varint(True)  # hullLength
+                        if nonessential:
+                            r.skip_short_array()
+                            r.skip_bytes(8)  # width, height
+                    elif atype == 3:  # LinkedMesh
+                        r.read_string_ref()
+                        r.skip_bytes(4)  # color
+                        r.read_string_ref()  # skinName
+                        r.read_string_ref()  # parent
+                        r.read_bool()  # inheritDeform
+                        if nonessential:
+                            r.skip_bytes(8)
+                    elif atype == 4:  # Path
+                        r.skip_bytes(2)  # closed, constantSpeed
+                        vc = r.read_varint(True)
+                        r.skip_vertices(vc)
+                        r.skip_float_array(vc // 3)
+                        if nonessential:
+                            r.skip_bytes(4)
+                    elif atype == 5:  # Point
+                        r.skip_bytes(12)  # 3 floats
+                        if nonessential:
+                            r.skip_bytes(4)
+                    elif atype == 6:  # Clipping
+                        r.read_varint(True)  # endSlotIndex
+                        vc = r.read_varint(True)
+                        r.skip_vertices(vc)
+                        if nonessential:
+                            r.skip_bytes(4)
+                    else:
+                        raise ValueError(f"unknown attachment type {atype}")
+
+        skip_skin(True)
+        extra_skins = r.read_varint(True)
+        for _ in range(extra_skins):
+            skip_skin(False)
+
+        # Events
+        event_has_audio: list[bool] = []
+        n = r.read_varint(True)
+        for _ in range(n):
+            r.read_string_ref()
+            r.read_varint(False)
+            r.skip_bytes(4)  # float
+            r.read_string()
+            audio_path = r.read_string()
+            has_audio = audio_path is not None
+            event_has_audio.append(has_audio)
+            if has_audio:
+                r.skip_bytes(8)  # volume, balance
+
+        # Animations
+        anims: list[str] = []
+        anim_count = r.read_varint(True)
+        for _ in range(anim_count):
+            anim_name = r.read_string() or ""
+            anims.append(anim_name)
+
+            # Slot timelines
+            for _ in range(r.read_varint(True)):
+                r.read_varint(True)  # slotIndex
+                for _ in range(r.read_varint(True)):
+                    tl_type = r.read_byte()
+                    fc = r.read_varint(True)
+                    if tl_type == 0:  # SLOT_ATTACHMENT
+                        for _ in range(fc):
+                            r.skip_bytes(4)
+                            r.read_string_ref()
+                    elif tl_type == 1:  # SLOT_COLOR
+                        for fi in range(fc):
+                            r.skip_bytes(8)  # float + int32
+                            if fi < fc - 1:
+                                r.skip_curve()
+                    elif tl_type == 2:  # SLOT_TWO_COLOR
+                        for fi in range(fc):
+                            r.skip_bytes(12)  # float + 2 int32
+                            if fi < fc - 1:
+                                r.skip_curve()
+
+            # Bone timelines
+            for _ in range(r.read_varint(True)):
+                r.read_varint(True)  # boneIndex
+                for _ in range(r.read_varint(True)):
+                    tl_type = r.read_byte()
+                    fc = r.read_varint(True)
+                    if tl_type == 0:  # BONE_ROTATE
+                        for fi in range(fc):
+                            r.skip_bytes(8)  # 2 floats
+                            if fi < fc - 1:
+                                r.skip_curve()
+                    else:  # TRANSLATE / SCALE / SHEAR
+                        for fi in range(fc):
+                            r.skip_bytes(12)  # 3 floats
+                            if fi < fc - 1:
+                                r.skip_curve()
+
+            # IK timelines
+            for _ in range(r.read_varint(True)):
+                r.read_varint(True)
+                fc = r.read_varint(True)
+                for fi in range(fc):
+                    r.skip_bytes(15)  # 3 floats + byte + 2 bools
+                    if fi < fc - 1:
+                        r.skip_curve()
+
+            # Transform timelines
+            for _ in range(r.read_varint(True)):
+                r.read_varint(True)
+                fc = r.read_varint(True)
+                for fi in range(fc):
+                    r.skip_bytes(20)  # 5 floats
+                    if fi < fc - 1:
+                        r.skip_curve()
+
+            # Path timelines
+            for _ in range(r.read_varint(True)):
+                r.read_varint(True)
+                for _ in range(r.read_varint(True)):
+                    tl_type = r.read_byte()
+                    fc = r.read_varint(True)
+                    frame_bytes = 12 if tl_type == 2 else 8
+                    for fi in range(fc):
+                        r.skip_bytes(frame_bytes)
+                        if fi < fc - 1:
+                            r.skip_curve()
+
+            # Deform timelines
+            for _ in range(r.read_varint(True)):
+                r.read_varint(True)  # skinIndex
+                for _ in range(r.read_varint(True)):
+                    r.read_varint(True)  # slotIndex
+                    for _ in range(r.read_varint(True)):
+                        r.read_string_ref()  # attachmentName
+                        fc = r.read_varint(True)
+                        for fi in range(fc):
+                            r.skip_bytes(4)  # time
+                            end_count = r.read_varint(True)
+                            if end_count != 0:
+                                r.read_varint(True)  # start
+                                r.skip_float_array(end_count)
+                            if fi < fc - 1:
+                                r.skip_curve()
+
+            # DrawOrder timeline
+            dc = r.read_varint(True)
+            for _ in range(dc):
+                r.skip_bytes(4)  # time
+                oc = r.read_varint(True)
+                for _ in range(oc):
+                    r.read_varint(True)
+                    r.read_varint(True)
+
+            # Event timeline
+            ec = r.read_varint(True)
+            for _ in range(ec):
+                r.skip_bytes(4)  # time
+                ev_idx = r.read_varint(True)
+                r.read_varint(False)
+                r.skip_bytes(4)
+                if r.read_bool():
+                    r.read_string()
+                if 0 <= ev_idx < len(event_has_audio) and event_has_audio[ev_idx]:
+                    r.skip_bytes(8)
+
+        meta["animations"] = anims
+    except Exception:
+        # Keep parsed version even if an exotic skeleton fails full timeline walk
+        pass
+    return meta
+
+
+def classify_animations(animations: list[str]) -> tuple[str | None, str | None, list[str]]:
+    """Determine (default_idle, start_anim, interact_anims) from Spine animation list."""
+    if not animations:
+        return "Idle", None, []
+
+    lower_map = {a.lower(): a for a in animations}
+    default_idle = (
+        lower_map.get("idle")
+        or lower_map.get("default")
+        or lower_map.get("relax")
+        or animations[0]
+    )
+    start_anim = lower_map.get("start")
+
+    interact_anims: list[str] = []
+    for pref in ("interact", "special", "start"):
+        cand = lower_map.get(pref)
+        if cand and cand != default_idle and cand not in interact_anims:
+            interact_anims.append(cand)
+    for a in animations:
+        if a != default_idle and a not in interact_anims:
+            interact_anims.append(a)
+
+    return default_idle, start_anim, interact_anims
+
+
+# ---------------------------------------------------------------------------
+# Excel Metadata Loaders (100% Optional & Offline-Safe)
+# ---------------------------------------------------------------------------
+
+def _read_json_optional(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {}
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def _parse_rarity(val: Any) -> int:
+    if isinstance(val, int):
+        return val
+    if isinstance(val, str):
+        m = re.search(r"(\d+)", val)
+        if m:
+            return int(m.group(1))
+    return 0
+
+
+def load_excel_metadata(excel_dir: Path | None) -> dict[str, Any]:
+    """Load operator, patch-operator, skin, and homebg metadata if `res/excel/` exists."""
+    chars: dict[str, dict[str, Any]] = {}
+    dyn_skins: dict[str, dict[str, Any]] = {}
+    home_bgs: dict[str, dict[str, Any]] = {}
+
+    if not excel_dir or not excel_dir.is_dir():
+        return {"chars": chars, "dyn_skins": dyn_skins, "home_bgs": home_bgs}
+
+    ct = _read_json_optional(excel_dir / "character_table.json")
+    for cid, entry in ct.items():
+        if not isinstance(entry, dict) or not cid.startswith("char_"):
+            continue
+        chars[cid] = {
+            "name": entry.get("name") or cid,
+            "appellation": entry.get("appellation") or "",
+            "rarity": _parse_rarity(entry.get("rarity")),
+            "profession": entry.get("profession") or "",
+        }
+
+    cpt = _read_json_optional(excel_dir / "char_patch_table.json")
+    for cid, entry in cpt.get("patchChars", {}).items():
+        if not isinstance(entry, dict):
+            continue
+        base_name = entry.get("name") or cid
+        prof = entry.get("profession") or ""
+        tag = PROFESSION_PATCH_TAG.get(prof, "")
+        display_name = f"{base_name}({tag})" if tag and tag not in base_name else base_name
+        chars[cid] = {
+            "name": display_name,
+            "appellation": entry.get("appellation") or "",
+            "rarity": _parse_rarity(entry.get("rarity")),
+            "profession": prof,
+        }
+
+    st = _read_json_optional(excel_dir / "skin_table.json")
+    for skin_id, entry in st.get("charSkins", {}).items():
+        if not isinstance(entry, dict):
+            continue
+        dyn_id = entry.get("dynIllustId") or ""
+        if dyn_id.startswith("dyn_illust_"):
+            dyn_key = dyn_id[len("dyn_illust_") :]
+        else:
+            dyn_key = dyn_id
+        disp = entry.get("displaySkin") or {}
+        skin_info = {
+            "char_id": entry.get("charId") or "",
+            "skin_id": skin_id,
+            "skin_name": disp.get("skinName") or "",
+            "skin_group": disp.get("skinGroupName") or "",
+            "model_name": disp.get("modelName") or "",
+        }
+        if dyn_key:
+            dyn_skins[dyn_key] = skin_info
+        portrait_id = entry.get("portraitId") or ""
+        if portrait_id and portrait_id not in dyn_skins:
+            dyn_skins[portrait_id] = skin_info
+
+    dmt = _read_json_optional(excel_dir / "display_meta_table.json")
+    for item in dmt.get("homeBackgroundData", {}).get("homeBgDataList", []):
+        if not isinstance(item, dict):
+            continue
+        bg_id = item.get("bgId")
+        if bg_id:
+            home_bgs[bg_id] = {
+                "name": item.get("bgName") or bg_id,
+                "desc": item.get("bgDes") or "",
+                "bg_type": item.get("bgType") or "BASE",
+            }
+
+    return {"chars": chars, "dyn_skins": dyn_skins, "home_bgs": home_bgs}
+
+
+def infer_char_id_from_dynchar(dyn_id: str) -> str:
+    """Derive base `char_XXXX_codename` from a dynchar bundle ID."""
+    m = re.match(r"^(char_\d+_[a-zA-Z0-9]+)", dyn_id)
+    return m.group(1) if m else dyn_id
+
+
+def humanize_id(raw_id: str) -> str:
+    cleaned = re.sub(r"^(bg_|char_\d+_)", "", raw_id)
+    cleaned = cleaned.replace("#", " ").replace("_", " ").strip()
+    return cleaned.title() if cleaned else raw_id
+
+
+# ---------------------------------------------------------------------------
+# Bundle Discovery Helpers (PersistentData overrides StreamingAssets)
+# ---------------------------------------------------------------------------
+
+def _iter_roots(streaming: Path | None, persistent: Path | None) -> list[Path]:
+    """Return existing roots in base-first order so persistent overrides streaming."""
+    roots: list[Path] = []
+    if streaming and streaming.is_dir():
+        roots.append(streaming)
+    if persistent and persistent.is_dir():
+        roots.append(persistent)
+    return roots
+
+
+def scan_dynchar_bundles(streaming: Path | None, persistent: Path | None) -> dict[str, Path]:
+    found: dict[str, Path] = {}
+    for root in _iter_roots(streaming, persistent):
+        d = root / "arts" / "dynchars"
+        if not d.is_dir():
+            continue
+        for f in sorted(d.glob("char_*.ab")):
+            if f.is_file():
+                found[f.stem] = f
+    return found
+
+
+def scan_charart_bundles(streaming: Path | None, persistent: Path | None) -> dict[str, Path]:
+    found: dict[str, Path] = {}
+    for root in _iter_roots(streaming, persistent):
+        d = root / "chararts"
+        if not d.is_dir():
+            continue
+        for f in sorted(d.glob("char_*.ab")):
+            if f.is_file():
+                found[f.stem] = f
+    return found
+
+
+def scan_homebg_bundles(streaming: Path | None, persistent: Path | None) -> dict[str, Path]:
+    found: dict[str, Path] = {}
+    for root in _iter_roots(streaming, persistent):
+        for rel in (
+            Path("arts") / "ui" / "homebackground" / "wrapper",
+            Path("arts") / "ui" / "homebackground",
+        ):
+            d = root / rel
+            if not d.is_dir():
+                continue
+            for f in sorted(d.glob("*.ab")):
+                if not f.is_file():
+                    continue
+                low = f.name.lower()
+                if "_hub" in low or low.startswith("home_background_"):
+                    continue
+                bg_id = f.name.split(".")[0]
+                if bg_id:
+                    found[bg_id] = f
+    return found
+
+
+def scan_voice_dirs(streaming: Path | None, persistent: Path | None) -> dict[str, list[Path]]:
+    """Map normalized language code (`cn`, `jp`, ...) -> ordered list of voice bundle dirs (override first)."""
+    lang_map: dict[str, list[Path]] = {}
+    dir_to_lang = {
+        "voice_cn": "cn",
+        "voice": "jp",
+        "voice_en": "en",
+        "voice_kr": "kr",
+        "voice_custom": "custom",
+    }
+    # Add persistent first so lookups prefer persistent over streaming
+    for root in reversed(_iter_roots(streaming, persistent)):
+        vroot = root / "audio" / "sound_beta_2"
+        if not vroot.is_dir():
+            continue
+        for sub in sorted(vroot.iterdir()):
+            if not sub.is_dir():
+                continue
+            lang = dir_to_lang.get(sub.name.lower())
+            if not lang:
+                continue
+            if any(sub.glob("*.ab")):
+                lang_map.setdefault(lang, []).append(sub)
+    return lang_map
+
+
+def find_voice_bundle(
+    char_id: str, lang: str, voice_dirs: dict[str, list[Path]]
+) -> tuple[Path | None, str]:
+    """Locate the best voice `.ab` bundle for `char_id` in `lang` (falling back for alters/skins)."""
+    dirs = voice_dirs.get(lang, [])
+    if not dirs:
+        return None, char_id
+
+    base_char = infer_char_id_from_dynchar(char_id)
+    candidates: list[str] = []
+    for c in (char_id, base_char):
+        if c and c not in candidates:
+            candidates.append(c)
+    # Alter Amiya fallback if dedicated voice bundle wasn't downloaded
+    if base_char in ("char_1037_amiya3", "char_1001_amiya2"):
+        candidates.append("char_002_amiya")
+
+    for cand in candidates:
+        for d in dirs:
+            exact = d / f"{cand}.ab"
+            if exact.is_file():
+                return exact, cand
+            # Hashed bundles: char_1037_amiya3.<hash>.ab
+            matches = sorted(d.glob(f"{cand}.*.ab"))
+            for m in matches:
+                if m.name.split(".")[0] == cand:
+                    return m, cand
+    return None, char_id
+
+
+# ---------------------------------------------------------------------------
+# Subcommand 1: catalog
+# ---------------------------------------------------------------------------
+
+def cmd_catalog(
+    game_dir_arg: str,
+    cache_dir: Path,
+    excel_dir: Path | None,
+) -> dict[str, Any]:
+    game_root, streaming, persistent = resolve_ab_roots(game_dir_arg)
+    if not streaming and not persistent:
+        return {
+            "ok": True,
+            "available": False,
+            "reason": "game_not_found",
+            "game_dir": str(game_root or game_dir_arg),
+            "ab_root": None,
+            "persistent_root": None,
+            "default_dynchar_id": None,
+            "default_homebg_id": None,
+            "voice_langs": [],
+            "dynchars": [],
+            "chararts": [],
+            "home_bgs": [],
+        }
+
+    meta = load_excel_metadata(excel_dir)
+    chars_meta = meta["chars"]
+    dyn_skins = meta["dyn_skins"]
+    hb_meta = meta["home_bgs"]
+
+    dyn_bundles = scan_dynchar_bundles(streaming, persistent)
+    art_bundles = scan_charart_bundles(streaming, persistent)
+    hb_bundles = scan_homebg_bundles(streaming, persistent)
+    voice_dirs = scan_voice_dirs(streaming, persistent)
+
+    # Pick defaults
+    default_dyn: str | None = None
+    for pref in DEFAULT_DYNCHAR_PREFS:
+        if pref in dyn_bundles:
+            default_dyn = pref
+            break
+    if not default_dyn:
+        amiya_cands = [k for k in sorted(dyn_bundles) if "amiya" in k.lower()]
+        default_dyn = amiya_cands[0] if amiya_cands else (next(iter(sorted(dyn_bundles)), None))
+
+    default_hb: str | None = None
+    for pref in DEFAULT_HOMEBG_PREFS:
+        if pref in hb_bundles:
+            default_hb = pref
+            break
+    if not default_hb:
+        default_hb = next(iter(sorted(hb_bundles)), None)
+
+    dynchars_list: list[dict[str, Any]] = []
+    for dyn_id in sorted(dyn_bundles.keys()):
+        skin_info = dyn_skins.get(dyn_id) or {}
+        inferred_cid = infer_char_id_from_dynchar(dyn_id)
+        if inferred_cid in chars_meta:
+            cid = inferred_cid
+        else:
+            cid = skin_info.get("char_id") or inferred_cid
+        cinfo = chars_meta.get(cid) or {}
+        name = cinfo.get("name") or humanize_id(cid)
+        appellation = cinfo.get("appellation") or ""
+        skin_name = skin_info.get("skin_name") or ""
+        skin_group = skin_info.get("skin_group") or ""
+        if not skin_name and dyn_id.endswith("_2"):
+            skin_name = "精英二动态"
+        label = f"{name} · {skin_name}" if skin_name else name
+        dynchars_list.append(
+            {
+                "id": dyn_id,
+                "safe_id": sanitize_id(dyn_id),
+                "char_id": cid,
+                "name": name,
+                "appellation": appellation,
+                "skin_name": skin_name,
+                "skin_group": skin_group,
+                "label": label,
+                "rarity": cinfo.get("rarity", 0),
+                "profession": cinfo.get("profession", ""),
+                "is_default": dyn_id == default_dyn,
+            }
+        )
+
+    # Sort dynchars: default first, then rarity desc, then name
+    dynchars_list.sort(key=lambda x: (0 if x["is_default"] else 1, -x["rarity"], x["label"], x["id"]))
+
+    chararts_list: list[dict[str, Any]] = []
+    for cid in sorted(art_bundles.keys()):
+        cinfo = chars_meta.get(cid) or {}
+        chararts_list.append(
+            {
+                "id": cid,
+                "safe_id": sanitize_id(cid),
+                "name": cinfo.get("name") or humanize_id(cid),
+                "appellation": cinfo.get("appellation") or "",
+                "rarity": cinfo.get("rarity", 0),
+                "profession": cinfo.get("profession", ""),
+            }
+        )
+    chararts_list.sort(key=lambda x: (-x["rarity"], x["name"], x["id"]))
+
+    home_bgs_list: list[dict[str, Any]] = []
+    for bg_id in sorted(hb_bundles.keys()):
+        hinfo = hb_meta.get(bg_id) or {}
+        home_bgs_list.append(
+            {
+                "id": bg_id,
+                "safe_id": sanitize_id(bg_id),
+                "name": hinfo.get("name") or humanize_id(bg_id),
+                "desc": hinfo.get("desc") or "",
+                "bg_type": hinfo.get("bg_type") or "BASE",
+                "is_default": bg_id == default_hb,
+            }
+        )
+    # Put preferred bright scenes first
+    pref_rank = {bg: idx for idx, bg in enumerate(DEFAULT_HOMEBG_PREFS)}
+    home_bgs_list.sort(key=lambda x: (pref_rank.get(x["id"], 999), x["name"], x["id"]))
+
+    voice_langs = [lang for lang in ("cn", "jp", "en", "kr", "custom") if lang in voice_dirs]
+
+    return {
+        "ok": True,
+        "available": True,
+        "game_dir": str(game_root),
+        "ab_root": str(streaming) if streaming else str(persistent),
+        "persistent_root": str(persistent) if persistent else None,
+        "default_dynchar_id": default_dyn,
+        "default_homebg_id": default_hb,
+        "voice_langs": voice_langs,
+        "dynchars": dynchars_list,
+        "chararts": chararts_list,
+        "home_bgs": home_bgs_list,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Subcommand 2: extract-dynchar
+# ---------------------------------------------------------------------------
+
+def _read_textasset_bytes(obj_data: Any) -> bytes:
+    script = getattr(obj_data, "m_Script", b"")
+    if isinstance(script, (bytes, bytearray)):
+        return bytes(script)
+    return str(script).encode("utf-8", errors="surrogateescape")
+
+
+def _parse_atlas_pages(atlas_text: str) -> list[tuple[int, str, tuple[int, int] | None]]:
+    """Return list of `(line_idx, page_filename, (w, h) | None)` for each atlas page."""
+    lines = atlas_text.splitlines()
+    pages: list[tuple[int, str, tuple[int, int] | None]] = []
+    prev_blank = True
+    for i, line in enumerate(lines):
+        stripped = line.strip()
+        if not stripped:
+            prev_blank = True
+            continue
+        if prev_blank:
+            size_tuple: tuple[int, int] | None = None
+            if i + 1 < len(lines):
+                m = re.match(r"^\s*size\s*:\s*(\d+)\s*,\s*(\d+)\s*$", lines[i + 1])
+                if m:
+                    size_tuple = (int(m.group(1)), int(m.group(2)))
+            pages.append((i, stripped, size_tuple))
+            prev_blank = False
+    return pages
+
+
+def _rewrite_atlas_pages(atlas_text: str, new_names: list[str]) -> str:
+    """Replace each page filename line in a Spine `.atlas` with URL-safe filenames."""
+    lines = atlas_text.splitlines()
+    pages = _parse_atlas_pages(atlas_text)
+    for idx, (line_idx, _old_name, _sz) in enumerate(pages):
+        if idx < len(new_names):
+            lines[line_idx] = new_names[idx]
+    return "\n".join(lines) + "\n"
+
+
+def _is_dynchar_cache_valid(out_dir: Path) -> dict[str, Any] | None:
+    mf_path = out_dir / "manifest.json"
+    if not mf_path.is_file():
+        return None
+    try:
+        mf = json.loads(mf_path.read_text(encoding="utf-8"))
+        if mf.get("schema_version") != SCHEMA_VERSION:
+            return None
+        required = [mf.get("skel_file"), mf.get("atlas_file")] + list(mf.get("textures") or [])
+        if not required or not mf.get("textures"):
+            return None
+        for rel in required:
+            if not rel:
+                return None
+            fp = ensure_within(out_dir, out_dir / rel)
+            if not fp.is_file() or fp.stat().st_size == 0:
+                return None
+        return mf
+    except Exception:
+        return None
+
+
+def _score_skeleton_candidate(name: str, raw_len: int) -> tuple[int, int]:
+    """Higher score = better primary character skeleton candidate."""
+    low = name.lower()
+    if low.startswith("dyn_illust_") and "_start" not in low:
+        tier = 4
+    elif low.startswith("sp_dyn_illust_"):
+        tier = 3
+    elif low.startswith("dyn_illust_"):
+        tier = 2
+    elif low.startswith("dyn_portrait_"):
+        tier = 1
+    else:
+        tier = 0
+    return (tier, raw_len)
+
+
+def cmd_extract_dynchar(
+    game_dir_arg: str,
+    cache_dir: Path,
+    dyn_id: str,
+    force: bool = False,
+) -> dict[str, Any]:
+    safe_id = sanitize_id(dyn_id)
+    rel_base = f"dynchars/{safe_id}/"
+    out_dir = ensure_within(cache_dir, cache_dir / "dynchars" / safe_id)
+
+    if not force:
+        cached_mf = _is_dynchar_cache_valid(out_dir)
+        if cached_mf is not None:
+            return {
+                "ok": True,
+                "cached": True,
+                "id": dyn_id,
+                "safe_id": safe_id,
+                "rel_base": rel_base,
+                "manifest": cached_mf,
+            }
+
+    _, streaming, persistent = resolve_ab_roots(game_dir_arg)
+    dyn_bundles = scan_dynchar_bundles(streaming, persistent)
+    ab_path = dyn_bundles.get(dyn_id)
+    if not ab_path or not ab_path.is_file():
+        raise FileNotFoundError(f"Dynamic character bundle not found: {dyn_id}")
+
+    UnityPy = _load_unitypy()
+    env = UnityPy.load(str(ab_path))
+
+    # Index objects by path_id for exact SkeletonData -> Atlas -> Material -> Texture2D traversal
+    by_pid: dict[int, Any] = {}
+    text_assets: dict[int, tuple[str, bytes]] = {}
+    textures_by_pid: dict[int, Any] = {}
+    textures_by_name: dict[str, list[Any]] = {}
+    materials_by_pid: dict[int, Any] = {}
+    mono_trees: dict[int, dict[str, Any]] = {}
+
+    for obj in env.objects:
+        by_pid[obj.path_id] = obj
+        tn = obj.type.name
+        if tn == "TextAsset":
+            d = obj.read()
+            text_assets[obj.path_id] = (d.m_Name or "", _read_textasset_bytes(d))
+        elif tn == "Texture2D":
+            d = obj.read()
+            textures_by_pid[obj.path_id] = d
+            textures_by_name.setdefault(d.m_Name or "", []).append(d)
+        elif tn == "Material":
+            materials_by_pid[obj.path_id] = obj.read()
+        elif tn == "MonoBehaviour":
+            try:
+                tt = obj.read_typetree()
+                if isinstance(tt, dict) and (
+                    "skeletonJSON" in tt or "atlasFile" in tt or "atlasAssets" in tt
+                ):
+                    mono_trees[obj.path_id] = tt
+            except Exception:
+                pass
+
+    # Discover all SkeletonDataAsset candidates via MonoBehaviour graph
+    candidates: list[dict[str, Any]] = []
+    for pid, tt in mono_trees.items():
+        if "skeletonJSON" not in tt:
+            continue
+        skel_pid = (tt.get("skeletonJSON") or {}).get("m_PathID", 0)
+        if skel_pid not in text_assets:
+            continue
+        skel_name, skel_bytes = text_assets[skel_pid]
+        atlas_pids = [
+            a.get("m_PathID", 0)
+            for a in (tt.get("atlasAssets") or [])
+            if isinstance(a, dict)
+        ]
+        atlas_pid = 0
+        mat_pids: list[int] = []
+        for apid in atlas_pids:
+            att = mono_trees.get(apid)
+            if att and "atlasFile" in att:
+                atlas_pid = (att.get("atlasFile") or {}).get("m_PathID", 0)
+                mat_pids = [
+                    m.get("m_PathID", 0)
+                    for m in (att.get("materials") or [])
+                    if isinstance(m, dict)
+                ]
+                break
+        if atlas_pid not in text_assets:
+            continue
+        candidates.append(
+            {
+                "name": tt.get("m_Name") or skel_name,
+                "skel_name": skel_name,
+                "skel_bytes": skel_bytes,
+                "atlas_name": text_assets[atlas_pid][0],
+                "atlas_bytes": text_assets[atlas_pid][1],
+                "mat_pids": mat_pids,
+                "scale": float(tt.get("scale", 0.01) or 0.01),
+            }
+        )
+
+    # Fallback if a bundle lacks SkeletonData MonoBehaviour (e.g., simplified custom bundle)
+    if not candidates:
+        atlas_by_stem: dict[str, tuple[str, bytes]] = {}
+        for _pid, (nm, raw) in text_assets.items():
+            if nm.lower().endswith(".atlas"):
+                atlas_by_stem[nm[:-6]] = (nm, raw)
+        for _pid, (nm, raw) in text_assets.items():
+            is_skel = nm.lower().endswith(".skel")
+            is_json = raw.lstrip()[:12].startswith(b'{"skeleton"')
+            if not (is_skel or is_json):
+                continue
+            stem = nm[:-5] if is_skel else nm
+            atlas_pair = atlas_by_stem.get(stem)
+            if not atlas_pair and atlas_by_stem:
+                atlas_pair = next(iter(atlas_by_stem.values()))
+            if atlas_pair:
+                candidates.append(
+                    {
+                        "name": nm,
+                        "skel_name": nm,
+                        "skel_bytes": raw,
+                        "atlas_name": atlas_pair[0],
+                        "atlas_bytes": atlas_pair[1],
+                        "mat_pids": [],
+                        "scale": 0.01,
+                    }
+                )
+
+    if not candidates:
+        raise RuntimeError(f"No Spine skeleton found inside {ab_path.name}")
+
+    best = max(
+        candidates,
+        key=lambda c: _score_skeleton_candidate(c["name"], len(c["skel_bytes"])),
+    )
+
+    skel_bytes: bytes = best["skel_bytes"]
+    atlas_text = best["atlas_bytes"].decode("utf-8", errors="replace")
+    pages = _parse_atlas_pages(atlas_text)
+    if not pages:
+        raise RuntimeError(f"No atlas pages parsed in {ab_path.name}")
+
+    # Resolve each atlas page texture (via Material _MainTex/_AlphaTex first, then by name+size)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    saved_textures: list[str] = []
+    pma_votes: list[bool] = []
+
+    def _find_tex_by_name(stem: str, expected_size: tuple[int, int] | None) -> Any | None:
+        arr = textures_by_name.get(stem) or []
+        if not arr:
+            # Case-insensitive fallback
+            low = stem.lower()
+            for k, v in textures_by_name.items():
+                if k.lower() == low:
+                    arr = v
+                    break
+        if not arr:
+            return None
+        if expected_size:
+            for t in arr:
+                if (t.m_Width, t.m_Height) == expected_size:
+                    return t
+        return max(arr, key=lambda t: t.m_Width * t.m_Height)
+
+    for page_idx, (_line_idx, page_name, expected_size) in enumerate(pages):
+        main_tex = None
+        alpha_tex = None
+
+        if page_idx < len(best["mat_pids"]):
+            mat = materials_by_pid.get(best["mat_pids"][page_idx])
+            if mat is not None:
+                try:
+                    tex_envs = dict(mat.m_SavedProperties.m_TexEnvs)
+                    main_ref = tex_envs.get("_MainTex")
+                    alpha_ref = tex_envs.get("_AlphaTex")
+                    if main_ref and main_ref.m_Texture.path_id in textures_by_pid:
+                        main_tex = textures_by_pid[main_ref.m_Texture.path_id]
+                    if alpha_ref and alpha_ref.m_Texture.path_id in textures_by_pid:
+                        alpha_tex = textures_by_pid[alpha_ref.m_Texture.path_id]
+                except Exception:
+                    pass
+
+        page_stem = Path(page_name).stem
+        if main_tex is None:
+            main_tex = _find_tex_by_name(page_stem, expected_size)
+        if main_tex is None:
+            raise RuntimeError(
+                f"Atlas page texture {page_name!r} not found inside {ab_path.name}"
+            )
+
+        if alpha_tex is None:
+            for suffix in ("[alpha]", "_alpha", "[Alpha]", "_Alpha"):
+                cand_alpha = _find_tex_by_name(f"{main_tex.m_Name}{suffix}", None)
+                if cand_alpha is not None:
+                    alpha_tex = cand_alpha
+                    break
+
+        rgb_img = main_tex.image
+        alpha_img = alpha_tex.image if alpha_tex is not None else None
+        composited = merge_rgb_alpha(rgb_img, alpha_img)
+        pma_votes.append(detect_pma(composited))
+
+        out_tex_name = f"page_{page_idx}.png"
+        out_tex_path = ensure_within(out_dir, out_dir / out_tex_name)
+        tmp_png = out_tex_path.with_name(f".{out_tex_name}.tmp.{os.getpid()}.png")
+        try:
+            composited.save(tmp_png, format="PNG", compress_level=4)
+            os.replace(tmp_png, out_tex_path)
+        finally:
+            if tmp_png.exists():
+                tmp_png.unlink(missing_ok=True)
+        saved_textures.append(out_tex_name)
+
+    # Detect JSON vs binary .skel and parse Spine version + animation list
+    is_json = skel_bytes.lstrip()[:16].startswith(b"{")
+    if is_json:
+        skel_file = "model.json"
+        skel_fmt = "json"
+        try:
+            parsed_json = json.loads(skel_bytes.decode("utf-8"))
+            spine_version = str((parsed_json.get("skeleton") or {}).get("spine") or "3.8")
+            animations = list((parsed_json.get("animations") or {}).keys())
+        except Exception:
+            spine_version = "3.8"
+            animations = []
+    else:
+        skel_file = "model.skel"
+        skel_fmt = "skel"
+        smeta = parse_spine38_skel_meta(skel_bytes)
+        spine_version = smeta["version"] or "3.8"
+        animations = smeta["animations"]
+
+    default_idle, start_anim, interact_anims = classify_animations(animations)
+    rewritten_atlas = _rewrite_atlas_pages(atlas_text, saved_textures)
+
+    atomic_write_bytes(ensure_within(out_dir, out_dir / skel_file), skel_bytes)
+    atomic_write_bytes(
+        ensure_within(out_dir, out_dir / "model.atlas"),
+        rewritten_atlas.encode("utf-8"),
+    )
+
+    manifest: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "id": dyn_id,
+        "safe_id": safe_id,
+        "char_id": infer_char_id_from_dynchar(dyn_id),
+        "spine_version": spine_version,
+        "format": skel_fmt,
+        "skel_file": skel_file,
+        "atlas_file": "model.atlas",
+        "textures": saved_textures,
+        "pma": bool(all(pma_votes)) if pma_votes else False,
+        "scale": 1.0,
+        "animations": animations,
+        "default_idle": default_idle,
+        "start_anim": start_anim,
+        "interact_anims": interact_anims,
+    }
+    atomic_write_json(ensure_within(out_dir, out_dir / "manifest.json"), manifest)
+
+    return {
+        "ok": True,
+        "cached": False,
+        "id": dyn_id,
+        "safe_id": safe_id,
+        "rel_base": rel_base,
+        "manifest": manifest,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Subcommand 3: extract-charart
+# ---------------------------------------------------------------------------
+
+def _variant_label(tex_name: str, char_id: str) -> tuple[str, int]:
+    """Return `(Chinese label, sort priority)` for a charart illustration texture."""
+    suffix = tex_name[len(char_id) :] if tex_name.startswith(char_id) else tex_name
+    mapping = {
+        "_2": ("精英二", 0),
+        "_1+": ("精英一+", 1),
+        "_1": ("精英一", 2),
+        "_2b": ("精二特写", 3),
+        "_1b": ("精一特写", 4),
+    }
+    if suffix in mapping:
+        return mapping[suffix]
+    clean = suffix.lstrip("_") or "立绘"
+    return (f"立绘 {clean}", 10)
+
+
+def _is_charart_cache_valid(out_dir: Path) -> dict[str, Any] | None:
+    mf_path = out_dir / "manifest.json"
+    if not mf_path.is_file():
+        return None
+    try:
+        mf = json.loads(mf_path.read_text(encoding="utf-8"))
+        if mf.get("schema_version") != SCHEMA_VERSION:
+            return None
+        variants = mf.get("variants") or []
+        if not variants:
+            return None
+        for v in variants:
+            fp = ensure_within(out_dir, out_dir / v["file"])
+            if not fp.is_file() or fp.stat().st_size == 0:
+                return None
+        return mf
+    except Exception:
+        return None
+
+
+def cmd_extract_charart(
+    game_dir_arg: str,
+    cache_dir: Path,
+    char_id: str,
+    force: bool = False,
+) -> dict[str, Any]:
+    safe_id = sanitize_id(char_id)
+    rel_base = f"chararts/{safe_id}/"
+    out_dir = ensure_within(cache_dir, cache_dir / "chararts" / safe_id)
+
+    if not force:
+        cached_mf = _is_charart_cache_valid(out_dir)
+        if cached_mf is not None:
+            return {
+                "ok": True,
+                "cached": True,
+                "id": char_id,
+                "safe_id": safe_id,
+                "rel_base": rel_base,
+                "manifest": cached_mf,
+            }
+
+    _, streaming, persistent = resolve_ab_roots(game_dir_arg)
+    art_bundles = scan_charart_bundles(streaming, persistent)
+    ab_path = art_bundles.get(char_id)
+    if not ab_path or not ab_path.is_file():
+        raise FileNotFoundError(f"Character art bundle not found: {char_id}")
+
+    UnityPy = _load_unitypy()
+    env = UnityPy.load(str(ab_path))
+
+    sprite_names: set[str] = set()
+    tex_by_name: dict[str, list[Any]] = {}
+    for obj in env.objects:
+        if obj.type.name == "Sprite":
+            d = obj.read()
+            if d.m_Name:
+                sprite_names.add(d.m_Name)
+        elif obj.type.name == "Texture2D":
+            d = obj.read()
+            if d.m_Name:
+                tex_by_name.setdefault(d.m_Name, []).append(d)
+
+    # Identify alpha textures so we never emit them as standalone variants
+    def _is_alpha_name(nm: str) -> bool:
+        low = nm.lower()
+        return low.endswith("[alpha]") or low.endswith("_alpha")
+
+    # Pick high-res character illustration textures (skip chibi `build_*` and tiny battle sheets)
+    primary_names: list[str] = []
+    for nm, arr in tex_by_name.items():
+        if _is_alpha_name(nm):
+            continue
+        low = nm.lower()
+        if low.startswith("build_"):
+            continue
+        best_t = max(arr, key=lambda t: t.m_Width * t.m_Height)
+        if nm in sprite_names or max(best_t.m_Width, best_t.m_Height) >= 800:
+            primary_names.append(nm)
+
+    if not primary_names:
+        # Fallback: largest non-alpha Texture2D in bundle
+        non_alpha = [
+            (nm, max(arr, key=lambda t: t.m_Width * t.m_Height))
+            for nm, arr in tex_by_name.items()
+            if not _is_alpha_name(nm)
+        ]
+        if non_alpha:
+            non_alpha.sort(key=lambda x: x[1].m_Width * x[1].m_Height, reverse=True)
+            primary_names.append(non_alpha[0][0])
+
+    if not primary_names:
+        raise RuntimeError(f"No character portrait textures found inside {ab_path.name}")
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    variants: list[dict[str, Any]] = []
+    sorted_names = sorted(primary_names, key=lambda nm: (_variant_label(nm, char_id)[1], nm))
+
+    for nm in sorted_names:
+        main_t = max(tex_by_name[nm], key=lambda t: t.m_Width * t.m_Height)
+        alpha_t = None
+        for suffix in ("[alpha]", "_alpha", "[Alpha]", "_Alpha"):
+            cand = tex_by_name.get(f"{nm}{suffix}")
+            if cand:
+                alpha_t = max(cand, key=lambda t: t.m_Width * t.m_Height)
+                break
+
+        Image = _load_pil_image()
+        img = merge_rgb_alpha(main_t.image, alpha_t.image if alpha_t is not None else None)
+        if max(img.width, img.height) > 1800:
+            img.thumbnail((1800, 1800), Image.Resampling.LANCZOS)
+
+        vkey = sanitize_id(nm)
+        vfile = f"{vkey}.png"
+        vpath = ensure_within(out_dir, out_dir / vfile)
+        tmp_png = vpath.with_name(f".{vfile}.tmp.{os.getpid()}.png")
+        try:
+            img.save(tmp_png, format="PNG", compress_level=4)
+            os.replace(tmp_png, vpath)
+        finally:
+            if tmp_png.exists():
+                tmp_png.unlink(missing_ok=True)
+
+        label, _prio = _variant_label(nm, char_id)
+        variants.append(
+            {
+                "key": vkey,
+                "label": label,
+                "file": vfile,
+                "width": img.width,
+                "height": img.height,
+            }
+        )
+
+    manifest: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "id": char_id,
+        "safe_id": safe_id,
+        "default_variant": variants[0]["key"],
+        "variants": variants,
+    }
+    atomic_write_json(ensure_within(out_dir, out_dir / "manifest.json"), manifest)
+
+    return {
+        "ok": True,
+        "cached": False,
+        "id": char_id,
+        "safe_id": safe_id,
+        "rel_base": rel_base,
+        "manifest": manifest,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Subcommand 4: extract-homebg
+# ---------------------------------------------------------------------------
+
+def _is_homebg_cache_valid(out_dir: Path) -> dict[str, Any] | None:
+    mf_path = out_dir / "manifest.json"
+    if not mf_path.is_file():
+        return None
+    try:
+        mf = json.loads(mf_path.read_text(encoding="utf-8"))
+        if mf.get("schema_version") != SCHEMA_VERSION:
+            return None
+        fp = ensure_within(out_dir, out_dir / mf["file"])
+        if not fp.is_file() or fp.stat().st_size == 0:
+            return None
+        return mf
+    except Exception:
+        return None
+
+
+def _crop_sprite_image(sprite_obj: Any, fallback_tex: Any) -> PILImage.Image:
+    """Extract exact sprite-rect image so 2px texture padding never creates a center seam."""
+    try:
+        return sprite_obj.image.convert("RGB")
+    except Exception:
+        img = fallback_tex.image.convert("RGB")
+        if sprite_obj is not None:
+            r = sprite_obj.m_Rect
+            w, h = int(round(r.width)), int(round(r.height))
+            if 0 < w <= img.width and 0 < h <= img.height:
+                # Unity origin is bottom-left; PIL origin is top-left
+                left = int(round(r.x))
+                top = img.height - int(round(r.y)) - h
+                return img.crop((left, max(0, top), left + w, max(0, top) + h))
+        return img
+
+
+def cmd_extract_homebg(
+    game_dir_arg: str,
+    cache_dir: Path,
+    bg_id: str,
+    force: bool = False,
+) -> dict[str, Any]:
+    safe_id = sanitize_id(bg_id)
+    rel_file = f"homebgs/{safe_id}/bg.webp"
+    out_dir = ensure_within(cache_dir, cache_dir / "homebgs" / safe_id)
+
+    if not force:
+        cached_mf = _is_homebg_cache_valid(out_dir)
+        if cached_mf is not None:
+            return {
+                "ok": True,
+                "cached": True,
+                "id": bg_id,
+                "safe_id": safe_id,
+                "rel_file": rel_file,
+                "manifest": cached_mf,
+            }
+
+    _, streaming, persistent = resolve_ab_roots(game_dir_arg)
+    hb_bundles = scan_homebg_bundles(streaming, persistent)
+    ab_path = hb_bundles.get(bg_id)
+    if not ab_path or not ab_path.is_file():
+        raise FileNotFoundError(f"Home background bundle not found: {bg_id}")
+
+    UnityPy = _load_unitypy()
+    env = UnityPy.load(str(ab_path))
+
+    sprites: dict[str, Any] = {}
+    textures: dict[str, Any] = {}
+    for obj in env.objects:
+        if obj.type.name == "Sprite":
+            d = obj.read()
+            if d.m_Name:
+                sprites[d.m_Name] = d
+        elif obj.type.name == "Texture2D":
+            d = obj.read()
+            if d.m_Name:
+                prev = textures.get(d.m_Name)
+                if prev is None or (d.m_Width * d.m_Height > prev.m_Width * prev.m_Height):
+                    textures[d.m_Name] = d
+
+    # Primary Arknights layout: <bg_id>_left + <bg_id>_right (910x1024 each -> 1820x1024 HD)
+    Image = _load_pil_image()
+    left_key = f"{bg_id}_left"
+    right_key = f"{bg_id}_right"
+    final_img: PILImage.Image | None = None
+
+    if (left_key in textures or left_key in sprites) and (
+        right_key in textures or right_key in sprites
+    ):
+        left_img = _crop_sprite_image(sprites.get(left_key), textures.get(left_key))
+        right_img = _crop_sprite_image(sprites.get(right_key), textures.get(right_key))
+        target_h = min(left_img.height, right_img.height)
+        if left_img.height != target_h:
+            left_img = left_img.resize(
+                (int(round(left_img.width * target_h / left_img.height)), target_h),
+                Image.Resampling.LANCZOS,
+            )
+        if right_img.height != target_h:
+            right_img = right_img.resize(
+                (int(round(right_img.width * target_h / right_img.height)), target_h),
+                Image.Resampling.LANCZOS,
+            )
+        stitched = Image.new("RGB", (left_img.width + right_img.width, target_h))
+        stitched.paste(left_img, (0, 0))
+        stitched.paste(right_img, (left_img.width, 0))
+        final_img = stitched
+    else:
+        # Fallback: pick highest-resolution clean landscape Texture2D (skip masks/particles/icons)
+        skip_tokens = (
+            "mask",
+            "alpha",
+            "lizi",
+            "ptc",
+            "disturb",
+            "flow",
+            "ray",
+            "shadow",
+            "player",
+            "light",
+            "star",
+        )
+        cands = []
+        for nm, t in textures.items():
+            low = nm.lower()
+            if any(tok in low for tok in skip_tokens):
+                continue
+            if t.m_Width >= t.m_Height and t.m_Width >= 512:
+                cands.append((t.m_Width * t.m_Height, nm, t))
+        if not cands:
+            cands = [(t.m_Width * t.m_Height, nm, t) for nm, t in textures.items()]
+        if not cands:
+            raise RuntimeError(f"No usable background texture inside {ab_path.name}")
+        cands.sort(reverse=True)
+        final_img = cands[0][2].image.convert("RGB")
+
+    if final_img.width > 1920:
+        new_h = int(round(final_img.height * 1920 / final_img.width))
+        final_img = final_img.resize((1920, new_h), Image.Resampling.LANCZOS)
+
+    avg_luma = compute_avg_luma(final_img)
+    suggested_glass = classify_glass_tone(avg_luma)
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    webp_path = ensure_within(out_dir, out_dir / "bg.webp")
+    tmp_webp = webp_path.with_name(f".bg.tmp.{os.getpid()}.webp")
+    try:
+        final_img.save(tmp_webp, format="WEBP", quality=88, method=4)
+        os.replace(tmp_webp, webp_path)
+    finally:
+        if tmp_webp.exists():
+            tmp_webp.unlink(missing_ok=True)
+
+    manifest: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "id": bg_id,
+        "safe_id": safe_id,
+        "file": "bg.webp",
+        "width": final_img.width,
+        "height": final_img.height,
+        "avg_luma": avg_luma,
+        "suggested_glass": suggested_glass,
+    }
+    atomic_write_json(ensure_within(out_dir, out_dir / "manifest.json"), manifest)
+
+    return {
+        "ok": True,
+        "cached": False,
+        "id": bg_id,
+        "safe_id": safe_id,
+        "rel_file": rel_file,
+        "manifest": manifest,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Subcommand 5: extract-voice
+# ---------------------------------------------------------------------------
+
+def _load_charwords(excel_dir: Path | None, char_ids: list[str]) -> dict[str, dict[str, str]]:
+    """Return `{ voiceId: { title, text } }` from `charword_table.json` if present."""
+    if not excel_dir or not excel_dir.is_dir():
+        return {}
+    cwt = _read_json_optional(excel_dir / "charword_table.json")
+    char_words = cwt.get("charWords") or {}
+    by_word_key: dict[str, dict[str, dict[str, str]]] = {}
+    by_char_id: dict[str, dict[str, dict[str, str]]] = {}
+
+    for entry in char_words.values():
+        if not isinstance(entry, dict):
+            continue
+        vid = entry.get("voiceId") or ""
+        if not vid:
+            continue
+        info = {
+            "title": entry.get("voiceTitle") or vid,
+            "text": entry.get("voiceText") or "",
+        }
+        wk = entry.get("wordKey") or ""
+        cid = entry.get("charId") or ""
+        if wk in char_ids:
+            by_word_key.setdefault(wk, {})[vid] = info
+        if cid in char_ids:
+            by_char_id.setdefault(cid, {})[vid] = info
+
+    for target in char_ids:
+        if target in by_word_key and by_word_key[target]:
+            return by_word_key[target]
+    for target in char_ids:
+        if target in by_char_id and by_char_id[target]:
+            return by_char_id[target]
+    return {}
+
+
+def _is_voice_cache_valid(out_dir: Path) -> dict[str, Any] | None:
+    mf_path = out_dir / "manifest.json"
+    if not mf_path.is_file():
+        return None
+    try:
+        mf = json.loads(mf_path.read_text(encoding="utf-8"))
+        if mf.get("schema_version") != SCHEMA_VERSION:
+            return None
+        clips = mf.get("clips") or []
+        if not clips:
+            return None
+        for c in clips:
+            fp = ensure_within(out_dir, out_dir / c["file"])
+            if not fp.is_file() or fp.stat().st_size == 0:
+                return None
+        return mf
+    except Exception:
+        return None
+
+
+def cmd_extract_voice(
+    game_dir_arg: str,
+    cache_dir: Path,
+    char_id: str,
+    lang: str = "cn",
+    excel_dir: Path | None = None,
+    force: bool = False,
+) -> dict[str, Any]:
+    lang_clean = sanitize_id(lang.lower())
+    safe_char = sanitize_id(char_id)
+    folder = f"{safe_char}_{lang_clean}"
+    rel_base = f"voices/{folder}/"
+    out_dir = ensure_within(cache_dir, cache_dir / "voices" / folder)
+
+    if not force:
+        cached_mf = _is_voice_cache_valid(out_dir)
+        if cached_mf is not None:
+            return {
+                "ok": True,
+                "cached": True,
+                "char_id": char_id,
+                "lang": cached_mf.get("lang") or lang_clean,
+                "requested_lang": lang_clean,
+                "rel_base": rel_base,
+                "manifest": cached_mf,
+            }
+
+    _, streaming, persistent = resolve_ab_roots(game_dir_arg)
+    voice_dirs = scan_voice_dirs(streaming, persistent)
+
+    # Try requested language first; fall back to another installed voice lang if missing
+    chosen_lang = lang_clean
+    ab_path, source_char = find_voice_bundle(char_id, chosen_lang, voice_dirs)
+    if ab_path is None:
+        for alt_lang in ("cn", "jp", "en", "kr"):
+            if alt_lang != chosen_lang and alt_lang in voice_dirs:
+                ab_path, source_char = find_voice_bundle(char_id, alt_lang, voice_dirs)
+                if ab_path is not None:
+                    chosen_lang = alt_lang
+                    break
+    if ab_path is None:
+        raise FileNotFoundError(
+            f"Voice bundle not found for {char_id} (lang={lang_clean}); available langs: {sorted(voice_dirs.keys())}"
+        )
+
+    UnityPy = _load_unitypy()
+    env = UnityPy.load(str(ab_path))
+
+    audio_clips: dict[str, Any] = {}
+    for obj in env.objects:
+        if obj.type.name == "AudioClip":
+            d = obj.read()
+            if d.m_Name:
+                audio_clips[d.m_Name] = d
+
+    if not audio_clips:
+        raise RuntimeError(f"No AudioClip objects found inside {ab_path.name}")
+
+    # Load subtitle text from charword_table.json (matching skin/source_char/base_char)
+    base_char = infer_char_id_from_dynchar(char_id)
+    word_lookup_ids = []
+    for x in (char_id, source_char, base_char):
+        if x and x not in word_lookup_ids:
+            word_lookup_ids.append(x)
+    subtitles = _load_charwords(excel_dir, word_lookup_ids)
+
+    # Pick curated interactive clips first, then fill up to 12 clips
+    selected: list[tuple[str, str]] = []
+    seen_keys: set[str] = set()
+    for vid, kind in CURATED_VOICE_ORDER:
+        if vid in audio_clips and vid not in seen_keys:
+            selected.append((vid, kind))
+            seen_keys.add(vid)
+    if len(selected) < 12:
+        for vid in sorted(audio_clips.keys()):
+            if vid not in seen_keys:
+                selected.append((vid, "talk"))
+                seen_keys.add(vid)
+                if len(selected) >= 12:
+                    break
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    clips_meta: list[dict[str, Any]] = []
+    for vid, kind in selected:
+        clip = audio_clips[vid]
+        samples = clip.samples
+        if not samples:
+            continue
+        wav_bytes = next(iter(samples.values()))
+        if not wav_bytes:
+            continue
+        safe_key = sanitize_id(vid)
+        wav_name = f"{safe_key}.wav"
+        atomic_write_bytes(ensure_within(out_dir, out_dir / wav_name), wav_bytes)
+        sub = subtitles.get(vid) or {}
+        clips_meta.append(
+            {
+                "key": safe_key,
+                "voice_id": vid,
+                "title": sub.get("title") or vid,
+                "text": sub.get("text") or "",
+                "file": wav_name,
+                "kind": kind,
+                "duration": round(float(getattr(clip, "m_Length", 0.0) or 0.0), 2),
+            }
+        )
+
+    if not clips_meta:
+        raise RuntimeError(f"Failed to decode any AudioClip samples from {ab_path.name}")
+
+    manifest: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "char_id": char_id,
+        "source_char_id": source_char,
+        "lang": chosen_lang,
+        "clips": clips_meta,
+    }
+    atomic_write_json(ensure_within(out_dir, out_dir / "manifest.json"), manifest)
+
+    return {
+        "ok": True,
+        "cached": False,
+        "char_id": char_id,
+        "lang": chosen_lang,
+        "requested_lang": lang_clean,
+        "rel_base": rel_base,
+        "manifest": manifest,
+    }
+
+
+# ---------------------------------------------------------------------------
+# CLI Entrypoint
+# ---------------------------------------------------------------------------
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Zero-Config Local Arknights Asset Extractor"
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    def add_common(p: argparse.ArgumentParser) -> None:
+        p.add_argument("--game-dir", required=True, help="Arknights.exe, game dir, or AB root")
+        p.add_argument("--cache-dir", required=True, help="Local extracted asset cache dir")
+        p.add_argument("--excel-dir", default=None, help="Optional ak-server/res/excel dir")
+
+    p_cat = sub.add_parser("catalog", help="Scan available local official Arknights assets")
+    add_common(p_cat)
+
+    p_dyn = sub.add_parser("extract-dynchar", help="Extract Spine dynamic character")
+    add_common(p_dyn)
+    p_dyn.add_argument("--id", required=True, help="Dynamic character ID")
+    p_dyn.add_argument("--force", action="store_true", help="Bypass cache and re-extract")
+
+    p_art = sub.add_parser("extract-charart", help="Extract static HD character illustrations")
+    add_common(p_art)
+    p_art.add_argument("--id", required=True, help="Character ID (e.g. char_1037_amiya3)")
+    p_art.add_argument("--force", action="store_true", help="Bypass cache and re-extract")
+
+    p_bg = sub.add_parser("extract-homebg", help="Extract official home lobby background")
+    add_common(p_bg)
+    p_bg.add_argument("--id", required=True, help="Home background ID (e.g. bg_lonetrail_1)")
+    p_bg.add_argument("--force", action="store_true", help="Bypass cache and re-extract")
+
+    p_vox = sub.add_parser("extract-voice", help="Extract curated operator voice clips (.wav)")
+    add_common(p_vox)
+    p_vox.add_argument("--char-id", required=True, help="Character ID")
+    p_vox.add_argument("--lang", default="cn", help="Voice language (cn, jp, en, kr)")
+    p_vox.add_argument("--force", action="store_true", help="Bypass cache and re-extract")
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    # Force UTF-8 stdout/stderr on Windows
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8")
+
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    cache_dir = Path(args.cache_dir)
+    excel_dir = Path(args.excel_dir) if args.excel_dir else default_excel_dir()
+
+    try:
+        if args.command == "catalog":
+            result = cmd_catalog(args.game_dir, cache_dir, excel_dir)
+        elif args.command == "extract-dynchar":
+            result = cmd_extract_dynchar(args.game_dir, cache_dir, args.id, force=args.force)
+        elif args.command == "extract-charart":
+            result = cmd_extract_charart(args.game_dir, cache_dir, args.id, force=args.force)
+        elif args.command == "extract-homebg":
+            result = cmd_extract_homebg(args.game_dir, cache_dir, args.id, force=args.force)
+        elif args.command == "extract-voice":
+            result = cmd_extract_voice(
+                args.game_dir,
+                cache_dir,
+                args.char_id,
+                lang=args.lang,
+                excel_dir=excel_dir,
+                force=args.force,
+            )
+        else:
+            raise ValueError(f"Unknown command: {args.command}")
+
+        print(json.dumps(result, ensure_ascii=False))
+        return 0
+    except Exception as exc:
+        traceback.print_exc(file=sys.stderr)
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

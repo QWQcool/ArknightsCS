@@ -2,10 +2,11 @@
 
 # ArknightsCS
 
-**面向 Windows PC（官服 / B 服）的《明日方舟》自主维护本地私服、六期集成战略增强、离线 Web GM / Studio 工坊与原生 C++ 双 DLL 伴侣工作区**
+**面向 Windows PC（官服 / B 服）的《明日方舟》自主维护本地私服、六期集成战略增强、泰拉明昼轻透玻璃风官方 Spine 2D 动态统一启动器、离线 Web GM / Studio 工坊与原生 C++ 双 DLL 伴侣工作区**
 
 [![CI](https://github.com/QWQcool/ArknightsCS/actions/workflows/ci.yml/badge.svg)](https://github.com/QWQcool/ArknightsCS/actions/workflows/ci.yml)
 ![Platform](https://img.shields.io/badge/Platform-Windows%20PC%20(x64)-0ea5e9)
+![Launcher](https://img.shields.io/badge/Launcher-ArknightsCS.exe%20%7C%20Official%20Spine%202D%20%2B%20Terra%20Glass-38bdf8)
 ![Python](https://img.shields.io/badge/Python-3.12-3b82f6)
 ![Native](https://img.shields.io/badge/C%2B%2B20-Zig%200.17%20Dual--DLL-f59e0b)
 ![Web%20GM](https://img.shields.io/badge/Web%20GM-React%2019%20%7C%20100%25%20Offline-10b981)
@@ -21,7 +22,34 @@
 
 ## 实机画面展示
 
-> 以下截图均来自本地真实运行的 **ArknightsCS 离线 Web GM 控制台**（`127.0.0.1:8444`，基于 **React 19 + TypeScript + Tailwind CSS v4** 重构，支持 **罗德岛 PRTS 暗黑 / 明日方舟终末地冷白工业** 一键双主题切换、`Ctrl+K` 全局快捷指令面板与 16 个顶层直达工作台，使用临时合成演示存档 `demo_doctor` 截取，100% 离线零 CDN）。
+### 官方 Spine 2D 动态启动器：`ArknightsCS.exe`（泰拉明昼轻透玻璃风 · 零配置本机按需解包 + 一键伴侣联动）
+
+> 全新统一原生桌面入口 **`ArknightsCS.exe`**（Rust + Win10/11 系统 WebView2，约 815 KB 单文件，100% 离线零外部 CDN，内置 Spine 3.8 WebGL 运行时）：
+> - **开箱即见真动态立绘 + 本机零配置按需全量解锁**：随仓预置 1 套轻量默认体验包（**医疗升变阿米娅 · 寰宇独奏** `char_1037_amiya3_sale#13` Spine 2D + **拉特兰「澄空」/ 孤星「星迹」** WebP，位于 `ak-launcher-ui/assets/bundled_cache/`，仅 6.86 MB），首次打开即可零等待体验动态破框与浅/深自适应磨砂玻璃；探测到本机官服 / B 服 `Arknights.exe` 后自动毫秒级按需提取并缓存至 `%LOCALAPPDATA%\ArknightsCS\asset_cache\`，完整解锁 **101 套官方动态 Spine 立绘**、**475 位全干员高清静态立绘**、**35 套官方泰拉主界面场景** 与 **中 / 日干员语音互动及台词字幕**（点击立绘即可触发互动动作与语音）。
+> - **无客户端优雅回退 & 全功能一体化**：未配置本地客户端时自动展示原创免版权 **晴空学园 / 樱吹雪 / 星夜晴港** 3 套高清破框主题；同时集成无黑窗静默启动与流式彩色日志、一键切换 **私服完整（Native / Both）** 与 **官服独立（Standalone）** 模式、存档槽位快切、拖入本地 PNG/JPG/WebP/GIF/MP4/WebM 换装，以及游戏内透明伴侣 HUD / 自动贴靠侧栏（SideRail）的一体化联动。
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/images/showcase-launcher-sky.png" alt="ArknightsCS 官方 Spine 2D 动态启动器实机画面：医疗升变阿米娅·寰宇独奏 + 拉特兰澄空浅云玻璃" />
+      <br />
+      <strong>医疗升变阿米娅 Spine 2D 破框 + 拉特兰「澄空」浅云玻璃</strong>
+      <br />
+      <sub>实机渲染 <code>char_1037_amiya3_sale#13</code> 动态 Spine 2D（1140×700 透明 Pop-Out）+ <code>bg_laterano_1</code> 自适应泰拉明昼浅云玻璃，搭配真实中文语音台词名牌与右侧控制台</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/images/showcase-launcher-studio.png" alt="ArknightsCS 看板娘与泰拉场景工坊实机画面：医疗升变阿米娅 Spine 2D + 孤星·星迹深烟熏玻璃与官方干员切换" />
+      <br />
+      <strong>孤星「星迹」深烟熏玻璃 + 官方干员切换工坊（实时预览）</strong>
+      <br />
+      <sub><code>bg_lonetrail_1</code> 自动适配深烟熏玻璃；右侧「看板娘与泰拉场景工坊」内置官方干员（101 套 Spine 动态 / 475 位静态高清）、35 套泰拉场景与原创自定义切换</sub>
+    </td>
+  </tr>
+</table>
+
+> **资源说明**：为免去首次开箱等待，随仓预置了 1 套轻量默认体验包（`ak-launcher-ui/assets/bundled_cache/`：医疗升变阿米娅 Spine 2D + 拉特兰「澄空」/ 孤星「星迹」场景，合计 6.86 MB）；其余 100+ 套官方 Spine 2D 立绘、470+ 静态高清立绘、35+ 泰拉主界面场景与中/日官方语音均由 `scripts/extract-ak-assets.py` 在本机从用户自有 `Arknights.exe` 按需提取并缓存至 `%LOCALAPPDATA%\ArknightsCS\asset_cache\`。
+
+> 以下截图来自本地真实运行的 **ArknightsCS 离线 Web GM 控制台**（`127.0.0.1:8444`，基于 **React 19 + TypeScript + Tailwind CSS v4** 重构，支持 **罗德岛 PRTS 暗黑 / 明日方舟终末地冷白工业** 一键双主题切换、`Ctrl+K` 全局快捷指令面板与 16 个顶层直达工作台，使用临时合成演示存档 `demo_doctor` 截取，100% 离线零 CDN）。
 
 ### 特色展示：S5 三栏可视化关卡制作器 & 2D 波次预览（PRTS 暗黑主题）
 
@@ -124,6 +152,8 @@ ArknightsCS/
 │   ├── conf/ & data/                  # 服务配置与非版权模板
 │   ├── res/excel/                     # 随仓内置离线数据表快照（可用 scripts/sync-gamedata.py 追平最新官服）
 │   └── tests/                         # 六期肉鸽模拟测试 + 11 套无头 pytest 回归测试（含无版权表 CI 契约测试）
+├── ak-companion/                      # 统一原生 WebView2 启动器 & 伴侣壳（Rust tao+wry，含 /cache/ 安全路由与 <1ms 本地素材快路径，构建产物 build/ArknightsCS.exe）
+├── ak-launcher-ui/                    # 100% 离线泰拉明昼轻透玻璃启动器前端（内置 vendor/spine-webgl.js、官方 Spine 2D 破框舞台、3 标签工坊与语音名牌，零外链）
 ├── ak-web-ui/                         # React 19 + TypeScript + Vite + Tailwind CSS v4 前端源码（PRTS 暗黑 / 终末地冷白双主题）
 │   ├── src/components/                # 离线设计系统原语、8 职业几何 SVG 图标、可折叠战术侧边栏、Ctrl+K 全局指令面板
 │   ├── src/views/                     # 16 个顶层直达工作台（指挥总览、肉鸽构筑/藏品/SL/特殊干员、M4 修改器、Studio S1~S5）
@@ -143,7 +173,7 @@ ArknightsCS/
 │   ├── gamedata_sync_and_analysis_methodology.md  # 数据同步、差异分析、官服追平 SOP 与存档导入指南
 │   ├── lan_and_android_guide.md       # MuMu 12 / 安卓局域网联机与 :8444 安全说明
 │   └── ak_native_extension_guide.md   # ak-native 双 DLL 架构、热重载与扩展指南
-├── .github/workflows/ci.yml           # 轻量 CI：ak-web-ui 类型检查与离线构建 / 零外链扫描 / 离线单测 / PS AST + Zig 双 DLL 编译与 PE 校验
+├── .github/workflows/ci.yml           # 轻量 CI：ak-web-ui 与 ak-launcher-ui 语法/离线零外链扫描 / 离线单测 / PS AST + Zig 双 DLL 编译与 PE 校验
 ├── patches/                           # Frida 侧客户端包装与立绘兜底（仅 -Mode Frida 时启用）
 ├── client/                            # submodule -> pfyy/OpenBachelorC（保留作为 PC 本地代理启动基线）
 ├── scripts/
@@ -155,6 +185,9 @@ ArknightsCS/
 │   ├── build-native.ps1               # 一键编译 ak_bootstrap.dll + ak_mod.dll（支持 -Target Mod 增量重编）
 │   ├── start-server.ps1               # 启动游戏服 (:8443) + 隔离 Web GM (:8444)
 │   ├── setup-pc.ps1 / restore-pc.ps1  # 注入/还原 PC 客户端（支持 -Mode Both|Frida|Native 与 -ExePath / -DisableImgui）
+│   ├── start-launcher.ps1             # 一键启动泰拉明昼轻透玻璃统一 GUI 启动器（ak-companion/build/ArknightsCS.exe）
+│   ├── extract-ak-assets.py           # 跨机零配置本机官方资源按需解包器（LZ4AK + Spine 3.8 + 静态高清立绘 + 35 泰拉场景拼接 + 中/日语音）
+│   ├── build-companion.ps1 / launch-companion.ps1  # 编译/拉起统一启动器与伴侣壳（支持 -Mode Launcher|Console|Rail|Hud）
 │   ├── launch-pc.ps1 / start-pc.ps1   # 智能一键启动器（自动发现游戏路径/UAC 提权/端口回退/-CheckOnly/-CheckSymbols）
 │   ├── setup-lan.ps1                  # 局域网联机配置开关（-Status / -Enable / -Disable / -ExposeAdmin）
 │   ├── start-client-pc.ps1            # 仅启动 PC 客户端（支持 -ServerHost / -ServerPort）
@@ -199,7 +232,11 @@ ArknightsCS/
 - **原生立绘兜底与本地 PNG 替换**：当“暴躁铁皮”（`char_618_acrbot`）等特殊干员在客户端 AB 清单中缺失立绘时，自动回退至 **阿米娅**（`char_002_amiya` 精一/精二）防止换装页 `NullReferenceException` 卡死，并支持在 [assets/custom_illusts/](assets/custom_illusts/) 放入 `<illustId>.png` 或 `<charId>.png` 运行时替换贴图（内置 `1024×1024` 透明底 `_placeholder.png`，默认映射给 `illust_char_618_acrbot_2`）。
 - **Wave 2 纯原生网络重定向（去 Frida，`AK_ABI_VERSION=3`）**：`ak_bootstrap.dll` 内置 `Qt5Network.dll` + `libcurl.dll` 早期 inline detour，`ak_mod.dll` 内置 `UnityWebRequest.InternalSetUrl` 与证书校验旁路钩子；支持 `redirect_asset=0` 自动放行静态资源 CDN、`net_bypass_hosts` 自定义直连域名与 ACE/遥测域名默认豁免，使用 `-Mode Native` 时自动启用 `enable_net_redirect=1` 脱离 Frida；使用 **`-Mode Standalone`**（或 `.\scripts\start-pc.ps1 -Standalone`）可在**官服/B服独立模式**下关闭网络重定向与 `:8444` 轮询，仅保留离线战斗修改器、立绘替换与 IL2CPP 工具箱。
 - **M4 局内 IL2CPP 战斗训练器 & Studio S1/S3/S5 原生热注入**：与 `:8444` `TrainerState` 及游戏内 ImGui 面板双向联动，通过纯反射 IL2CPP detour 提供零费用/无限部署/全地形部署/零再部署冷却/无限技力与弹药/无敌/秒杀/伤害倍率/倍速/全图射程/对空/全图视野/自动开技能及 `kill_all_enemies`、`win_battle` 即时指令；支持从 `/api/admin/mods/active` 实时拉取并在 `OnUnitBorn` 注入干员倍率面板、从 `/api/admin/studio/runtime` 异步热替换肉鸽事件/选项文案（`story_injector`）与自定义干员名、从 `/api/admin/studio/levels/runtime` 热注入自制关卡至官方真引擎 `LevelUtils::LoadLevel`（`level_injector`），并提供可拖拽 **`F6` 实时 DPS / 治疗 / 承伤浮窗**（内存直读干员中文名、游戏逻辑时钟暂停自动冻结、全场/在场/近5秒口径与召唤物合拆切换、有效/溢出伤害与技能期统计）与战后本地离线战绩存档 / `:8444` 上报；内置局内快捷热键（**`F6`** DPS 浮窗 / **`F7`** 总开关 / **`F8`** 倍速轮换 / **`F9`** 清场秒杀 / **`F10`** 直接胜利）。
-- **外置现代战术 UI & 轻量 WebView2 桌面伴侣壳（官服 Standalone / 私服通用）**：`ak_mod.dll` 内嵌零依赖本地实时桥（`http://127.0.0.1:18445`，HTTP + SSE），无需启动 Python 私服即可在浏览器或轻量原生伴侣壳 [ak-companion.exe](ak-companion/build/ak-companion.exe)（约 606 KB，Win10/11 系统自带 WebView2）中打开现代战术 UI（[ak-ui/](ak-ui/)），支持 **罗德岛 / 孤星 / 巴别塔** 三主题热切、实时 DPS 趋势图、干员详情环图、实时敌情血条、战斗修改器控制、本地战绩复盘与长图 PNG 导出；伴侣壳支持 **主分析台**、**游戏外侧自动贴靠侧栏（SideRail）** 与 **可拖出游戏窗/副屏的透明鼠标穿透 HUD**（全局热键 `Ctrl+Shift+L` 锁定穿透 / `Ctrl+Shift+H` HUD / `Ctrl+Shift+R` 侧栏；一键启动：`.\scripts\launch-companion.ps1`）。
+- **官方 Spine 2D 动态启动器 & 轻量 WebView2 桌面伴侣壳（`ArknightsCS.exe`，官服 Standalone / 私服通用）**：
+  - 统一原生单文件入口 [ArknightsCS.exe](ak-companion/build/ArknightsCS.exe)（约 815 KB，Win10/11 系统自带 WebView2，100% 离线自定义 `aklauncher` 协议并支持 `/cache/` 安全路由与 HTTP `Range` 音频/视频流式播放，保留向后兼容副本 [ak-companion.exe](ak-companion/build/ak-companion.exe)）。
+  - **跨机零配置本机官方资源解包（[scripts/extract-ak-assets.py](scripts/extract-ak-assets.py)）**：不随仓分发任何版权美术/音频，直接读取本机 `Arknights.exe`（支持 `StreamingAssets` + `PersistentData/Bundles` 热更覆盖与 LZ4AK 解压），点选即刻解包并缓存至 `%LOCALAPPDATA%\ArknightsCS\asset_cache\`，二次启动 `<1ms` 秒开；默认启用 **医疗升变阿米娅 · 寰宇独奏**（`char_1037_amiya3_sale#13`）动态 Spine + **拉特兰「澄空」**（`bg_laterano_1`）明昼场景，完整覆盖 **101 动态 Spine / 475 静态立绘 / 35 泰拉场景 / 中日语音与字幕**。
+  - **泰拉明昼轻透玻璃启动器（[ak-launcher-ui/](ak-launcher-ui/)）**：无边框 1140×700 透明破框（Pop-Out）Spine 3.8 WebGL 舞台、按场景亮度自动适配浅云 / 烟熏双玻璃质感、干员语音名牌与点击立绘互动、3 标签页 **看板娘与泰拉场景工坊**（官方干员 / 泰拉场景 / 原创 3 主题与拖入本地图片/MP4 动态壁纸、动画倍速与音量微调）、本地素材缓存管理、环境自检、在线/离线存档槽位快切与无黑窗流式日志抽屉。
+  - **伴侣分析台 / 侧栏 / 透明 HUD 一体化联动**：与 `ak_mod.dll` 内嵌本地实时桥（`http://127.0.0.1:18445`，HTTP + SSE）无缝衔接，一键开关 **主分析台（[ak-ui/](ak-ui/)）**、**游戏外侧自动贴靠侧栏（SideRail）** 与 **可拖出游戏窗/副屏的透明鼠标穿透 HUD**（全局热键 `Ctrl+Shift+L` 锁定穿透 / `Ctrl+Shift+H` HUD / `Ctrl+Shift+R` 侧栏；支持 `--mode launcher|console|rail|hud`）。
 - **ACE / DX11 安全降级开关**：若本机环境不希望使用游戏内 DX11 覆盖层，可在游戏目录 `ak_native.ini` 中将 `enable_imgui=0`（或安装时传 `-DisableImgui`），即可完全跳过 DX11 Hook，继续通过浏览器 `http://127.0.0.1:8444` 使用全部肉鸽构筑/SL/特殊干员功能。
 
 ---
@@ -227,7 +264,15 @@ cd ArknightsCS
 > 随时还原原版客户端：先关闭游戏，双击 `restore-pc.bat` 或运行 `.\scripts\restore-pc.ps1` 即可从 `hgdownloadsdk.dll.bak` 干净还原。
 
 ### 3. 一键启动游玩
-- **双击 `start-pc.bat`** 或运行智能启动器（自动检测 `Arknights.exe`、校验数据表与双 DLL、必要时 UAC 提权补丁、端口冲突自动回退并同步 `ak_native.ini`）：
+- **推荐：泰拉明昼官方 Spine 统一 GUI 启动器**（免命令行、本机自动解锁阿米娅动态 Spine / 泰拉场景 / 语音互动、无黑窗流式日志、可视化选模式/切存档与一键开关伴侣 HUD）：
+  ```powershell
+  # 一键打开统一启动器（或直接双击运行 ak-companion\build\ArknightsCS.exe）
+  .\scripts\start-launcher.ps1
+
+  # 按需以伴侣分析台 / 侧栏 / 透明 HUD 模式启动
+  .\scripts\launch-companion.ps1 -Mode Console
+  ```
+- **命令行一键启动**：**双击 `start-pc.bat`** 或运行智能启动器（自动检测 `Arknights.exe`、校验数据表与双 DLL、必要时 UAC 提权补丁、端口冲突自动回退并同步 `ak_native.ini`）：
   ```powershell
   .\scripts\launch-pc.ps1
 

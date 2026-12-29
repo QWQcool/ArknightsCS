@@ -1,4 +1,4 @@
-﻿# build-companion.ps1 — Build lightweight WebView2 companion shell (ak-companion.exe)
+﻿# build-companion.ps1 — Build unified WebView2 Launcher & Companion Shell (ArknightsCS.exe + ak-companion.exe)
 param(
     [switch]$DebugBuild
 )
@@ -61,7 +61,7 @@ int main(int argc, char **argv) {
     }
     $cargoArgs += "build"
     if (-not $DebugBuild) { $cargoArgs += "--release" }
-    Write-Host "[companion] Building ak-companion ($profile, gnu=$useGnu)..." -ForegroundColor Cyan
+    Write-Host "[companion] Building unified ArknightsCS.exe ($profile, gnu=$useGnu)..." -ForegroundColor Cyan
     & cargo @cargoArgs
     if ($LASTEXITCODE -ne 0) {
         throw "cargo build failed with exit code $LASTEXITCODE"
@@ -72,17 +72,27 @@ int main(int argc, char **argv) {
         throw "Built binary not found at $srcExe"
     }
     New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
-    $dstExe = Join-Path $OutDir "ak-companion.exe"
-    Copy-Item -LiteralPath $srcExe -Destination $dstExe -Force
+
+    $primaryExe = Join-Path $OutDir "ArknightsCS.exe"
+    $compatExe = Join-Path $OutDir "ak-companion.exe"
+    Copy-Item -LiteralPath $srcExe -Destination $primaryExe -Force
+    Copy-Item -LiteralPath $srcExe -Destination $compatExe -Force
+
     $loaderDll = Get-ChildItem (Join-Path $CrateDir "target\$profile") -Recurse -Filter "WebView2Loader.dll" -ErrorAction SilentlyContinue |
         Where-Object { $_.Directory.Name -eq "x64" } |
         Select-Object -First 1 -ExpandProperty FullName
     if ($loaderDll) {
         Copy-Item -LiteralPath $loaderDll -Destination (Join-Path $OutDir "WebView2Loader.dll") -Force
         Write-Host ("[OK] Copied x64 WebView2Loader.dll ({0:N1} KB)" -f ((Get-Item -LiteralPath $loaderDll).Length / 1KB)) -ForegroundColor Green
+    } elseif (Test-Path -LiteralPath (Join-Path $OutDir "WebView2Loader.dll")) {
+        Write-Host "[OK] Preserved existing WebView2Loader.dll in $OutDir" -ForegroundColor Green
+    } else {
+        Write-Host "[WARN] WebView2Loader.dll not found under target\$profile" -ForegroundColor Yellow
     }
-    $sz = (Get-Item -LiteralPath $dstExe).Length
-    Write-Host ("[OK] Built {0} ({1:N1} KB)" -f $dstExe, ($sz / 1KB)) -ForegroundColor Green
+
+    $sz = (Get-Item -LiteralPath $primaryExe).Length
+    Write-Host ("[OK] Built {0} ({1:N1} KB)" -f $primaryExe, ($sz / 1KB)) -ForegroundColor Green
+    Write-Host ("[OK] Synced backward-compatible copy {0} ({1:N1} KB)" -f $compatExe, ($sz / 1KB)) -ForegroundColor Green
 } finally {
     Pop-Location
 }

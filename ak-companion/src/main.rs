@@ -1,27 +1,27 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod launcher;
+mod protocol;
+
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
+use serde_json::{json, Value};
 use tao::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize};
 use tao::event::{Event, StartCause, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy, EventLoopWindowTarget};
 use tao::platform::windows::WindowExtWindows;
 use tao::window::{Window, WindowBuilder};
-use wry::{WebContext, WebView, WebViewBuilder};
+use wry::{DragDropEvent, WebContext, WebView, WebViewBuilder};
 
-use windows_sys::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM, RECT};
+use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT};
 use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows_sys::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    MONITOR_DEFAULTTOPRIMARY,
 };
-use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
-};
-use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_CONTROL, VK_H, VK_L, VK_R, VK_SHIFT,
 };
@@ -31,9 +31,18 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SWP_NOZORDER, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 
+use launcher::{
+    discover_bridge_url, dispatch_launcher_ipc, find_arknights_pids, local_app_data_dir,
+    read_configured_ports, shell_open_target, CompanionSnapshot, LauncherContext, LauncherEffect,
+};
+
 #[derive(Debug, Clone)]
 enum UserEvent {
-    Ipc(String),
+    CompanionIpc(String),
+    LauncherIpc(String),
+    LauncherEffect(LauncherEffect),
+    FileDropped(Vec<PathBuf>),
+    DragHover(bool),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,80 +55,6 @@ struct ManagedPane {
     window: Window,
     webview: WebView,
     visible: bool,
-}
-
-fn local_app_data_dir() -> PathBuf {
-    let base = env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(env::temp_dir);
-    let dir = base.join("ArknightsCS");
-    let _ = fs::create_dir_all(&dir);
-    dir
-}
-
-fn is_pid_alive(pid: u32) -> bool {
-    if pid == 0 {
-        return false;
-    }
-    unsafe {
-        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if !h.is_null() {
-            CloseHandle(h);
-            true
-        } else {
-            false
-        }
-    }
-}
-
-fn discover_bridge_url(cli_override: &Option<String>) -> String {
-    if let Some(u) = cli_override {
-        return u.trim_end_matches('/').to_string();
-    }
-    let state_path = local_app_data_dir().join("bridge_state.json");
-    if let Ok(raw) = fs::read_to_string(&state_path) {
-        if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-            let pid = v.get("pid").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
-            if is_pid_alive(pid) {
-                if let Some(url) = v.get("url").and_then(|x| x.as_str()) {
-                    if !url.is_empty() {
-                        return url.trim_end_matches('/').to_string();
-                    }
-                }
-            }
-        }
-    }
-    "http://127.0.0.1:18445".to_string()
-}
-
-fn find_arknights_pids() -> Vec<u32> {
-    let mut pids = Vec::new();
-    unsafe {
-        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if snap == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE || snap.is_null() {
-            return pids;
-        }
-        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
-        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-        if Process32FirstW(snap, &mut entry) != 0 {
-            loop {
-                let len = entry
-                    .szExeFile
-                    .iter()
-                    .position(|&c| c == 0)
-                    .unwrap_or(entry.szExeFile.len());
-                let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
-                if name.eq_ignore_ascii_case("Arknights.exe") {
-                    pids.push(entry.th32ProcessID);
-                }
-                if Process32NextW(snap, &mut entry) == 0 {
-                    break;
-                }
-            }
-        }
-        CloseHandle(snap);
-    }
-    pids
 }
 
 struct EnumCtx {
@@ -176,10 +111,8 @@ fn find_arknights_window_rect() -> Option<(HWND, RECT, RECT)> {
             &mut rc as *mut RECT as *mut _,
             std::mem::size_of::<RECT>() as u32,
         );
-        if hr != 0 {
-            if GetWindowRect(ctx.best_hwnd, &mut rc) == 0 {
-                return None;
-            }
+        if hr != 0 && GetWindowRect(ctx.best_hwnd, &mut rc) == 0 {
+            return None;
         }
         let mon = MonitorFromWindow(ctx.best_hwnd, MONITOR_DEFAULTTONEAREST);
         let mut mi: MONITORINFO = std::mem::zeroed();
@@ -196,6 +129,36 @@ fn find_arknights_window_rect() -> Option<(HWND, RECT, RECT)> {
         };
         Some((ctx.best_hwnd, rc, work))
     }
+}
+
+fn primary_monitor_work_area() -> RECT {
+    unsafe {
+        let mon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let mut mi: MONITORINFO = std::mem::zeroed();
+        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(mon, &mut mi) != 0 {
+            mi.rcWork
+        } else {
+            RECT {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+            }
+        }
+    }
+}
+
+fn center_window_on_primary_work_area(window: &Window) {
+    let work = primary_monitor_work_area();
+    let outer = window.outer_size();
+    let work_w = (work.right - work.left).max(1);
+    let work_h = (work.bottom - work.top).max(1);
+    let win_w = outer.width as i32;
+    let win_h = outer.height as i32;
+    let x = work.left + ((work_w - win_w) / 2).max(0);
+    let y = work.top + ((work_h - win_h) / 2).max(0);
+    window.set_outer_position(PhysicalPosition::new(x, y));
 }
 
 fn apply_ex_style(window: &Window, add_flags: isize) {
@@ -256,7 +219,7 @@ fn dock_rail_to_game(rail: &Window, side: RailSide) -> bool {
     true
 }
 
-fn make_webview(
+fn make_companion_webview(
     window: &Window,
     web_ctx: &mut WebContext,
     url: &str,
@@ -268,12 +231,77 @@ fn make_webview(
         .with_transparent(transparent)
         .with_devtools(cfg!(debug_assertions))
         .with_ipc_handler(move |req| {
-            let _ = proxy.send_event(UserEvent::Ipc(req.body().to_string()));
+            let _ = proxy.send_event(UserEvent::CompanionIpc(req.body().to_string()));
         });
     if transparent {
         builder = builder.with_background_color((0, 0, 0, 0));
     }
-    builder.build(window).expect("Failed to create WebView2 instance")
+    builder
+        .build(window)
+        .expect("Failed to create companion WebView2 instance")
+}
+
+fn create_launcher(
+    elwt: &EventLoopWindowTarget<UserEvent>,
+    web_ctx: &mut WebContext,
+    repo_root: &Path,
+    proxy: EventLoopProxy<UserEvent>,
+) -> ManagedPane {
+    let window = WindowBuilder::new()
+        .with_title("ArknightsCS")
+        .with_decorations(false)
+        .with_transparent(true)
+        .with_inner_size(LogicalSize::new(1140.0, 700.0))
+        .with_resizable(false)
+        .with_visible(false)
+        .build(elwt)
+        .expect("Failed to create frameless launcher window");
+
+    center_window_on_primary_work_area(&window);
+
+    let proto_root = repo_root.to_path_buf();
+    let ipc_proxy = proxy.clone();
+    let dnd_proxy = proxy;
+
+    let webview = WebViewBuilder::new_with_web_context(web_ctx)
+        .with_transparent(true)
+        .with_background_color((0, 0, 0, 0))
+        .with_devtools(cfg!(debug_assertions))
+        .with_custom_protocol("aklauncher".to_string(), move |_id, req| {
+            protocol::handle_aklauncher_request(&proto_root, req)
+        })
+        .with_url("http://aklauncher.localhost/index.html")
+        .with_ipc_handler(move |req| {
+            let _ = ipc_proxy.send_event(UserEvent::LauncherIpc(req.body().to_string()));
+        })
+        .with_drag_drop_handler(move |event| match event {
+            DragDropEvent::Enter { .. } => {
+                let _ = dnd_proxy.send_event(UserEvent::DragHover(true));
+                false
+            }
+            DragDropEvent::Leave => {
+                let _ = dnd_proxy.send_event(UserEvent::DragHover(false));
+                false
+            }
+            DragDropEvent::Drop { paths, .. } => {
+                let _ = dnd_proxy.send_event(UserEvent::DragHover(false));
+                if !paths.is_empty() {
+                    let _ = dnd_proxy.send_event(UserEvent::FileDropped(paths));
+                }
+                true
+            }
+            _ => false,
+        })
+        .build(&window)
+        .expect("Failed to create launcher WebView2 instance");
+
+    window.set_visible(true);
+
+    ManagedPane {
+        window,
+        webview,
+        visible: true,
+    }
 }
 
 fn create_console(
@@ -291,7 +319,7 @@ fn create_console(
         .build(elwt)
         .expect("Failed to create console window");
     let url = format!("{base_url}/?view=console");
-    let webview = make_webview(&window, web_ctx, &url, false, proxy);
+    let webview = make_companion_webview(&window, web_ctx, &url, false, proxy);
     ManagedPane {
         window,
         webview,
@@ -318,7 +346,7 @@ fn create_rail(
     apply_ex_style(&window, (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) as isize);
     let _ = dock_rail_to_game(&window, side);
     let url = format!("{base_url}/?view=rail");
-    let webview = make_webview(&window, web_ctx, &url, false, proxy);
+    let webview = make_companion_webview(&window, web_ctx, &url, false, proxy);
     ManagedPane {
         window,
         webview,
@@ -344,7 +372,7 @@ fn create_hud(
         .expect("Failed to create transparent HUD window");
     apply_ex_style(&window, WS_EX_TOOLWINDOW as isize);
     let url = format!("{base_url}/?view=hud");
-    let webview = make_webview(&window, web_ctx, &url, true, proxy);
+    let webview = make_companion_webview(&window, web_ctx, &url, true, proxy);
     ManagedPane {
         window,
         webview,
@@ -352,24 +380,94 @@ fn create_hud(
     }
 }
 
-fn broadcast_js(panes: &[Option<&ManagedPane>], payload: &Value) {
+fn json_for_js_eval(payload: &Value) -> String {
+    serde_json::to_string(payload)
+        .unwrap_or_else(|_| "{}".to_string())
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
+}
+
+fn broadcast_companion_js(panes: &[Option<&ManagedPane>], payload: &Value) {
     let js = format!(
         "window.dispatchEvent(new CustomEvent('ak-native-msg', {{ detail: {} }}));",
-        payload
+        json_for_js_eval(payload)
     );
     for p in panes.iter().flatten() {
         let _ = p.webview.evaluate_script(&js);
     }
 }
 
+fn push_launcher_js(launcher_pane: Option<&ManagedPane>, payload: &Value) {
+    if let Some(pane) = launcher_pane {
+        let js = format!(
+            "window.dispatchEvent(new CustomEvent('ak-launcher-msg', {{ detail: {} }}));",
+            json_for_js_eval(payload)
+        );
+        let _ = pane.webview.evaluate_script(&js);
+    }
+}
+
+fn make_companion_snapshot(
+    console_pane: &Option<ManagedPane>,
+    rail_pane: &Option<ManagedPane>,
+    hud_pane: &Option<ManagedPane>,
+    hud_locked: bool,
+) -> CompanionSnapshot {
+    CompanionSnapshot {
+        console_visible: console_pane.as_ref().map(|p| p.visible).unwrap_or(false),
+        rail_visible: rail_pane.as_ref().map(|p| p.visible).unwrap_or(false),
+        hud_visible: hud_pane.as_ref().map(|p| p.visible).unwrap_or(false),
+        hud_locked,
+    }
+}
+
+fn push_companion_state_to_launcher(
+    launcher_pane: Option<&ManagedPane>,
+    snapshot: CompanionSnapshot,
+    req_id: Option<&str>,
+) {
+    push_launcher_js(
+        launcher_pane,
+        &json!({
+            "type": "companion_state",
+            "reqId": req_id,
+            "companion": snapshot.to_json(),
+        }),
+    );
+}
+
+fn any_pane_visible(
+    launcher_pane: &Option<ManagedPane>,
+    console_pane: &Option<ManagedPane>,
+    rail_pane: &Option<ManagedPane>,
+    hud_pane: &Option<ManagedPane>,
+) -> bool {
+    launcher_pane.as_ref().map(|p| p.visible).unwrap_or(false)
+        || console_pane.as_ref().map(|p| p.visible).unwrap_or(false)
+        || rail_pane.as_ref().map(|p| p.visible).unwrap_or(false)
+        || hud_pane.as_ref().map(|p| p.visible).unwrap_or(false)
+}
+
 fn is_key_down(vk: u16) -> bool {
     unsafe { (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0 }
+}
+
+fn is_supported_drop_media(path: &Path) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    matches!(
+        ext.as_str(),
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "mp4" | "webm"
+    )
 }
 
 fn main() {
     let args: Vec<String> = env::args().collect();
     let mut cli_url: Option<String> = None;
-    let mut initial_mode = String::from("console");
+    let mut initial_mode = String::from("launcher");
 
     let mut i = 1;
     while i < args.len() {
@@ -386,6 +484,9 @@ fn main() {
         }
     }
 
+    let repo_root = protocol::resolve_repo_root();
+    let launcher_ctx = LauncherContext::new(repo_root.clone(), cli_url.clone());
+
     let mut base_url = discover_bridge_url(&cli_url);
     let data_dir = local_app_data_dir().join("webview2_data");
     let _ = fs::create_dir_all(&data_dir);
@@ -394,15 +495,32 @@ fn main() {
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
 
-    let show_console_initially = initial_mode == "console";
-    let mut console_pane = create_console(
-        &event_loop,
-        &mut web_ctx,
-        &base_url,
-        proxy.clone(),
-        show_console_initially,
-    );
     let mut rail_side = RailSide::Right;
+    let mut hud_locked = false;
+
+    let mut launcher_pane: Option<ManagedPane> = if initial_mode == "launcher" {
+        Some(create_launcher(
+            &event_loop,
+            &mut web_ctx,
+            &repo_root,
+            proxy.clone(),
+        ))
+    } else {
+        None
+    };
+
+    let mut console_pane: Option<ManagedPane> = if initial_mode == "console" {
+        Some(create_console(
+            &event_loop,
+            &mut web_ctx,
+            &base_url,
+            proxy.clone(),
+            true,
+        ))
+    } else {
+        None
+    };
+
     let mut rail_pane: Option<ManagedPane> = if initial_mode == "rail" {
         Some(create_rail(
             &event_loop,
@@ -414,12 +532,27 @@ fn main() {
     } else {
         None
     };
+
     let mut hud_pane: Option<ManagedPane> = if initial_mode == "hud" {
-        Some(create_hud(&event_loop, &mut web_ctx, &base_url, proxy.clone()))
+        Some(create_hud(
+            &event_loop,
+            &mut web_ctx,
+            &base_url,
+            proxy.clone(),
+        ))
     } else {
         None
     };
-    let mut hud_locked = false;
+
+    // Fallback: if an unknown --mode was passed, open launcher cleanly
+    if launcher_pane.is_none() && console_pane.is_none() && rail_pane.is_none() && hud_pane.is_none() {
+        launcher_pane = Some(create_launcher(
+            &event_loop,
+            &mut web_ctx,
+            &repo_root,
+            proxy.clone(),
+        ));
+    }
 
     let mut last_dock_check = Instant::now();
     let mut last_bridge_check = Instant::now();
@@ -442,18 +575,29 @@ fn main() {
                     if let Some(hud) = hud_pane.as_ref() {
                         hud_locked = !hud_locked;
                         let _ = hud.window.set_ignore_cursor_events(hud_locked);
-                        let msg = serde_json::json!({ "type": "hud_lock_state", "locked": hud_locked });
-                        broadcast_js(
-                            &[Some(&console_pane), rail_pane.as_ref(), hud_pane.as_ref()],
+                        let msg = json!({ "type": "hud_lock_state", "locked": hud_locked });
+                        broadcast_companion_js(
+                            &[console_pane.as_ref(), rail_pane.as_ref(), hud_pane.as_ref()],
                             &msg,
                         );
+                        let snap = make_companion_snapshot(
+                            &console_pane,
+                            &rail_pane,
+                            &hud_pane,
+                            hud_locked,
+                        );
+                        push_companion_state_to_launcher(launcher_pane.as_ref(), snap, None);
                     }
                 }
                 if hk_hud && !prev_hk_hud {
-                    let _ = proxy.send_event(UserEvent::Ipc(r#"{"type":"toggle_hud"}"#.into()));
+                    let _ = proxy.send_event(UserEvent::CompanionIpc(
+                        r#"{"type":"toggle_hud"}"#.into(),
+                    ));
                 }
                 if hk_rail && !prev_hk_rail {
-                    let _ = proxy.send_event(UserEvent::Ipc(r#"{"type":"toggle_rail"}"#.into()));
+                    let _ = proxy.send_event(UserEvent::CompanionIpc(
+                        r#"{"type":"toggle_rail"}"#.into(),
+                    ));
                 }
                 prev_hk_lock = hk_lock;
                 prev_hk_hud = hk_hud;
@@ -475,7 +619,11 @@ fn main() {
                     let next_url = discover_bridge_url(&cli_url);
                     if next_url != base_url {
                         base_url = next_url;
-                        let _ = console_pane.webview.load_url(&format!("{base_url}/?view=console"));
+                        if let Some(console) = console_pane.as_ref() {
+                            let _ = console
+                                .webview
+                                .load_url(&format!("{base_url}/?view=console"));
+                        }
                         if let Some(rail) = rail_pane.as_ref() {
                             let _ = rail.webview.load_url(&format!("{base_url}/?view=rail"));
                         }
@@ -485,10 +633,169 @@ fn main() {
                     }
                 }
             }
-            Event::UserEvent(UserEvent::Ipc(raw)) => {
+            Event::UserEvent(UserEvent::DragHover(active)) => {
+                push_launcher_js(
+                    launcher_pane.as_ref(),
+                    &json!({
+                        "type": "drag_hover",
+                        "active": active,
+                    }),
+                );
+            }
+            Event::UserEvent(UserEvent::FileDropped(paths)) => {
+                if let Some(first) = paths.iter().find(|p| is_supported_drop_media(p)) {
+                    let path_str = first.to_string_lossy().to_string();
+                    let all_strs: Vec<String> = paths
+                        .iter()
+                        .filter(|p| is_supported_drop_media(p))
+                        .map(|p| p.to_string_lossy().to_string())
+                        .collect();
+                    push_launcher_js(
+                        launcher_pane.as_ref(),
+                        &json!({
+                            "type": "file_dropped",
+                            "path": path_str,
+                            "paths": all_strs,
+                        }),
+                    );
+                } else if let Some(first) = paths.first() {
+                    push_launcher_js(
+                        launcher_pane.as_ref(),
+                        &json!({
+                            "type": "media_imported",
+                            "ok": false,
+                            "error": format!(
+                                "不支持的文件格式: {}",
+                                first.file_name().and_then(|s| s.to_str()).unwrap_or("")
+                            ),
+                        }),
+                    );
+                }
+            }
+            Event::UserEvent(UserEvent::LauncherEffect(effect)) => match effect {
+                LauncherEffect::Push(payload) => {
+                    push_launcher_js(launcher_pane.as_ref(), &payload);
+                }
+                LauncherEffect::AutoOpen { hud, rail, web_gm } => {
+                    let mut changed = false;
+                    if hud {
+                        if let Some(h) = hud_pane.as_mut() {
+                            if !h.visible {
+                                h.visible = true;
+                                h.window.set_visible(true);
+                                changed = true;
+                            }
+                        } else {
+                            hud_pane =
+                                Some(create_hud(elwt, &mut web_ctx, &base_url, proxy.clone()));
+                            changed = true;
+                        }
+                    }
+                    if rail {
+                        if let Some(r) = rail_pane.as_mut() {
+                            if !r.visible {
+                                r.visible = true;
+                                r.window.set_visible(true);
+                                let _ = dock_rail_to_game(&r.window, rail_side);
+                                changed = true;
+                            }
+                        } else {
+                            rail_pane = Some(create_rail(
+                                elwt,
+                                &mut web_ctx,
+                                &base_url,
+                                proxy.clone(),
+                                rail_side,
+                            ));
+                            changed = true;
+                        }
+                    }
+                    if web_gm {
+                        let (_, admin_port) = read_configured_ports(&repo_root);
+                        let _ = shell_open_target(&format!("http://127.0.0.1:{admin_port}"));
+                    }
+                    if changed {
+                        let snap = make_companion_snapshot(
+                            &console_pane,
+                            &rail_pane,
+                            &hud_pane,
+                            hud_locked,
+                        );
+                        push_companion_state_to_launcher(launcher_pane.as_ref(), snap, None);
+                    }
+                }
+                LauncherEffect::RefreshState => {
+                    if launcher_pane.is_some() {
+                        let snap = make_companion_snapshot(
+                            &console_pane,
+                            &rail_pane,
+                            &hud_pane,
+                            hud_locked,
+                        );
+                        let p = proxy.clone();
+                        dispatch_launcher_ipc(
+                            launcher_ctx.clone(),
+                            json!({ "type": "get_state" }),
+                            snap,
+                            move |eff| {
+                                let _ = p.send_event(UserEvent::LauncherEffect(eff));
+                            },
+                        );
+                    }
+                }
+            },
+            Event::UserEvent(UserEvent::CompanionIpc(raw))
+            | Event::UserEvent(UserEvent::LauncherIpc(raw)) => {
                 if let Ok(v) = serde_json::from_str::<Value>(&raw) {
                     let kind = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
+                    let req_id = v.get("reqId").and_then(|x| x.as_str());
                     match kind {
+                        // --- Window management for frameless launcher ---
+                        "window_drag" => {
+                            if let Some(l) = launcher_pane.as_ref() {
+                                let _ = l.window.drag_window();
+                            }
+                        }
+                        "window_minimize" => {
+                            if let Some(l) = launcher_pane.as_ref() {
+                                l.window.set_minimized(true);
+                            }
+                        }
+                        "window_close" => {
+                            let keep_companion = v
+                                .get("keep_companion")
+                                .and_then(|x| x.as_bool())
+                                .unwrap_or(false);
+                            let any_companion_visible =
+                                console_pane.as_ref().map(|p| p.visible).unwrap_or(false)
+                                    || rail_pane.as_ref().map(|p| p.visible).unwrap_or(false)
+                                    || hud_pane.as_ref().map(|p| p.visible).unwrap_or(false);
+                            if keep_companion && any_companion_visible {
+                                if let Some(l) = launcher_pane.as_mut() {
+                                    l.visible = false;
+                                    l.window.set_visible(false);
+                                }
+                            } else {
+                                *control_flow = ControlFlow::Exit;
+                            }
+                        }
+                        "show_launcher" => {
+                            if let Some(l) = launcher_pane.as_mut() {
+                                l.visible = true;
+                                l.window.set_visible(true);
+                                l.window.set_minimized(false);
+                                l.window.set_focus();
+                            } else {
+                                launcher_pane = Some(create_launcher(
+                                    elwt,
+                                    &mut web_ctx,
+                                    &repo_root,
+                                    proxy.clone(),
+                                ));
+                            }
+                        }
+
+                        // --- Shared Companion Panes (preserved 100% + synced to launcher) ---
                         "toggle_rail" => {
                             if let Some(rail) = rail_pane.as_mut() {
                                 rail.visible = !rail.visible;
@@ -505,19 +812,51 @@ fn main() {
                                     rail_side,
                                 ));
                             }
+                            let snap = make_companion_snapshot(
+                                &console_pane,
+                                &rail_pane,
+                                &hud_pane,
+                                hud_locked,
+                            );
+                            push_companion_state_to_launcher(launcher_pane.as_ref(), snap, req_id);
                         }
                         "toggle_hud" => {
                             if let Some(hud) = hud_pane.as_mut() {
                                 hud.visible = !hud.visible;
                                 hud.window.set_visible(hud.visible);
                             } else {
-                                hud_pane = Some(create_hud(elwt, &mut web_ctx, &base_url, proxy.clone()));
+                                hud_pane =
+                                    Some(create_hud(elwt, &mut web_ctx, &base_url, proxy.clone()));
                             }
+                            let snap = make_companion_snapshot(
+                                &console_pane,
+                                &rail_pane,
+                                &hud_pane,
+                                hud_locked,
+                            );
+                            push_companion_state_to_launcher(launcher_pane.as_ref(), snap, req_id);
                         }
                         "show_console" => {
-                            console_pane.visible = true;
-                            console_pane.window.set_visible(true);
-                            console_pane.window.set_focus();
+                            if let Some(console) = console_pane.as_mut() {
+                                console.visible = true;
+                                console.window.set_visible(true);
+                                console.window.set_focus();
+                            } else {
+                                console_pane = Some(create_console(
+                                    elwt,
+                                    &mut web_ctx,
+                                    &base_url,
+                                    proxy.clone(),
+                                    true,
+                                ));
+                            }
+                            let snap = make_companion_snapshot(
+                                &console_pane,
+                                &rail_pane,
+                                &hud_pane,
+                                hud_locked,
+                            );
+                            push_companion_state_to_launcher(launcher_pane.as_ref(), snap, req_id);
                         }
                         "toggle_hud_lock" => {
                             hud_locked = v
@@ -527,11 +866,18 @@ fn main() {
                             if let Some(hud) = hud_pane.as_ref() {
                                 let _ = hud.window.set_ignore_cursor_events(hud_locked);
                             }
-                            let msg = serde_json::json!({ "type": "hud_lock_state", "locked": hud_locked });
-                            broadcast_js(
-                                &[Some(&console_pane), rail_pane.as_ref(), hud_pane.as_ref()],
+                            let msg = json!({ "type": "hud_lock_state", "locked": hud_locked });
+                            broadcast_companion_js(
+                                &[console_pane.as_ref(), rail_pane.as_ref(), hud_pane.as_ref()],
                                 &msg,
                             );
+                            let snap = make_companion_snapshot(
+                                &console_pane,
+                                &rail_pane,
+                                &hud_pane,
+                                hud_locked,
+                            );
+                            push_companion_state_to_launcher(launcher_pane.as_ref(), snap, req_id);
                         }
                         "drag_hud" => {
                             if !hud_locked {
@@ -555,18 +901,52 @@ fn main() {
                         }
                         "set_theme" => {
                             if let Some(theme) = v.get("theme").and_then(|x| x.as_str()) {
-                                let msg = serde_json::json!({ "type": "theme_sync", "theme": theme });
-                                broadcast_js(
-                                    &[Some(&console_pane), rail_pane.as_ref(), hud_pane.as_ref()],
+                                let msg = json!({ "type": "theme_sync", "theme": theme });
+                                broadcast_companion_js(
+                                    &[console_pane.as_ref(), rail_pane.as_ref(), hud_pane.as_ref()],
                                     &msg,
                                 );
                             }
                         }
                         "set_hud_opacity" => {
                             if let Some(op) = v.get("opacity").and_then(|x| x.as_u64()) {
-                                let msg = serde_json::json!({ "type": "hud_opacity", "opacity": op });
-                                broadcast_js(&[hud_pane.as_ref()], &msg);
+                                let msg = json!({ "type": "hud_opacity", "opacity": op });
+                                broadcast_companion_js(&[hud_pane.as_ref()], &msg);
                             }
+                        }
+
+                        // --- Async Launcher IPC Commands ---
+                        "get_state"
+                        | "save_settings"
+                        | "pick_exe_file"
+                        | "pick_media_file"
+                        | "import_dropped_file"
+                        | "delete_custom_media"
+                        | "list_slots"
+                        | "activate_slot"
+                        | "launch_game"
+                        | "run_action"
+                        | "ak_assets_catalog"
+                        | "ak_extract_dynchar"
+                        | "ak_extract_charart"
+                        | "ak_extract_homebg"
+                        | "ak_extract_voice"
+                        | "ak_clear_cache" => {
+                            let snap = make_companion_snapshot(
+                                &console_pane,
+                                &rail_pane,
+                                &hud_pane,
+                                hud_locked,
+                            );
+                            let p = proxy.clone();
+                            dispatch_launcher_ipc(
+                                launcher_ctx.clone(),
+                                v,
+                                snap,
+                                move |eff| {
+                                    let _ = p.send_event(UserEvent::LauncherEffect(eff));
+                                },
+                            );
                         }
                         _ => {}
                     }
@@ -577,7 +957,14 @@ fn main() {
                 event: WindowEvent::CloseRequested,
                 ..
             } => {
-                let is_console = window_id == console_pane.window.id();
+                let is_launcher = launcher_pane
+                    .as_ref()
+                    .map(|p| p.window.id() == window_id)
+                    .unwrap_or(false);
+                let is_console = console_pane
+                    .as_ref()
+                    .map(|p| p.window.id() == window_id)
+                    .unwrap_or(false);
                 let is_rail = rail_pane
                     .as_ref()
                     .map(|p| p.window.id() == window_id)
@@ -587,23 +974,53 @@ fn main() {
                     .map(|p| p.window.id() == window_id)
                     .unwrap_or(false);
 
-                if is_console {
+                if is_launcher {
                     *control_flow = ControlFlow::Exit;
+                } else if is_console {
+                    if launcher_pane.as_ref().map(|p| p.visible).unwrap_or(false) {
+                        if let Some(c) = console_pane.as_mut() {
+                            c.visible = false;
+                            c.window.set_visible(false);
+                        }
+                        let snap = make_companion_snapshot(
+                            &console_pane,
+                            &rail_pane,
+                            &hud_pane,
+                            hud_locked,
+                        );
+                        push_companion_state_to_launcher(launcher_pane.as_ref(), snap, None);
+                    } else {
+                        *control_flow = ControlFlow::Exit;
+                    }
                 } else if is_rail {
                     if let Some(rail) = rail_pane.as_mut() {
                         rail.visible = false;
                         rail.window.set_visible(false);
-                        if !console_pane.visible && !hud_pane.as_ref().map(|h| h.visible).unwrap_or(false) {
-                            *control_flow = ControlFlow::Exit;
-                        }
+                    }
+                    let snap = make_companion_snapshot(
+                        &console_pane,
+                        &rail_pane,
+                        &hud_pane,
+                        hud_locked,
+                    );
+                    push_companion_state_to_launcher(launcher_pane.as_ref(), snap, None);
+                    if !any_pane_visible(&launcher_pane, &console_pane, &rail_pane, &hud_pane) {
+                        *control_flow = ControlFlow::Exit;
                     }
                 } else if is_hud {
                     if let Some(hud) = hud_pane.as_mut() {
                         hud.visible = false;
                         hud.window.set_visible(false);
-                        if !console_pane.visible && !rail_pane.as_ref().map(|r| r.visible).unwrap_or(false) {
-                            *control_flow = ControlFlow::Exit;
-                        }
+                    }
+                    let snap = make_companion_snapshot(
+                        &console_pane,
+                        &rail_pane,
+                        &hud_pane,
+                        hud_locked,
+                    );
+                    push_companion_state_to_launcher(launcher_pane.as_ref(), snap, None);
+                    if !any_pane_visible(&launcher_pane, &console_pane, &rail_pane, &hud_pane) {
+                        *control_flow = ControlFlow::Exit;
                     }
                 }
             }

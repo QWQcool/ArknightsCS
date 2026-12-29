@@ -74,14 +74,39 @@ jobs:
           if ($failed -gt 0) { exit 1 }
           Write-Host "[OK] Zero external URLs or xmlns in ak-web-ui source ($($srcFiles.Count) files) & ak-server/web-gm ($($bundleFiles.Count) files; js/vendor.js inert React DOM constants verified)"
 
+      - name: Syntax-check and verify Terra Glass Launcher UI (ak-launcher-ui & vendor) is 100% offline
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "ak-launcher-ui/vendor/spine-webgl.js")) {
+            Write-Host "Missing bundled offline runtime ak-launcher-ui/vendor/spine-webgl.js" -ForegroundColor Red
+            exit 1
+          }
+          $jsFiles = @(Get-ChildItem -Path "ak-launcher-ui" -Include "*.js","*.mjs" -Recurse -File)
+          if ($jsFiles.Count -eq 0) {
+            Write-Host "No JS files found in ak-launcher-ui" -ForegroundColor Red
+            exit 1
+          }
+          foreach ($f in $jsFiles) {
+            node --check $f.FullName
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+          }
+          $uiFiles = @(Get-ChildItem -Path "ak-launcher-ui" -Include "*.html","*.css","*.js","*.mjs","*.json","*.svg" -Recurse -File)
+          $hits = Select-String -Path ($uiFiles.FullName) -Pattern "https?://|xmlns"
+          if ($hits) {
+            Write-Host "Unexpected external URL(s) or xmlns reference(s) found in ak-launcher-ui:" -ForegroundColor Red
+            $hits | ForEach-Object { Write-Host "  $($_.Path):$($_.LineNumber): $($_.Line.Trim())" }
+            exit 1
+          }
+          Write-Host "[OK] ak-launcher-ui (incl. vendor/spine-webgl.js) passed node --check ($($jsFiles.Count) JS files) and zero external URLs/xmlns ($($uiFiles.Count) text files)"
+
       - name: Compile-check Python helper scripts
-        run: python -m py_compile scripts/import-save.py scripts/sync-gamedata.py scripts/verify-client-symbols.py
+        run: python -m py_compile scripts/import-save.py scripts/sync-gamedata.py scripts/verify-client-symbols.py scripts/extract-ak-assets.py
 
       - name: Run copyright-table-free unit tests
         working-directory: ak-server
         env:
           PYTHONPATH: src
-        run: pytest -W ignore::pytest.PytestConfigWarning tests/test_verify_client_symbols.py tests/test_sync_gamedata.py tests/test_studio_offline_contracts.py tests/test_director_offline_contracts.py -v
+        run: pytest -W ignore::pytest.PytestConfigWarning tests/test_verify_client_symbols.py tests/test_sync_gamedata.py tests/test_studio_offline_contracts.py tests/test_director_offline_contracts.py tests/test_extract_ak_assets.py -v
 
       - name: Parse PowerShell AST for scripts and native build
         shell: pwsh
