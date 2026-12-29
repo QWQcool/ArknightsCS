@@ -27,6 +27,7 @@ import {
   createStarterLevel,
   resizeLevelGrid,
   slugFromFilename,
+  validateSpawnLimits,
 } from "./level/levelModel";
 import { ToolDock } from "./level/ToolDock";
 import { TacticalCanvas } from "./level/TacticalCanvas";
@@ -102,6 +103,7 @@ export default function StudioLevelView() {
   const simSpeedRef = useRef<number>(simSpeed);
   const simTimeRef = useRef<number>(simTime);
   const didInitialLoadRef = useRef<boolean>(false);
+  const draftRevRef = useRef<number>(0);
 
   dirtyRef.current = dirty;
   originalIdRef.current = originalId;
@@ -234,11 +236,25 @@ export default function StudioLevelView() {
     }
   }, [toast]);
 
+  const loadBindings = useCallback(async () => {
+    try {
+      const bData = await api<any>("/api/admin/studio/levels/bindings");
+      setBindings(Array.isArray(bData) ? bData : bData.bindings || bData.level_bindings || []);
+    } catch {
+      // Keep existing bindings if endpoint unavailable
+    }
+  }, []);
+
   // Select a specific level by ID
   const selectLevelById = useCallback(
     async (
       targetId: string,
-      opts?: { silent?: boolean; skipConfirm?: boolean; listSnapshot?: AkLevelSummary[] },
+      opts?: {
+        silent?: boolean;
+        skipConfirm?: boolean;
+        listSnapshot?: AkLevelSummary[];
+        expectedRev?: number;
+      },
     ) => {
       if (!targetId) return;
       if (!opts?.skipConfirm && dirtyRef.current && String(targetId) !== String(originalIdRef.current)) {
@@ -262,6 +278,10 @@ export default function StudioLevelView() {
           return;
         }
       }
+      if (opts?.expectedRev !== undefined && draftRevRef.current !== opts.expectedRev) {
+        return;
+      }
+      draftRevRef.current += 1;
       setSimPlaying(false);
       setSimTime(0);
       const cloned = cloneLevel(found);
@@ -275,7 +295,12 @@ export default function StudioLevelView() {
 
   // Load level catalog & bindings
   const loadLevels = useCallback(
-    async (opts?: { silent?: boolean; selectId?: string; forceReload?: boolean }) => {
+    async (opts?: {
+      silent?: boolean;
+      selectId?: string;
+      forceReload?: boolean;
+      expectedRev?: number;
+    }) => {
       setLoadingLevels(true);
       try {
         const data = await api<any>("/api/admin/studio/levels");
@@ -285,12 +310,11 @@ export default function StudioLevelView() {
         if (Array.isArray(data.bindings) || Array.isArray(data.level_bindings)) {
           setBindings(data.bindings || data.level_bindings);
         } else {
-          try {
-            const bData = await api<any>("/api/admin/studio/levels/bindings");
-            setBindings(Array.isArray(bData) ? bData : bData.bindings || []);
-          } catch {
-            // Keep existing bindings if endpoint unavailable
-          }
+          await loadBindings();
+        }
+
+        if (opts?.expectedRev !== undefined && draftRevRef.current !== opts.expectedRev) {
+          return;
         }
 
         if (!opts?.selectId && dirtyRef.current && didInitialLoadRef.current) {
@@ -313,6 +337,10 @@ export default function StudioLevelView() {
           const match = list.find((item) => String(item.id) === String(targetId));
           if (match) {
             if (Array.isArray(match.tiles)) {
+              if (opts?.expectedRev !== undefined && draftRevRef.current !== opts.expectedRev) {
+                return;
+              }
+              draftRevRef.current += 1;
               setSimPlaying(false);
               setSimTime(0);
               const cloned = cloneLevel(match);
@@ -321,14 +349,21 @@ export default function StudioLevelView() {
               setDirty(false);
               setSelectedRouteIdx(0);
             } else {
-              await selectLevelById(targetId, { silent: true, skipConfirm: true, listSnapshot: list });
+              await selectLevelById(targetId, {
+                silent: true,
+                skipConfirm: true,
+                listSnapshot: list,
+                expectedRev: opts?.expectedRev,
+              });
             }
           } else if (!didInitialLoadRef.current) {
+            draftRevRef.current += 1;
             setLevel(createStarterLevel());
             setOriginalId("");
             setDirty(false);
           }
         } else if (!didInitialLoadRef.current) {
+          draftRevRef.current += 1;
           setLevel(createStarterLevel());
           setOriginalId("");
           setDirty(false);
@@ -336,6 +371,7 @@ export default function StudioLevelView() {
         didInitialLoadRef.current = true;
       } catch (e) {
         if (!didInitialLoadRef.current) {
+          draftRevRef.current += 1;
           setLevel(createStarterLevel());
           setOriginalId("");
           didInitialLoadRef.current = true;
@@ -347,7 +383,7 @@ export default function StudioLevelView() {
         setLoadingLevels(false);
       }
     },
-    [selectLevelById, toast],
+    [loadBindings, selectLevelById, toast],
   );
 
   // Initial mount & global Topbar refresh hook
@@ -373,6 +409,7 @@ export default function StudioLevelView() {
 
   // Mutate level helper (marks dirty)
   const mutateLevel = useCallback((updater: (prev: AkLevel) => AkLevel) => {
+    draftRevRef.current += 1;
     setLevel((prev) => updater(prev));
     setDirty(true);
   }, []);
@@ -384,6 +421,7 @@ export default function StudioLevelView() {
         setLevel((prev) => {
           if (!prev.tiles[row] || prev.tiles[row][col] === undefined) return prev;
           if (prev.tiles[row][col] === activeTile) return prev;
+          draftRevRef.current += 1;
           const nextTiles = prev.tiles.slice();
           const nextRow = nextTiles[row].slice();
           nextRow[col] = activeTile;
@@ -519,6 +557,7 @@ export default function StudioLevelView() {
     if (dirty && !window.confirm("当前关卡有未保存修改，新建草稿将丢弃未保存内容，是否继续？")) {
       return;
     }
+    draftRevRef.current += 1;
     setSimPlaying(false);
     setSimTime(0);
     setLevel(createStarterLevel());
@@ -530,6 +569,11 @@ export default function StudioLevelView() {
   };
 
   const handleSaveLevel = async () => {
+    const spawnCheck = validateSpawnLimits(level.spawns);
+    if (spawnCheck.error) {
+      toast(`保存校验失败：${spawnCheck.error}`, "err");
+      return;
+    }
     const payload = buildLevelPayload(level);
     const idStr = String(payload.id || "").trim();
     if (!idStr) {
@@ -545,14 +589,24 @@ export default function StudioLevelView() {
         return;
       }
     }
+    const savedRev = draftRevRef.current;
     setSaving(true);
     try {
       const res = await api<any>("/api/admin/studio/levels", { method: "POST", body: payload });
       const savedId = String((res.level && res.level.id) || res.id || idStr);
       setOriginalId(savedId);
-      setDirty(false);
       toast(`已保存自定义关卡: ${savedId}`, "ok");
-      await loadLevels({ silent: true, selectId: savedId, forceReload: true });
+      if (draftRevRef.current === savedRev) {
+        setDirty(false);
+        await loadLevels({
+          silent: true,
+          selectId: savedId,
+          forceReload: true,
+          expectedRev: savedRev,
+        });
+      } else {
+        await loadLevels({ silent: true, forceReload: false, expectedRev: savedRev });
+      }
     } catch (e) {
       toast(`保存关卡失败: ${e instanceof Error ? e.message : String(e)}`, "err");
     } finally {
@@ -560,8 +614,16 @@ export default function StudioLevelView() {
     }
   };
 
-  // originalId-safe delete guard
+  // originalId-safe delete guard & persisted-only operation guard (T4-P1-8)
   const curIdTrimmed = String(level.id || "").trim();
+  const isPersistedClean = Boolean(!dirty && originalId && curIdTrimmed === originalId);
+  const persistedGuardReason = !originalId
+    ? "当前关卡草稿尚未保存，请先点击「保存关卡」"
+    : dirty
+      ? "当前关卡存在未保存修改，请先点击「保存关卡」后再执行"
+      : curIdTrimmed !== originalId
+        ? `关卡 ID 已修改（原持久化对象为 ${originalId}），请先保存或恢复原 ID`
+        : "";
   const canDelete = Boolean(originalId && !level.builtin && curIdTrimmed === originalId);
   const deleteTitle = level.builtin
     ? "内置关卡不可删除，可修改 ID 后另存为自制关卡"
@@ -582,6 +644,7 @@ export default function StudioLevelView() {
     try {
       await api(`/api/admin/studio/levels/${encodeURIComponent(originalId)}`, { method: "DELETE" });
       toast(`已删除自定义关卡: ${originalId}`, "ok");
+      draftRevRef.current += 1;
       setSimPlaying(false);
       setSimTime(0);
       setOriginalId("");
@@ -606,8 +669,14 @@ export default function StudioLevelView() {
       const text = await readFileAsText(file);
       const parsed = JSON.parse(text || "{}");
       const cloned = cloneLevel(parsed);
+      const spawnCheck = validateSpawnLimits(cloned.spawns);
+      if (spawnCheck.error) {
+        toast(`已拒绝超大关卡导入：${spawnCheck.error}`, "err");
+        return;
+      }
       cloned.builtin = false;
       if (!cloned.id) cloned.id = slugFromFilename(file.name, "level");
+      draftRevRef.current += 1;
       setSimPlaying(false);
       setSimTime(0);
       setLevel(cloned);
@@ -643,7 +712,13 @@ export default function StudioLevelView() {
       });
       const lvObj = res.level || res;
       const cloned = cloneLevel(lvObj);
+      const spawnCheck = validateSpawnLimits(cloned.spawns);
+      if (spawnCheck.error) {
+        toast(`已拒绝超大官服关卡导入：${spawnCheck.error}`, "err");
+        return;
+      }
       cloned.builtin = false;
+      draftRevRef.current += 1;
       setSimPlaying(false);
       setSimTime(0);
       setLevel(cloned);
@@ -658,11 +733,11 @@ export default function StudioLevelView() {
 
   const handleExportOfficial = async () => {
     setIoMenuOpen(false);
-    const targetId = level.id.trim();
-    if (!targetId) {
-      toast("请先保存并选择一个关卡", "err");
+    if (!isPersistedClean) {
+      toast(persistedGuardReason || "请先保存当前关卡草稿后再编译导出", "warn");
       return;
     }
+    const targetId = originalId;
     try {
       const res = await api<any>(`/api/admin/studio/levels/${encodeURIComponent(targetId)}/compile`);
       const out = res.level_json || res.level_data || res.compiled || res;
@@ -672,20 +747,20 @@ export default function StudioLevelView() {
     }
   };
 
-  // Carrier Binding actions
+  // Carrier Binding actions (T4-P1-8: persisted-clean only + independent bindings refresh)
   const handleBindCarrier = async (stageId: string) => {
-    const targetId = level.id.trim();
-    if (!targetId) {
-      toast("请先保存或选择一个关卡", "err");
+    if (!isPersistedClean) {
+      toast(persistedGuardReason || "请先保存当前关卡草稿后再挂载实机载体关", "warn");
       return;
     }
+    const targetId = originalId;
     try {
       await api(`/api/admin/studio/levels/${encodeURIComponent(targetId)}/bind`, {
         method: "POST",
         body: { stage_id: stageId },
       });
       toast(`已挂载 ${targetId} 到实机载体关 ${stageId}`, "ok");
-      await loadLevels({ silent: true, selectId: targetId });
+      await loadBindings();
     } catch (e) {
       toast(`挂载载体失败: ${e instanceof Error ? e.message : String(e)}`, "err");
     }
@@ -698,7 +773,7 @@ export default function StudioLevelView() {
         method: "DELETE",
       });
       toast(`已解绑载体关: ${stageId}`, "ok");
-      await loadLevels({ silent: true });
+      await loadBindings();
     } catch (e) {
       toast(`解绑失败: ${e instanceof Error ? e.message : String(e)}`, "err");
     }
@@ -816,12 +891,26 @@ export default function StudioLevelView() {
   };
 
   const handleExportArksimJson = async () => {
-    const out = await fetchArksimV2();
-    downloadJson(`${String(out.id || "custom_level")}.arksim-v2.json`, out);
+    try {
+      const out = await fetchArksimV2();
+      downloadJson(`${String(out.id || "custom_level")}.arksim-v2.json`, out);
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      setSimResult({ text: `导出 arksim-v2 JSON 失败: ${msg}`, isErr: true });
+      toast(`导出 arksim-v2 失败: ${msg}`, "err");
+    }
   };
 
   const handleCopyArksimJson = async () => {
-    const out = await fetchArksimV2();
+    let out: Record<string, unknown>;
+    try {
+      out = await fetchArksimV2();
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      setSimResult({ text: `生成 arksim-v2 JSON 失败: ${msg}`, isErr: true });
+      toast(`复制 arksim-v2 失败: ${msg}`, "err");
+      return;
+    }
     const text = JSON.stringify(out, null, 2);
     try {
       if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -847,11 +936,11 @@ export default function StudioLevelView() {
   };
 
   const handleWriteToSimDir = async () => {
-    const targetId = level.id.trim();
-    if (!targetId) {
-      toast("请先保存并选择一个关卡", "err");
+    if (!isPersistedClean) {
+      toast(persistedGuardReason || "请先保存当前关卡草稿后再写入模拟器目录", "warn");
       return;
     }
+    const targetId = originalId;
     try {
       const res = await api<any>(
         `/api/admin/studio/levels/${encodeURIComponent(targetId)}/export-to-simulator`,
@@ -896,7 +985,14 @@ export default function StudioLevelView() {
       });
       const lvObj = res.level || res;
       const cloned = cloneLevel(lvObj);
+      const spawnCheck = validateSpawnLimits(cloned.spawns);
+      if (spawnCheck.error) {
+        setSimResult({ text: `已拒绝超大 arksim-v2 导入：${spawnCheck.error}`, isErr: true });
+        toast(`已拒绝超大 arksim-v2 导入：${spawnCheck.error}`, "err");
+        return;
+      }
       cloned.builtin = false;
+      draftRevRef.current += 1;
       setSimPlaying(false);
       setSimTime(0);
       setLevel(cloned);
@@ -1122,8 +1218,10 @@ export default function StudioLevelView() {
                 </button>
                 <button
                   type="button"
+                  disabled={!isPersistedClean}
+                  title={!isPersistedClean ? persistedGuardReason : "编译并导出已保存的官服 LevelData"}
                   onClick={() => void handleExportOfficial()}
-                  className="w-full flex items-center gap-2 px-2 py-1.5 text-[12px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)] rounded-[2px] cursor-pointer text-left"
+                  className="w-full flex items-center gap-2 px-2 py-1.5 text-[12px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-45 disabled:cursor-not-allowed rounded-[2px] cursor-pointer text-left"
                 >
                   <Download size={12} className="text-[var(--accent-emerald)]" />
                   <span>编译导出官服 LevelData</span>
@@ -1322,6 +1420,8 @@ export default function StudioLevelView() {
             {inspectorTab === "deploy" && (
               <InspectorDeployTab
                 level={level}
+                isPersistedClean={isPersistedClean}
+                persistedGuardReason={persistedGuardReason}
                 bindings={bindings}
                 simConfig={simConfig}
                 simStatus={simStatus}

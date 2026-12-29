@@ -70,6 +70,16 @@ export const MapSvgCanvas: React.FC<MapSvgCanvasProps> = ({
 
   const isLight = theme === "endfield-light";
 
+  const { gridCols, gridRows, svgW, svgH } = useMemo(() => {
+    const maxX = nodes.reduce((acc, n) => Math.max(acc, n.x), STUDIO_GRID_COLS - 1);
+    const maxY = nodes.reduce((acc, n) => Math.max(acc, n.y), STUDIO_GRID_ROWS - 1);
+    const cols = Math.max(STUDIO_GRID_COLS, maxX + 1);
+    const rows = Math.max(STUDIO_GRID_ROWS, maxY + 1);
+    const w = Math.max(880, STUDIO_PAD_X * 2 + (cols - 1) * STUDIO_STEP_X);
+    const h = Math.max(420, STUDIO_PAD_Y * 2 + (rows - 1) * STUDIO_STEP_Y);
+    return { gridCols: cols, gridRows: rows, svgW: w, svgH: h };
+  }, [nodes]);
+
   const palette = useMemo(
     () =>
       isLight
@@ -164,8 +174,8 @@ export const MapSvgCanvas: React.FC<MapSvgCanvasProps> = ({
     const svg = svgRef.current;
     if (!svg) return { x: 0, y: 0 };
     const rect = svg.getBoundingClientRect();
-    const scaleX = 880 / (rect.width || 880);
-    const scaleY = 420 / (rect.height || 420);
+    const scaleX = svgW / (rect.width || svgW);
+    const scaleY = svgH / (rect.height || svgH);
     return {
       x: (clientX - rect.left) * scaleX,
       y: (clientY - rect.top) * scaleY,
@@ -207,8 +217,8 @@ export const MapSvgCanvas: React.FC<MapSvgCanvasProps> = ({
     const dist = Math.hypot(pt.x - drag.startX, pt.y - drag.startY);
     const moved = drag.moved || dist > 4;
     if (!moved) return;
-    const nx = Math.max(36, Math.min(844, pt.x + drag.offsetX));
-    const ny = Math.max(36, Math.min(384, pt.y + drag.offsetY));
+    const nx = Math.max(36, Math.min(svgW - 36, pt.x + drag.offsetX));
+    const ny = Math.max(36, Math.min(svgH - 36, pt.y + drag.offsetY));
     setDrag((prev) => (prev ? { ...prev, moved: true, curX: nx, curY: ny } : null));
   };
 
@@ -223,7 +233,7 @@ export const MapSvgCanvas: React.FC<MapSvgCanvasProps> = ({
     }
     if (activeDrag.moved && onMoveNode) {
       const pt = clientToSvg(ev.clientX, ev.clientY);
-      const target = pxToGrid(pt.x + activeDrag.offsetX, pt.y + activeDrag.offsetY);
+      const target = pxToGrid(pt.x + activeDrag.offsetX, pt.y + activeDrag.offsetY, gridCols, gridRows);
       onMoveNode(activeDrag.nodeId, target.x, target.y);
     }
   };
@@ -239,8 +249,8 @@ export const MapSvgCanvas: React.FC<MapSvgCanvasProps> = ({
 
   const dragSnapGrid = useMemo(() => {
     if (!drag || !drag.moved) return null;
-    return pxToGrid(drag.curX, drag.curY);
-  }, [drag]);
+    return pxToGrid(drag.curX, drag.curY, gridCols, gridRows);
+  }, [drag, gridCols, gridRows]);
 
   const { dimEdges, spliceEdges, hiEdges } = useMemo(() => {
     const dim: Array<{ key: string; x1: number; y1: number; x2: number; y2: number; spliced: boolean }> = [];
@@ -288,7 +298,7 @@ export const MapSvgCanvas: React.FC<MapSvgCanvasProps> = ({
       <svg
         ref={svgRef}
         id="studio-map-svg"
-        viewBox="0 0 880 420"
+        viewBox={`0 0 ${svgW} ${svgH}`}
         role="img"
         aria-label="肉鸽分层地图编辑器"
         onPointerMove={handleSvgPointerMove}
@@ -342,21 +352,21 @@ export const MapSvgCanvas: React.FC<MapSvgCanvasProps> = ({
           <rect
             x="8"
             y="8"
-            width="864"
-            height="404"
+            width={svgW - 16}
+            height={svgH - 16}
             fill={palette.bg}
             stroke={palette.border}
             strokeWidth="1"
           />
           <path
-            d="M 8 20 V 8 H 20 M 860 8 H 872 V 20 M 8 400 V 412 H 20 M 860 412 H 872 V 400"
+            d={`M 8 20 V 8 H 20 M ${svgW - 20} 8 H ${svgW - 8} V 20 M 8 ${svgH - 20} V ${svgH - 8} H 20 M ${svgW - 20} ${svgH - 8} H ${svgW - 8} V ${svgH - 20}`}
             fill="none"
             stroke={palette.bracket}
             strokeWidth="1.6"
             strokeLinecap="square"
           />
 
-          {Array.from({ length: STUDIO_GRID_COLS }, (_, x) => {
+          {Array.from({ length: gridCols }, (_, x) => {
             const px = STUDIO_PAD_X + x * STUDIO_STEP_X;
             return (
               <g key={`col-${x}`}>
@@ -364,7 +374,7 @@ export const MapSvgCanvas: React.FC<MapSvgCanvasProps> = ({
                   x1={px}
                   y1={28}
                   x2={px}
-                  y2={392}
+                  y2={svgH - 28}
                   stroke={palette.gridLine}
                   strokeWidth="1"
                   strokeDasharray="2,6"
@@ -381,7 +391,7 @@ export const MapSvgCanvas: React.FC<MapSvgCanvasProps> = ({
                 </text>
                 <text
                   x={px}
-                  y={407}
+                  y={svgH - 13}
                   textAnchor="middle"
                   fill={palette.axisText}
                   fontSize="10"
@@ -394,14 +404,14 @@ export const MapSvgCanvas: React.FC<MapSvgCanvasProps> = ({
             );
           })}
 
-          {Array.from({ length: STUDIO_GRID_ROWS }, (_, y) => {
+          {Array.from({ length: gridRows }, (_, y) => {
             const py = STUDIO_PAD_Y + y * STUDIO_STEP_Y;
             return (
               <g key={`row-${y}`}>
                 <line
                   x1={36}
                   y1={py}
-                  x2={848}
+                  x2={svgW - 32}
                   y2={py}
                   stroke={palette.gridLine}
                   strokeWidth="1"
@@ -417,13 +427,13 @@ export const MapSvgCanvas: React.FC<MapSvgCanvasProps> = ({
                 >
                   Y{y}
                 </text>
-                <line x1={854} y1={py} x2={862} y2={py} stroke={palette.crosshair} strokeWidth="1" />
+                <line x1={svgW - 26} y1={py} x2={svgW - 18} y2={py} stroke={palette.crosshair} strokeWidth="1" />
               </g>
             );
           })}
 
-          {Array.from({ length: STUDIO_GRID_COLS }, (_, x) =>
-            Array.from({ length: STUDIO_GRID_ROWS }, (__, y) => {
+          {Array.from({ length: gridCols }, (_, x) =>
+            Array.from({ length: gridRows }, (__, y) => {
               const { cx, cy } = gridToPx(x, y);
               return (
                 <path
@@ -763,7 +773,7 @@ export const MapSvgCanvas: React.FC<MapSvgCanvasProps> = ({
         </g>
 
         {!nodes.length && (
-          <text x="440" y="210" textAnchor="middle" fill={palette.axisText} fontSize="13.5">
+          <text x={svgW / 2} y={svgH / 2} textAnchor="middle" fill={palette.axisText} fontSize="13.5">
             {emptyText}
           </text>
         )}

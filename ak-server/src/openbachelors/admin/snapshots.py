@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -11,9 +12,12 @@ import time
 from typing import Any
 from uuid import uuid4
 
+from ..util.save_lock import player_save_lock
+
 SNAPSHOTS_ROOT = Path("save/rlv2_snapshots")
 MAX_AUTO_SNAPSHOTS_PER_PLAYER = 15
 TREE_HEAD_FILENAME = "_tree_head.json"
+_TREE_HEAD_FOLDED = TREE_HEAD_FILENAME.casefold()
 
 
 def _safe_segment(value: str, fallback: str = "default") -> str:
@@ -22,6 +26,31 @@ def _safe_segment(value: str, fallback: str = "default") -> str:
     if not cleaned or cleaned in (".", ".."):
         return fallback
     return cleaned[:80]
+
+
+def player_storage_segment(player_id: str) -> str:
+    """Collision-resistant, case-safe directory name for a canonical player ID.
+
+    Prevents lossy collisions (e.g. '.foo' vs 'foo', 'a%20b' vs 'a_20b', or
+    case variants on Windows) and rejects empty or dot-segment identifiers.
+    """
+    if not isinstance(player_id, str) or not player_id or not player_id.strip() or "\x00" in player_id:
+        raise ValueError(f"Invalid player_id: {player_id!r}")
+    stripped = player_id.strip()
+    if stripped in (".", "..") or all(ch == "." for ch in stripped):
+        raise ValueError(f"Invalid player_id: {player_id!r}")
+    digest = hashlib.sha256(player_id.encode("utf-8")).hexdigest()[:16]
+    prefix = re.sub(r"[^A-Za-z0-9_-]", "_", player_id).strip("_")[:40] or "p"
+    return f"{prefix}__{digest}"
+
+
+def resolve_player_storage_dir(root: Path, player_id: str) -> Path:
+    seg = player_storage_segment(player_id)
+    root_resolved = root.resolve()
+    candidate = (root_resolved / seg).resolve()
+    if candidate.parent != root_resolved:
+        raise ValueError(f"Player storage path escapes root: {player_id!r}")
+    return root / seg
 
 
 def infer_player_id(player_data: Any) -> str:
@@ -66,6 +95,7 @@ def _compute_run_seed_pos_stage(
     if not isinstance(cursor, dict):
         cursor = {}
 
+    explicit_run_id = str(game.get("_studio_run_id") or "").strip()
     theme = str(game.get("theme") or "")
     raw_start = game.get("start")
     start_str = "" if raw_start is None else str(raw_start)
@@ -73,7 +103,7 @@ def _compute_run_seed_pos_stage(
     if raw_seed in (None, ""):
         raw_seed = game.get("seed")
     seed = "" if raw_seed in (None, "") else str(raw_seed)
-    run_id = f"{theme}:{start_str}:{seed}"
+    run_id = explicit_run_id if explicit_run_id else f"{theme}:{start_str}:{seed}"
 
     pos_raw = cursor.get("position")
     node_pos: dict[str, int] | None = None
@@ -225,7 +255,7 @@ def _meta_from_snapshot_data(
 
 
 def _player_snap_dir(player_id: str) -> Path:
-    return SNAPSHOTS_ROOT / _safe_segment(player_id)
+    return resolve_player_storage_dir(SNAPSHOTS_ROOT, player_id)
 
 
 def _tree_head_path(player_id: str) -> Path:
@@ -269,24 +299,28 @@ def _reparent_children_and_head(
     deleted_snap_id: str,
     new_parent_id: str | None,
 ) -> None:
-    """Reparent direct children of deleted_snap_id to new_parent_id and repair HEAD."""
+    """Reparent direct children of deleted_snap_id to new_parent_id and repair HEAD.
+
+    Propagates rewrite errors so the caller never unlinks a parent while children
+    still reference it.
+    """
     reparent_target = new_parent_id if new_parent_id and new_parent_id != deleted_snap_id else None
     if snap_dir.is_dir():
         for p in snap_dir.glob("*.json"):
-            if p.name == TREE_HEAD_FILENAME:
+            if p.name.casefold() == _TREE_HEAD_FOLDED:
                 continue
             try:
                 with open(p, "r", encoding="utf-8") as f:
                     child_data = json.load(f)
-                if (
-                    isinstance(child_data, dict)
-                    and "rlv2_current" in child_data
-                    and child_data.get("parent_id") == deleted_snap_id
-                ):
-                    child_data["parent_id"] = reparent_target
-                    _atomic_write_json(p, child_data)
-            except Exception:
+            except (json.JSONDecodeError, OSError):
                 continue
+            if (
+                isinstance(child_data, dict)
+                and "rlv2_current" in child_data
+                and child_data.get("parent_id") == deleted_snap_id
+            ):
+                child_data["parent_id"] = reparent_target
+                _atomic_write_json(p, child_data)
 
     head_info = _load_tree_head_from_dir(snap_dir)
     if head_info.get("head_id") == deleted_snap_id:
@@ -335,7 +369,7 @@ def _prune_auto_snapshots(snap_dir: Path) -> None:
         return
     auto_entries: list[tuple[int, str, Path, str, str | None]] = []
     for p in snap_dir.glob("*.json"):
-        if p.name == TREE_HEAD_FILENAME:
+        if p.name.casefold() == _TREE_HEAD_FOLDED:
             continue
         try:
             with open(p, "r", encoding="utf-8") as f:
@@ -351,10 +385,11 @@ def _prune_auto_snapshots(snap_dir: Path) -> None:
     auto_entries.sort(key=lambda x: (x[0], x[1]), reverse=True)
     for _, _, old_path, old_id, old_parent in auto_entries[MAX_AUTO_SNAPSHOTS_PER_PLAYER:]:
         try:
-            old_path.unlink(missing_ok=True)
+            # Update children & HEAD BEFORE unlinking the parent snapshot
             _reparent_children_and_head(snap_dir, old_id, old_parent)
+            old_path.unlink(missing_ok=True)
         except Exception:
-            pass
+            continue
 
 
 def _sync_overlay_dict_contents(target_overlay: Any, new_dict: dict[str, Any]) -> None:
@@ -429,74 +464,75 @@ def save_snapshot(
     if not is_rlv2_active(current):
         raise ValueError("No active roguelike run to snapshot")
 
-    now_ms = int(time.time() * 1000)
-    now_sec = now_ms // 1000
-    prefix = "auto" if auto else "snap"
-    snap_id = f"{prefix}_{now_ms}_{uuid4().hex[:6]}"
+    with player_save_lock(player_id):
+        now_ms = int(time.time() * 1000)
+        now_sec = now_ms // 1000
+        prefix = "auto" if auto else "snap"
+        snap_id = f"{prefix}_{now_ms}_{uuid4().hex[:6]}"
 
-    clean_name = (name or "").strip()
-    if not clean_name:
-        zone = (current.get("player") or {}).get("cursor", {}).get("zone", 0)
-        theme = (current.get("game") or {}).get("theme", "rlv2")
-        clean_name = f"Auto [{reason}] {theme} Z{zone}" if auto else f"{theme} Z{zone}"
+        clean_name = (name or "").strip()
+        if not clean_name:
+            zone = (current.get("player") or {}).get("cursor", {}).get("zone", 0)
+            theme = (current.get("game") or {}).get("theme", "rlv2")
+            clean_name = f"Auto [{reason}] {theme} Z{zone}" if auto else f"{theme} Z{zone}"
 
-    run_id, _, _, _ = _compute_run_seed_pos_stage(current)
-    theme_now = str((current.get("game") or {}).get("theme") or "")
+        run_id, _, _, _ = _compute_run_seed_pos_stage(current)
+        theme_now = str((current.get("game") or {}).get("theme") or "")
 
-    resolved_parent_id: str | None = None
-    if parent_id is not None and str(parent_id).strip():
-        explicit_pid = str(parent_id).strip()
-        parent_path = _resolve_snapshot_path(player_id, explicit_pid)
-        if not parent_path.is_file():
-            raise ValueError(f"Parent snapshot '{explicit_pid}' not found")
-        resolved_parent_id = explicit_pid
-    else:
-        head_info = _load_tree_head(player_id)
-        head_id = head_info.get("head_id")
-        if head_id:
-            try:
-                head_path = _resolve_snapshot_path(player_id, head_id)
-            except ValueError:
-                head_path = None
-            if head_path is not None and head_path.is_file():
+        resolved_parent_id: str | None = None
+        if parent_id is not None and str(parent_id).strip():
+            explicit_pid = str(parent_id).strip()
+            parent_path = _resolve_snapshot_path(player_id, explicit_pid)
+            if not parent_path.is_file():
+                raise ValueError(f"Parent snapshot '{explicit_pid}' not found")
+            resolved_parent_id = explicit_pid
+        else:
+            head_info = _load_tree_head(player_id)
+            head_id = head_info.get("head_id")
+            if head_id:
                 try:
-                    with open(head_path, "r", encoding="utf-8") as f:
-                        head_data = json.load(f)
-                    if isinstance(head_data, dict) and "rlv2_current" in head_data:
-                        head_run_id = str(head_data.get("run_id") or "")
-                        if not head_run_id and isinstance(head_data.get("rlv2_current"), dict):
-                            head_run_id = _compute_run_seed_pos_stage(head_data["rlv2_current"])[0]
-                        head_theme = str(head_data.get("theme") or "")
-                        if head_run_id and run_id:
-                            same_run = head_run_id == run_id
-                        else:
-                            same_run = bool(theme_now) and head_theme == theme_now
-                        if same_run:
-                            resolved_parent_id = head_id
-                except Exception:
-                    pass
+                    head_path = _resolve_snapshot_path(player_id, head_id)
+                except ValueError:
+                    head_path = None
+                if head_path is not None and head_path.is_file():
+                    try:
+                        with open(head_path, "r", encoding="utf-8") as f:
+                            head_data = json.load(f)
+                        if isinstance(head_data, dict) and "rlv2_current" in head_data:
+                            head_run_id = str(head_data.get("run_id") or "")
+                            if not head_run_id and isinstance(head_data.get("rlv2_current"), dict):
+                                head_run_id = _compute_run_seed_pos_stage(head_data["rlv2_current"])[0]
+                            head_theme = str(head_data.get("theme") or "")
+                            if head_run_id and run_id:
+                                same_run = head_run_id == run_id
+                            else:
+                                same_run = bool(theme_now) and head_theme == theme_now
+                            if same_run:
+                                resolved_parent_id = head_id
+                    except Exception:
+                        pass
 
-    meta = _extract_snapshot_meta(
-        snap_id=snap_id,
-        player_id=player_id,
-        name=clean_name,
-        auto=auto,
-        reason=reason,
-        created_at=now_sec,
-        current=current,
-        parent_id=resolved_parent_id,
-        branch_label=branch_label,
-    )
-    payload = {**meta, "rlv2_current": current}
+        meta = _extract_snapshot_meta(
+            snap_id=snap_id,
+            player_id=player_id,
+            name=clean_name,
+            auto=auto,
+            reason=reason,
+            created_at=now_sec,
+            current=current,
+            parent_id=resolved_parent_id,
+            branch_label=branch_label,
+        )
+        payload = {**meta, "rlv2_current": current}
 
-    snap_dir = _player_snap_dir(player_id)
-    _atomic_write_json(snap_dir / f"{snap_id}.json", payload)
-    _save_tree_head_to_dir(snap_dir, snap_id, run_id)
+        snap_dir = _player_snap_dir(player_id)
+        _atomic_write_json(snap_dir / f"{snap_id}.json", payload)
+        _save_tree_head_to_dir(snap_dir, snap_id, run_id)
 
-    if auto:
-        _prune_auto_snapshots(snap_dir)
+        if auto:
+            _prune_auto_snapshots(snap_dir)
 
-    return meta
+        return meta
 
 
 create_snapshot = save_snapshot
@@ -527,7 +563,7 @@ def list_snapshots(player_id: str) -> list[dict[str, Any]]:
 
     items: list[dict[str, Any]] = []
     for p in snap_dir.glob("*.json"):
-        if p.name == TREE_HEAD_FILENAME:
+        if p.name.casefold() == _TREE_HEAD_FOLDED:
             continue
         try:
             with open(p, "r", encoding="utf-8") as f:
@@ -543,8 +579,10 @@ def list_snapshots(player_id: str) -> list[dict[str, Any]]:
 
 
 def _resolve_snapshot_path(player_id: str, snap_id: str) -> Path:
+    if not isinstance(snap_id, str) or not snap_id or "\x00" in snap_id:
+        raise ValueError("Invalid snapshot id")
     safe_id = _safe_segment(snap_id, fallback="")
-    if not safe_id or safe_id != snap_id or safe_id == "_tree_head":
+    if not safe_id or safe_id != snap_id or safe_id.casefold() == "_tree_head":
         raise ValueError("Invalid snapshot id")
     snap_dir = _player_snap_dir(player_id).resolve()
     candidate = (snap_dir / f"{safe_id}.json").resolve()
@@ -553,61 +591,85 @@ def _resolve_snapshot_path(player_id: str, snap_id: str) -> Path:
     return candidate
 
 
-def restore_snapshot(player_id: str, snap_id: str, player_data: Any) -> dict[str, Any]:
-    path = _resolve_snapshot_path(player_id, snap_id)
-    if not path.is_file():
-        raise FileNotFoundError(f"Snapshot '{snap_id}' not found")
+def commit_snapshot_head(player_id: str, snap_id: str, run_id: str = "") -> None:
+    """Publish restored HEAD only after player persistence has succeeded."""
+    with player_save_lock(player_id):
+        _save_tree_head(player_id, snap_id, run_id)
 
-    with open(path, "r", encoding="utf-8") as f:
-        data = json.load(f)
 
-    snap_current = data.get("rlv2_current")
-    if not isinstance(snap_current, dict):
-        raise ValueError("Snapshot payload is corrupted")
+def restore_snapshot(
+    player_id: str,
+    snap_id: str,
+    player_data: Any,
+    *,
+    commit_head: bool = True,
+) -> dict[str, Any]:
+    with player_save_lock(player_id):
+        path = _resolve_snapshot_path(player_id, snap_id)
+        if not path.is_file():
+            raise FileNotFoundError(f"Snapshot '{snap_id}' not found")
 
-    replace_overlay_dict(player_data["rlv2"], "current", deepcopy(snap_current))
-    resolved_id = str(data.get("id") or snap_id)
-    run_id = str(data.get("run_id") or _compute_run_seed_pos_stage(snap_current)[0])
-    _save_tree_head(player_id, resolved_id, run_id)
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
 
-    meta = _meta_from_snapshot_data(data, snap_id, player_id)
-    return {
-        "id": meta["id"],
-        "name": meta["name"],
-        "theme": meta["theme"],
-        "zone": meta["zone"],
-        "gold": meta["gold"],
-        "hope": meta["hope"],
-        "relic_count": meta["relic_count"],
-        "char_count": meta["char_count"],
-        "parent_id": meta["parent_id"],
-        "branch_label": meta["branch_label"],
-        "node_pos": meta["node_pos"],
-        "stage_id": meta["stage_id"],
-        "seed": meta["seed"],
-        "run_id": meta["run_id"],
-    }
+        if not isinstance(data, dict):
+            raise ValueError("Snapshot payload is corrupted")
+        owner = data.get("player_id")
+        if owner is not None and str(owner).strip() != "" and str(owner) != str(player_id):
+            raise ValueError(
+                f"Snapshot '{snap_id}' belongs to player '{owner}', not '{player_id}'"
+            )
+
+        snap_current = data.get("rlv2_current")
+        if not isinstance(snap_current, dict):
+            raise ValueError("Snapshot payload is corrupted")
+
+        replace_overlay_dict(player_data["rlv2"], "current", deepcopy(snap_current))
+        resolved_id = str(data.get("id") or snap_id)
+        run_id = str(data.get("run_id") or _compute_run_seed_pos_stage(snap_current)[0])
+        if commit_head:
+            _save_tree_head(player_id, resolved_id, run_id)
+
+        meta = _meta_from_snapshot_data(data, snap_id, player_id)
+        return {
+            "id": meta["id"],
+            "name": meta["name"],
+            "theme": meta["theme"],
+            "zone": meta["zone"],
+            "gold": meta["gold"],
+            "hope": meta["hope"],
+            "relic_count": meta["relic_count"],
+            "char_count": meta["char_count"],
+            "parent_id": meta["parent_id"],
+            "branch_label": meta["branch_label"],
+            "node_pos": meta["node_pos"],
+            "stage_id": meta["stage_id"],
+            "seed": meta["seed"],
+            "run_id": meta["run_id"],
+        }
 
 
 def delete_snapshot(player_id: str, snap_id: str) -> bool:
-    path = _resolve_snapshot_path(player_id, snap_id)
-    if not path.is_file():
-        return False
+    with player_save_lock(player_id):
+        path = _resolve_snapshot_path(player_id, snap_id)
+        if not path.is_file():
+            return False
 
-    deleted_parent_id: str | None = None
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        if isinstance(data, dict):
-            raw_parent = data.get("parent_id")
-            if isinstance(raw_parent, str) and raw_parent.strip():
-                deleted_parent_id = raw_parent.strip()
-    except Exception:
-        pass
+        deleted_parent_id: str | None = None
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                raw_parent = data.get("parent_id")
+                if isinstance(raw_parent, str) and raw_parent.strip():
+                    deleted_parent_id = raw_parent.strip()
+        except Exception:
+            pass
 
-    path.unlink(missing_ok=True)
-    _reparent_children_and_head(_player_snap_dir(player_id), snap_id, deleted_parent_id)
-    return True
+        # Commit child reparenting and HEAD update BEFORE unlinking the parent snapshot
+        _reparent_children_and_head(_player_snap_dir(player_id), snap_id, deleted_parent_id)
+        path.unlink(missing_ok=True)
+        return True
 
 
 def update_snapshot_branch(
@@ -618,28 +680,29 @@ def update_snapshot_branch(
     branch_label: str | None = None,
 ) -> dict[str, Any]:
     """Update a snapshot's display name and/or branch label atomically."""
-    path = _resolve_snapshot_path(player_id, snap_id)
-    if not path.is_file():
-        raise FileNotFoundError(f"Snapshot '{snap_id}' not found")
+    with player_save_lock(player_id):
+        path = _resolve_snapshot_path(player_id, snap_id)
+        if not path.is_file():
+            raise FileNotFoundError(f"Snapshot '{snap_id}' not found")
 
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-    except (json.JSONDecodeError, OSError) as exc:
-        raise ValueError(f"Snapshot payload is corrupted: {exc}") from exc
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except (json.JSONDecodeError, OSError) as exc:
+            raise ValueError(f"Snapshot payload is corrupted: {exc}") from exc
 
-    if not isinstance(data, dict) or "rlv2_current" not in data:
-        raise ValueError("Snapshot payload is corrupted")
+        if not isinstance(data, dict) or "rlv2_current" not in data:
+            raise ValueError("Snapshot payload is corrupted")
 
-    if name is not None:
-        cleaned_name = str(name).strip()
-        if cleaned_name:
-            data["name"] = cleaned_name[:120]
-    if branch_label is not None:
-        data["branch_label"] = str(branch_label).strip()[:80]
+        if name is not None:
+            cleaned_name = str(name).strip()
+            if cleaned_name:
+                data["name"] = cleaned_name[:120]
+        if branch_label is not None:
+            data["branch_label"] = str(branch_label).strip()[:80]
 
-    _atomic_write_json(path, data)
-    return _meta_from_snapshot_data(data, snap_id, player_id)
+        _atomic_write_json(path, data)
+        return _meta_from_snapshot_data(data, snap_id, player_id)
 
 
 def get_snapshot_tree(player_id: str) -> dict[str, Any]:

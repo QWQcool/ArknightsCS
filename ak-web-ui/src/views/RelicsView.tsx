@@ -76,6 +76,7 @@ export default function RelicsView() {
 
   // Layer edit modal
   const [layerModalRelic, setLayerModalRelic] = useState<Rlv2RelicItem | null>(null);
+  const [layerModalPlayerId, setLayerModalPlayerId] = useState<string>("");
   const [layerInput, setLayerInput] = useState<string>("1");
 
   const [busy, setBusy] = useState<string>("");
@@ -130,6 +131,11 @@ export default function RelicsView() {
     },
     [toast],
   );
+
+  useEffect(() => {
+    setLayerModalRelic(null);
+    setLayerModalPlayerId("");
+  }, [playerId]);
 
   useEffect(() => {
     themeInitializedRef.current = false;
@@ -309,15 +315,25 @@ export default function RelicsView() {
     }
   };
 
+  const closeLayerModal = () => {
+    setLayerModalRelic(null);
+    setLayerModalPlayerId("");
+  };
+
   const handleConfirmLayerEdit = async () => {
     if (!layerModalRelic) return;
+    if (!layerModalPlayerId || layerModalPlayerId !== playerId) {
+      closeLayerModal();
+      toast("当前玩家存档已切换，已取消本次藏品层数修改", "warn");
+      return;
+    }
     const layer = Number.parseInt(layerInput, 10);
     if (Number.isNaN(layer) || layer < 1) {
       toast("层数必须为不小于 1 的整数", "warn");
       return;
     }
     const reqEpoch = getPlayerEpoch();
-    const reqPlayer = playerId;
+    const reqPlayer = layerModalPlayerId;
     const targetKey = layerModalRelic.index || layerModalRelic.id;
     setBusy("set-layer");
     try {
@@ -327,7 +343,7 @@ export default function RelicsView() {
       });
       if (isStaleEpoch(reqEpoch, reqPlayer)) return;
       setRlv2(res.state);
-      setLayerModalRelic(null);
+      closeLayerModal();
       toast(`已将 ${layerModalRelic.name || targetKey} 设为 ${layer} 层`, "ok");
     } catch (e) {
       if (isStaleEpoch(reqEpoch, reqPlayer)) return;
@@ -667,6 +683,7 @@ export default function RelicsView() {
                       size="xs"
                       onClick={() => {
                         setLayerModalRelic(r);
+                        setLayerModalPlayerId(playerId);
                         setLayerInput(String(r.layer || 1));
                       }}
                     >
@@ -692,13 +709,13 @@ export default function RelicsView() {
       {/* Layer Edit Modal */}
       <Modal
         open={Boolean(layerModalRelic)}
-        onClose={() => setLayerModalRelic(null)}
+        onClose={closeLayerModal}
         title={`设置藏品层数 — ${layerModalRelic?.name || layerModalRelic?.id || ""}`}
-        code={layerModalRelic?.index}
+        code={layerModalRelic ? `${layerModalPlayerId || playerId} · ${layerModalRelic.index}` : undefined}
         widthClass="max-w-sm"
         footer={
           <>
-            <Button variant="ghost" size="sm" onClick={() => setLayerModalRelic(null)}>
+            <Button variant="ghost" size="sm" onClick={closeLayerModal}>
               取消
             </Button>
             <Button

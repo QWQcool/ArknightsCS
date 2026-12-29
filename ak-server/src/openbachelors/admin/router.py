@@ -40,9 +40,12 @@ from .save_importer import (
     list_import_backups,
     load_and_validate_import_backup,
     preview_save_import,
+    replace_player_save_files_atomic,
     restore_import_backup,
+    rollback_player_save_files,
 )
 from .snapshots import (
+    commit_snapshot_head,
     delete_snapshot,
     get_snapshot_tree,
     list_snapshots,
@@ -330,22 +333,28 @@ async def admin_rlv2_tickets(req: Rlv2TicketsReq):
 
 @router.get("/rlv2/snapshots")
 async def admin_rlv2_snapshots_list(player_id: str | None = Query(default=None)):
-    pid = resolve_actual_player_id(player_id)
+    try:
+        pid = resolve_actual_player_id(player_id)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     snaps = list_snapshots(pid)
     return {"ok": True, "player_id": pid, "snapshots": snaps}
 
 
 @router.get("/rlv2/snapshots/tree")
 async def admin_rlv2_snapshots_tree(player_id: str | None = Query(default=None)):
-    pid = resolve_actual_player_id(player_id)
+    try:
+        pid = resolve_actual_player_id(player_id)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     return get_snapshot_tree(pid)
 
 
 @router.post("/rlv2/snapshots")
 async def admin_rlv2_snapshots_create(req: SnapshotCreateReq):
     target_pid = req.player_id or req.player
-    async with locked_player_data(target_pid) as (pid, pd):
-        try:
+    try:
+        async with locked_player_data(target_pid) as (pid, pd):
             snap = save_snapshot(
                 pid,
                 pd,
@@ -355,9 +364,9 @@ async def admin_rlv2_snapshots_create(req: SnapshotCreateReq):
                 parent_id=req.parent_id,
                 branch_label=req.branch_label,
             )
-        except ValueError as e:
-            raise HTTPException(status_code=400, detail=str(e))
-        return {"ok": True, "snapshot": snap}
+            return {"ok": True, "snapshot": snap}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
 
 @router.post("/rlv2/snapshots/{snap_id}/branch")
@@ -367,7 +376,10 @@ async def admin_rlv2_snapshots_branch(
     player_id: str | None = Query(default=None),
 ):
     target_pid = req.player_id or req.player or player_id
-    pid = resolve_actual_player_id(target_pid)
+    try:
+        pid = resolve_actual_player_id(target_pid)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     async with async_player_save_lock(pid):
         try:
             updated = update_snapshot_branch(
@@ -392,15 +404,18 @@ async def admin_rlv2_snapshots_restore(
     target_pid = (
         (req.player_id or req.player) if req and (req.player_id or req.player) else None
     ) or player_id
-    async with locked_player_data(target_pid) as (pid, pd):
-        try:
-            restored = restore_snapshot(pid, snap_id, pd)
-        except FileNotFoundError as e:
-            raise HTTPException(status_code=404, detail=str(e))
-        except ValueError as e:
-            raise HTTPException(status_code=400, detail=str(e))
-        await pd.save()
-        return {"ok": True, "restored": restored, "state": get_rlv2_state(pd, pid)}
+    try:
+        async with locked_player_data(target_pid) as (pid, pd):
+            try:
+                # Defer HEAD publication until after pd.save() succeeds
+                restored = restore_snapshot(pid, snap_id, pd, commit_head=False)
+            except FileNotFoundError as e:
+                raise HTTPException(status_code=404, detail=str(e))
+            await pd.save()
+            commit_snapshot_head(pid, restored["id"], restored.get("run_id") or "")
+            return {"ok": True, "restored": restored, "state": get_rlv2_state(pd, pid)}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
 
 @router.delete("/rlv2/snapshots/{snap_id}")
@@ -408,11 +423,15 @@ async def admin_rlv2_snapshots_delete(
     snap_id: str,
     player_id: str | None = Query(default=None),
 ):
-    pid = resolve_actual_player_id(player_id)
     try:
-        deleted = delete_snapshot(pid, snap_id)
+        pid = resolve_actual_player_id(player_id)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+    async with async_player_save_lock(pid):
+        try:
+            deleted = delete_snapshot(pid, snap_id)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
     if not deleted:
         raise HTTPException(status_code=404, detail=f"Snapshot '{snap_id}' not found")
     return {"ok": True, "deleted": snap_id}
@@ -446,8 +465,11 @@ async def admin_player_char_edit(req: PlayerCharEditReq):
 
 @router.get("/player/export")
 async def admin_player_export(player_id: str | None = Query(default=None)):
-    pid, pd = await load_player_data(player_id)
-    return export_player_save(pd, pid)
+    try:
+        async with locked_player_data(player_id) as (pid, pd):
+            return export_player_save(pd, pid)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
 
 @router.post("/player/import/preview")
@@ -460,7 +482,10 @@ async def admin_player_import_preview(req: PlayerImportPreviewReq):
 
 @router.get("/player/import/backups")
 async def admin_player_import_backups(player_id: str | None = Query(default=None)):
-    pid = resolve_actual_player_id(player_id)
+    try:
+        pid = resolve_actual_player_id(player_id)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     return {"ok": True, "player_id": pid, "backups": list_import_backups(pid)}
 
 
@@ -471,7 +496,10 @@ async def admin_player_import_backup_restore(
     req: SnapshotRestoreReq | None = None,
 ):
     target_pid = (req.player_id if req and req.player_id else None) or player_id
-    token, pid = resolve_player_token_and_id(target_pid)
+    try:
+        token, pid = resolve_player_token_and_id(target_pid)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     async with async_player_save_lock(pid):
         try:
             validated = load_and_validate_import_backup(pid, backup_id)
@@ -496,11 +524,21 @@ async def admin_player_import_backup_restore(
                 if validated["extra"] is not None
                 else ExtraSave.get_default_save_obj()
             )
-            await asyncio.to_thread(atomic_write_json, delta_path, validated["delta"])
-            await asyncio.to_thread(atomic_write_json, pending_path, validated["pending_delta"])
-            await asyncio.to_thread(atomic_write_json, extra_path, extra_obj)
-            # Confirm restored files parse cleanly
-            await PlayerData.create(player_id=token)
+            prev_gen = await asyncio.to_thread(
+                replace_player_save_files_atomic,
+                delta_path,
+                pending_path,
+                extra_path,
+                validated["delta"],
+                validated["pending_delta"],
+                extra_obj,
+            )
+            try:
+                # Confirm restored files parse cleanly
+                await PlayerData.create(player_id=token)
+            except BaseException:
+                await asyncio.to_thread(rollback_player_save_files, prev_gen)
+                raise
             return {
                 "ok": True,
                 "restored_backup": backup_id,

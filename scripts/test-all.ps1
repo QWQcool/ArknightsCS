@@ -11,7 +11,7 @@ $ServerPy = Join-Path $ServerDir ".venv\Scripts\python.exe"
 if (-not (Test-Path -LiteralPath $ServerPy)) {
     throw "Server Python virtual environment not found: $ServerPy"
 }
-$TotalSteps = if ($NativeSmoke) { 5 } else { 4 }
+$TotalSteps = if ($NativeSmoke) { 6 } else { 5 }
 $CheckedPorts = if ($NativeSmoke) { @(31416, 18444) } else { @(31416) }
 $PreExistingListeners = @{}
 foreach ($p in $CheckedPorts) {
@@ -31,12 +31,14 @@ if ($CleanNative) { $buildArgs["Clean"] = $true }
 & (Join-Path $Root "scripts\build-native.ps1") @buildArgs
 if ($LASTEXITCODE -ne 0) { throw "build-native.ps1 failed" }
 
-& $ServerPy -c @"
+$peCheckPy = @'
+import sys
 from pathlib import Path
 import lief
 
-boot = Path(r'$Root\ak-native\build\ak_bootstrap.dll')
-mod = Path(r'$Root\ak-native\build\ak_mod.dll')
+root = Path(sys.argv[1])
+boot = root / 'ak-native' / 'build' / 'ak_bootstrap.dll'
+mod = root / 'ak-native' / 'build' / 'ak_mod.dll'
 for path, required in [
     (boot, {'_ak_bootstrap_init', 'AkBoot_RequestReload', 'AkBoot_IsLoaded', 'AkBoot_GetAbiVersion'}),
     (mod, {'AkMod_Init', 'AkMod_Tick', 'AkMod_OnGameThread', 'AkMod_OnFrame', 'AkMod_DrawTabs', 'AkMod_Shutdown'}),
@@ -51,7 +53,8 @@ for path, required in [
     bad = [x for x in imports if any(k in x for k in ('libstdc++', 'libgcc', 'winpthread', 'd3dcompiler'))]
     assert not bad, f'{path.name} has unexpected dynamic runtime deps: {bad}'
     print(f'[OK] {path.name}: {path.stat().st_size/1024:.1f} KB, exports={sorted(exports)}, imports={imports}')
-"@
+'@
+& $ServerPy -c $peCheckPy $Root
 if ($LASTEXITCODE -ne 0) { throw "PE verification failed" }
 
 Write-Host "`n=== [3/$TotalSteps] Running all pytest suites (Admin / Save Importer / Gamedata Sync) ===" -ForegroundColor Cyan
@@ -69,8 +72,16 @@ if ($AllRoguelike) { $rlArgs["All"] = $true }
 & (Join-Path $Root "scripts\test-roguelike.ps1") @rlArgs
 if ($LASTEXITCODE -ne 0) { throw "test-roguelike.ps1 failed" }
 
+Write-Host "`n=== [5/$TotalSteps] Running ak-companion Rust unit tests ===" -ForegroundColor Cyan
+$cargoCmd = Get-Command cargo -ErrorAction SilentlyContinue
+if (-not $cargoCmd) {
+    throw "cargo not found on PATH; cannot run ak-companion Rust unit tests"
+}
+& cargo test --locked --manifest-path (Join-Path $Root "ak-companion\Cargo.toml")
+if ($LASTEXITCODE -ne 0) { throw "ak-companion cargo test --locked failed" }
+
 if ($NativeSmoke) {
-    Write-Host "`n=== [5/$TotalSteps] Native Dual-DLL headless smoke test (ABI v3 + hot reload) ===" -ForegroundColor Cyan
+    Write-Host "`n=== [6/$TotalSteps] Native Dual-DLL headless smoke test (ABI v3 + hot reload) ===" -ForegroundColor Cyan
     $smokePort = 18444
     $smokeDir = Join-Path $env:TEMP ("akcs_native_smoke_" + [guid]::NewGuid().ToString("N"))
     $adminProc = $null
@@ -117,12 +128,13 @@ if ($NativeSmoke) {
         }
         Write-Host "[OK] Smoke admin_app ready on http://127.0.0.1:$smokePort" -ForegroundColor Green
 
-        & $ServerPy -c @"
+        $smokePy = @'
 import ctypes
+import sys
 import time
 from pathlib import Path
 
-smoke_dir = Path(r'$smokeDir')
+smoke_dir = Path(sys.argv[1])
 boot_path = smoke_dir / 'ak_bootstrap.dll'
 dll = ctypes.CDLL(str(boot_path))
 dll.AkBoot_GetAbiVersion.restype = ctypes.c_int
@@ -205,7 +217,8 @@ req = urllib.request.Request(bridge_url + '/api/live/dps/reset', data=b'{}', met
 with local_opener.open(req, timeout=3) as r:
     assert json.loads(r.read().decode('utf-8')).get('ok') is True
 print(f'[OK] Native smoke passed: abi={abi}, loaded=1, reload gen=2 OK, bridge={bridge_url}, log_bytes={len(log_text)}')
-"@
+'@
+        & $ServerPy -c $smokePy $smokeDir
         if ($LASTEXITCODE -ne 0) {
             $logPath = Join-Path $smokeDir "ak_native.log"
             if (Test-Path -LiteralPath $logPath) {

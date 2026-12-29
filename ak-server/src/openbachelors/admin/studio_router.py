@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, model_validator
 
 from .battle_reports import (
     clear_battle_reports,
@@ -101,7 +102,62 @@ class BattleReportCreateReq(BaseModel):
     victory: bool = True
     source: str = "manual"
     note: str = ""
+    player_id: str = ""
+    run_id: str = ""
     operators: list[BattleReportOperatorReq] = []
+
+
+class StudioPackStartBonusReq(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    gold: StrictInt = 0
+    hope: StrictInt = 0
+    hp: StrictInt = 0
+    shield: StrictInt = 0
+    relics: list[str] = Field(default_factory=list)
+
+
+class StudioPackNodeRewardsReq(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    gold: StrictInt = 0
+    hope: StrictInt = 0
+    hp: StrictInt = 0
+    shield: StrictInt = 0
+    relics: list[str] = Field(default_factory=list)
+    tickets: list[str] = Field(default_factory=list)
+
+
+class StudioPackNodeReq(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    id: str | None = None
+    x: StrictInt = 0
+    y: StrictInt = 0
+    type: str | StrictInt = "BATTLE"
+    stage: str = ""
+    next: list[str | list[StrictInt] | dict[str, Any]] = Field(default_factory=list)
+    zone_end: bool = False
+    custom_rewards: StudioPackNodeRewardsReq | None = None
+    clear_run_on_win: bool = False
+    ending_id: str = ""
+    story_pack_id: str = ""
+    custom_level_id: str = ""
+
+
+class StudioPackZoneReq(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    zone_index: StrictInt | None = None
+    name: str | None = None
+    nodes: list[StudioPackNodeReq] = Field(default_factory=list)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_null_zone_index(cls, data: Any) -> Any:
+        if isinstance(data, dict) and "zone_index" in data and data["zone_index"] is None:
+            raise ValueError("zone_index cannot be null")
+        return data
 
 
 class StudioPackSaveReq(BaseModel):
@@ -112,15 +168,87 @@ class StudioPackSaveReq(BaseModel):
     description: str = ""
     desc: str | None = None
     theme: str = "rogue_5"
-    start_bonus: dict[str, Any] = {}
-    zones: list[dict[str, Any]] = []
+    start_bonus: StudioPackStartBonusReq = Field(default_factory=StudioPackStartBonusReq)
+    zones: list[StudioPackZoneReq] = Field(default_factory=list)
+
+
+class StudioStoryEffectReq(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    type: str
+    value: StrictInt | None = None
+    relic_id: str | None = None
+    char_id: str | None = None
+    flag: str | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_null_effect_value(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            etype = str(data.get("type") or "").strip()
+            if etype in ("add_gold", "add_hope", "add_hp", "add_shield"):
+                if "value" in data and data["value"] is None:
+                    raise ValueError(f"Effect {etype!r} requires a non-null integer value")
+                if "value" not in data:
+                    raise ValueError(f"Effect {etype!r} requires an integer value")
+        return data
+
+
+class StudioStoryCondReq(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    min_gold: StrictInt | None = None
+    min_hope: StrictInt | None = None
+    min_hp: StrictInt | None = None
+    min_shield: StrictInt | None = None
+    require_flag: str | None = None
+    forbid_flag: str | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_null_numeric_cond(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            for key in ("min_gold", "min_hope", "min_hp", "min_shield"):
+                if key in data and data[key] is None:
+                    raise ValueError(f"Condition {key!r} cannot be null")
+        return data
+
+
+class StudioStoryChoiceReq(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    choice_id: str = ""
+    label: str = ""
+    title: str | None = None
+    desc: str | None = None
+    description: str | None = None
+    hint: str = ""
+    next_scene_id: str | None = None
+    cond: StudioStoryCondReq | None = None
+    effects: list[StudioStoryEffectReq] = Field(default_factory=list)
+
+
+class StudioStorySceneReq(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    scene_id: str = ""
+    title: str = ""
+    body: str = ""
+    carrier_scene_id: str | None = None
+    choices: list[StudioStoryChoiceReq] = Field(default_factory=list)
 
 
 class StudioStorySaveReq(BaseModel):
     model_config = ConfigDict(extra="allow")
 
+    id: str | None = None
+    name: str | None = None
+    schema_: str | None = Field(default=None, alias="schema")
     description: str = ""
     desc: str | None = None
+    theme: str = "rogue_5"
+    entry_scene_id: str | None = None
+    scenes: list[StudioStorySceneReq] = Field(default_factory=list)
 
 
 class StudioCharSaveReq(BaseModel):
@@ -233,6 +361,7 @@ class StudioSimulatorProbeReq(BaseModel):
 
 class StudioExportToSimReq(BaseModel):
     export_dir: str | None = None
+    overwrite: bool = False
 
 
 def _normalize_desc_alias(payload: dict[str, Any]) -> dict[str, Any]:
@@ -429,7 +558,12 @@ async def studio_get_story(story_id: str):
 @router.post("/studio/stories")
 async def studio_save_story(req: StudioStorySaveReq):
     try:
-        return {"ok": True, "story": save_story(_normalize_desc_alias(req.model_dump(exclude_none=True)))}
+        return {
+            "ok": True,
+            "story": save_story(
+                _normalize_desc_alias(req.model_dump(by_alias=True, exclude_none=True))
+            ),
+        }
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -565,8 +699,11 @@ async def studio_apply_char(
 
 
 @router.get("/studio/runtime")
-async def studio_get_runtime():
-    return get_studio_runtime_payload()
+async def studio_get_runtime(
+    player_id: str | None = Query(default=None),
+    run_id: str | None = Query(default=None),
+):
+    return get_studio_runtime_payload(player_id=player_id, run_id=run_id)
 
 
 @router.get("/studio/summary")
@@ -689,8 +826,11 @@ async def studio_list_level_bindings():
 
 
 @router.get("/studio/levels/runtime")
-async def studio_get_levels_runtime():
-    return get_level_runtime_payload()
+async def studio_get_levels_runtime(
+    player_id: str | None = Query(default=None),
+    run_id: str | None = Query(default=None),
+):
+    return get_level_runtime_payload(player_id=player_id, run_id=run_id)
 
 
 @router.post("/studio/levels/import/official")
@@ -839,6 +979,7 @@ async def studio_export_level_to_sim(
         return export_level_to_simulator_dir(
             level_id,
             export_dir=req.export_dir if req is not None else None,
+            overwrite=req.overwrite if req is not None else False,
         )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -863,9 +1004,23 @@ async def studio_update_sim_config(req: StudioSimulatorConfigReq):
 async def studio_probe_sim(req: StudioSimulatorProbeReq | None = None):
     body = req or StudioSimulatorProbeReq()
     try:
-        return probe_simulator_bridge(
-            simulator_host=body.simulator_host,
-            use_https=body.use_https,
+        return await asyncio.wait_for(
+            asyncio.to_thread(
+                probe_simulator_bridge,
+                simulator_host=body.simulator_host,
+                use_https=body.use_https,
+                overall_timeout=3.0,
+            ),
+            timeout=4.5,
         )
+    except asyncio.TimeoutError:
+        return {
+            "ok": True,
+            "reachable": False,
+            "host": str(body.simulator_host or ""),
+            "port": 0,
+            "latency_ms": 4500.0,
+            "detail": "Simulator probe timed out",
+        }
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))

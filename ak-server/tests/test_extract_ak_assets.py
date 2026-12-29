@@ -40,7 +40,35 @@ ext = _load_extractor_module()
 def test_sanitize_id_valid_and_hash_escaped():
     assert ext.sanitize_id("char_1037_amiya3_sale#13") == "char_1037_amiya3_sale__13"
     assert ext.sanitize_id("bg_lonetrail_1") == "bg_lonetrail_1"
-    assert ext.sanitize_id("char_002_amiya_1+") == "char_002_amiya_1"
+
+
+def test_sanitize_variant_key_collision_resistant():
+    k_plain = ext.sanitize_variant_key("char_002_amiya_1")
+    k_plus = ext.sanitize_variant_key("char_002_amiya_1+")
+    k_word_plus = ext.sanitize_variant_key("char_002_amiya_1_plus")
+    assert k_plain == "char_002_amiya_1"
+    assert k_plus != k_plain
+    assert k_plus != k_word_plus
+    assert k_plus.startswith("char_002_amiya_1_plus_")
+    assert re.fullmatch(r"[A-Za-z0-9._-]+", k_plus)
+
+
+def test_charart_cache_rejects_duplicate_filenames(tmp_path: Path):
+    d = tmp_path / "char_002_amiya"
+    d.mkdir(parents=True)
+    (d / "char_002_amiya_1.png").write_bytes(b"png")
+    dup_mf = {
+        "schema_version": ext.SCHEMA_VERSION,
+        "id": "char_002_amiya",
+        "safe_id": "char_002_amiya",
+        "default_variant": "char_002_amiya_1",
+        "variants": [
+            {"key": "char_002_amiya_1", "label": "精英一", "file": "char_002_amiya_1.png", "width": 10, "height": 10},
+            {"key": "char_002_amiya_1_alt", "label": "精英一+", "file": "CHAR_002_AMIYA_1.PNG", "width": 10, "height": 10},
+        ],
+    }
+    (d / "manifest.json").write_text(json.dumps(dup_mf), encoding="utf-8")
+    assert ext._is_charart_cache_valid(d) is None
 
 
 @pytest.mark.parametrize(
@@ -157,6 +185,63 @@ def test_decompress_lz4ak_rejects_bad_offset():
     bad = bytes([(0 << 4) | 2, *b"AB", 0x00, 0x09])  # offset 9 > op 2
     with pytest.raises(ValueError):
         ext.decompress_lz4ak(bad, 10)
+
+
+def test_decompress_lz4ak_rejects_truncated_and_unbounded():
+    # T2-P1-1: truncated block (output shorter than declared uncompressed_size)
+    with pytest.raises(ValueError, match="mismatch"):
+        ext.decompress_lz4ak(b"\x01A", 4)
+    # Valid exact-size literals-only block succeeds
+    assert ext.decompress_lz4ak(b"\x01A", 1) == b"A"
+    # Negative and oversized uncompressed_size rejected before allocation
+    with pytest.raises(ValueError, match="invalid uncompressed_size"):
+        ext.decompress_lz4ak(b"", -1)
+    with pytest.raises(ValueError, match="invalid uncompressed_size"):
+        ext.decompress_lz4ak(b"\x01A", ext.MAX_LZ4AK_UNCOMPRESSED_SIZE + 1)
+    # Unterminated literal length extension
+    with pytest.raises(ValueError, match="unterminated literal"):
+        ext.decompress_lz4ak(b"\x0f\xff", 300)
+    # Unterminated match length extension
+    with pytest.raises(ValueError, match="unterminated match"):
+        ext.decompress_lz4ak(b"\xf1A\x00\x01\xff", 300)
+    # Truncated match sequence at end of block (non-zero match nibble, no offset bytes)
+    with pytest.raises(ValueError, match="truncated match"):
+        ext.decompress_lz4ak(b"\x11A", 1)
+
+
+def test_parse_spine_validation_rejects_malformed_and_accepts_bundled():
+    # T2-P2-3: binary with only hash + version must be rejected
+    with pytest.raises(ValueError):
+        ext.parse_spine38_skel_meta(b"\x02h\x043.8")
+    # Truncated string length beyond buffer must raise
+    with pytest.raises(ValueError):
+        ext.parse_spine38_skel_meta(b"\x20abc")
+    # Malformed JSON or missing mandatory fields must raise
+    with pytest.raises(ValueError):
+        ext.parse_spine_json_meta(b"{bad json")
+    with pytest.raises(ValueError):
+        ext.parse_spine_json_meta(b'{"skeleton": {"spine": "3.8.99"}, "bones": []}')
+    # Valid minimal JSON skeleton succeeds
+    ok_json = ext.parse_spine_json_meta(
+        b'{"skeleton": {"spine": "3.8.99", "hash": "abc"}, "bones": [{"name": "root"}], "animations": {"Idle": {}}}'
+    )
+    assert ok_json["version"] == "3.8.99"
+    assert ok_json["animations"] == ["Idle"]
+
+    # Bundled real Spine 3.8 binary skeleton parses cleanly
+    bundled_skel = (
+        REPO_ROOT
+        / "ak-launcher-ui"
+        / "assets"
+        / "bundled_cache"
+        / "dynchars"
+        / "char_1037_amiya3_sale__13"
+        / "model.skel"
+    )
+    if bundled_skel.is_file():
+        meta = ext.parse_spine38_skel_meta(bundled_skel.read_bytes())
+        assert meta["version"].startswith("3.8")
+        assert len(meta["animations"]) >= 1
 
 
 # ---------------------------------------------------------------------------
@@ -366,6 +451,260 @@ def test_dynchar_cache_hit_fast_path(tmp_path: Path):
     assert res["cached"] is True
     assert res["rel_base"] == "dynchars/char_1037_amiya3_sale__13/"
     assert res["manifest"]["default_idle"] == "Idle"
+
+    # T2-P1-2: mixed-generation atlas referencing a different texture than manifest invalidates cache
+    (d / "model.atlas").write_text("page_0.othergen.png\n", encoding="utf-8")
+    assert ext._is_dynchar_cache_valid(d) is None
+
+
+def test_audio_extension_detection_and_voice_subtitle_priority(tmp_path: Path):
+    # T2-P2-5: magic-byte format detection
+    assert ext._detect_audio_extension("CN_042.bin", b"RIFF\x24\x00\x00\x00WAVEfmt ") == ".wav"
+    assert ext._detect_audio_extension("CN_042.wav", b"OggS\x00\x02") == ".ogg"
+    assert ext._detect_audio_extension("CN_042.wav", b"\x00\x00\x00\x18ftypM4A ") == ".m4a"
+    assert ext._detect_audio_extension("CN_042.bin", b"ID3\x03\x00") == ".mp3"
+    with pytest.raises(ValueError):
+        ext._detect_audio_extension("CN_042.unknown", b"\x00\x01\x02\x03")
+
+    # T2-P2-6: prioritize source_char and fall back per missing voice ID
+    excel = tmp_path / "excel"
+    excel.mkdir()
+    (excel / "charword_table.json").write_text(
+        json.dumps(
+            {
+                "charWords": {
+                    "a1": {
+                        "charId": "char_002_amiya",
+                        "wordKey": "char_002_amiya",
+                        "voiceId": "CN_042",
+                        "voiceTitle": "问候",
+                        "voiceText": "普通阿米娅问候",
+                    },
+                    "b1": {
+                        "charId": "char_1037_amiya3",
+                        "wordKey": "char_1037_amiya3",
+                        "voiceId": "CN_042",
+                        "voiceTitle": "问候",
+                        "voiceText": "医疗阿米娅问候",
+                    },
+                    "b2": {
+                        "charId": "char_1037_amiya3",
+                        "wordKey": "char_1037_amiya3",
+                        "voiceId": "CN_099",
+                        "voiceTitle": "特殊",
+                        "voiceText": "仅医疗阿米娅台词",
+                    },
+                }
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    subs = ext._load_charwords(excel, ["char_002_amiya", "char_1037_amiya3"])
+    assert subs["CN_042"]["text"] == "普通阿米娅问候"
+    assert subs["CN_099"]["text"] == "仅医疗阿米娅台词"
+
+
+@requires_pil
+def test_crop_sprite_image_and_homebg_broken_sprite_fallback(tmp_path: Path, monkeypatch):
+    # T2-P2-7: broken sprite with no fallback texture returns None rather than raising AttributeError
+    class _BrokenSprite:
+        m_Name = "bg_test_left"
+
+        @property
+        def image(self):
+            raise RuntimeError("corrupt sprite")
+
+    assert ext._crop_sprite_image(_BrokenSprite(), None) is None
+
+    # Full homebg fallback to clean landscape texture when split sprites fail to decode
+    ab_root = tmp_path / "ab"
+    wrapper = ab_root / "arts" / "ui" / "homebackground" / "wrapper"
+    wrapper.mkdir(parents=True)
+    (wrapper / "bg_test.ab").write_bytes(b"stub")
+
+    class _FakeType:
+        def __init__(self, name: str):
+            self.name = name
+
+    class _FakeTex:
+        def __init__(self, name: str, w: int, h: int, color: tuple[int, int, int]):
+            self.m_Name = name
+            self.m_Width = w
+            self.m_Height = h
+            self._color = color
+
+        @property
+        def image(self):
+            return Image.new("RGB", (self.m_Width, self.m_Height), self._color)
+
+    class _FakeObj:
+        def __init__(self, type_name: str, payload):
+            self.type = _FakeType(type_name)
+            self._payload = payload
+
+        def read(self):
+            return self._payload
+
+    class _FakeRightSprite(_BrokenSprite):
+        m_Name = "bg_test_right"
+
+    class _FakeEnv:
+        objects = [
+            _FakeObj("Sprite", _BrokenSprite()),
+            _FakeObj("Sprite", _FakeRightSprite()),
+            _FakeObj("Texture2D", _FakeTex("bg_landscape_clean", 640, 360, (100, 140, 180))),
+        ]
+
+    class _FakeUnityPy:
+        @staticmethod
+        def load(_path: str):
+            return _FakeEnv()
+
+    monkeypatch.setattr(ext, "_load_unitypy", lambda: _FakeUnityPy)
+    cache_dir = tmp_path / "cache"
+    res = ext.cmd_extract_homebg(str(ab_root), cache_dir, "bg_test", force=True)
+    assert res["ok"] is True
+    assert res["manifest"]["width"] == 640
+    assert res["manifest"]["height"] == 360
+    assert res["manifest"]["file"].startswith("bg.")
+    assert res["rel_file"] == f"homebgs/bg_test/{res['manifest']['file']}"
+
+
+def test_voice_extract_isolates_per_clip_failure_and_preserves_format(tmp_path: Path, monkeypatch):
+    # T2-P2-5 + T2-P1-2: one broken AudioClip doesn't abort bundle; .ogg format preserved with generation suffix
+    ab_root = tmp_path / "ab"
+    (ab_root / "arts").mkdir(parents=True)
+    vdir = ab_root / "audio" / "sound_beta_2" / "voice_cn"
+    vdir.mkdir(parents=True)
+    (vdir / "char_002_amiya.ab").write_bytes(b"stub")
+
+    class _FakeType:
+        name = "AudioClip"
+
+    class _BrokenClip:
+        m_Name = "CN_042"
+        m_Length = 1.5
+
+        @property
+        def samples(self):
+            raise RuntimeError("fmod decode failure")
+
+    class _OggClip:
+        m_Name = "CN_001"
+        m_Length = 2.25
+        samples = {"CN_001.ogg": b"OggS\x00\x02\x00\x00\x00\x00\x00\x00"}
+
+    class _FakeObj:
+        type = _FakeType()
+
+        def __init__(self, clip):
+            self._clip = clip
+
+        def read(self):
+            return self._clip
+
+    class _FakeEnv:
+        objects = [_FakeObj(_BrokenClip()), _FakeObj(_OggClip())]
+
+    class _FakeUnityPy:
+        @staticmethod
+        def load(_path: str):
+            return _FakeEnv()
+
+    monkeypatch.setattr(ext, "_load_unitypy", lambda: _FakeUnityPy)
+    cache_dir = tmp_path / "cache"
+    res = ext.cmd_extract_voice(str(ab_root), cache_dir, "char_002_amiya", lang="cn", force=True)
+    assert res["ok"] is True
+    clips = res["manifest"]["clips"]
+    assert len(clips) == 1
+    assert clips[0]["voice_id"] == "CN_001"
+    assert clips[0]["file"].endswith(".ogg")
+    assert clips[0]["mime"] == "audio/ogg"
+    assert (cache_dir / "voices" / "char_002_amiya_cn" / clips[0]["file"]).is_file()
+
+
+@requires_pil
+def test_charart_extract_preserves_distinct_plus_variant(tmp_path: Path, monkeypatch):
+    # T2-P2-1: char_002_amiya_1 and char_002_amiya_1+ extract to distinct non-colliding files
+    ab_root = tmp_path / "ab"
+    (ab_root / "chararts").mkdir(parents=True)
+    (ab_root / "chararts" / "char_002_amiya.ab").write_bytes(b"stub")
+
+    class _FakeType:
+        def __init__(self, name: str):
+            self.name = name
+
+    class _FakeTex:
+        def __init__(self, name: str, color: tuple[int, int, int]):
+            self.m_Name = name
+            self.m_Width = 1024
+            self.m_Height = 1024
+            self._color = color
+
+        @property
+        def image(self):
+            return Image.new("RGB", (64, 64), self._color)
+
+    class _FakeObj:
+        def __init__(self, tex):
+            self.type = _FakeType("Texture2D")
+            self._tex = tex
+
+        def read(self):
+            return self._tex
+
+    class _FakeEnv:
+        objects = [
+            _FakeObj(_FakeTex("char_002_amiya_1", (200, 10, 10))),
+            _FakeObj(_FakeTex("char_002_amiya_1+", (10, 200, 10))),
+        ]
+
+    class _FakeUnityPy:
+        @staticmethod
+        def load(_path: str):
+            return _FakeEnv()
+
+    monkeypatch.setattr(ext, "_load_unitypy", lambda: _FakeUnityPy)
+    cache_dir = tmp_path / "cache"
+    res = ext.cmd_extract_charart(str(ab_root), cache_dir, "char_002_amiya", force=True)
+    variants = res["manifest"]["variants"]
+    assert len(variants) == 2
+    assert len({v["key"].lower() for v in variants}) == 2
+    assert len({v["file"].lower() for v in variants}) == 2
+    out_dir = cache_dir / "chararts" / "char_002_amiya"
+    assert ext._is_charart_cache_valid(out_dir) is not None
+
+    # T2-P1-2: failed re-extraction leaves previous valid generation & manifest intact
+    prev_manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+    prev_files = [v["file"] for v in prev_manifest["variants"]]
+
+    class _FailingTex:
+        m_Name = "char_002_amiya_1"
+        m_Width = 1024
+        m_Height = 1024
+
+        @property
+        def image(self):
+            raise RuntimeError("simulated interrupted decode")
+
+    class _FailingEnv:
+        objects = [_FakeObj(_FailingTex())]
+
+    class _FailingUnityPy:
+        @staticmethod
+        def load(_path: str):
+            return _FailingEnv()
+
+    monkeypatch.setattr(ext, "_load_unitypy", lambda: _FailingUnityPy)
+    with pytest.raises(RuntimeError, match="simulated interrupted decode"):
+        ext.cmd_extract_charart(str(ab_root), cache_dir, "char_002_amiya", force=True)
+
+    # Previous manifest and its generation files remain untouched and valid
+    after_mf = ext._is_charart_cache_valid(out_dir)
+    assert after_mf == prev_manifest
+    for f in prev_files:
+        assert (out_dir / f).is_file()
 
 
 def test_voice_cache_hit_includes_requested_lang_on_fallback(tmp_path: Path):

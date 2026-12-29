@@ -371,22 +371,47 @@ export default function TrainerView() {
   const [speedDraft, setSpeedDraft] = useState<number>(1.0);
   const [busyKey, setBusyKey] = useState<string>("");
   const sliderTimersRef = useRef<{ damage?: number; speed?: number }>({});
+  const patchSeqRef = useRef<number>(0);
+  const lastConfirmedRef = useRef<{ damage: number; speed: number; revision: number }>({
+    damage: 1.0,
+    speed: 1.0,
+    revision: -1,
+  });
 
-  useEffect(() => {
-    const timers = sliderTimersRef.current;
-    return () => {
-      if (timers.damage !== undefined) window.clearTimeout(timers.damage);
-      if (timers.speed !== undefined) window.clearTimeout(timers.speed);
-    };
+  const cancelPendingSliders = useCallback((which: "all" | "damage" | "speed" = "all") => {
+    if ((which === "all" || which === "damage") && sliderTimersRef.current.damage !== undefined) {
+      window.clearTimeout(sliderTimersRef.current.damage);
+      sliderTimersRef.current.damage = undefined;
+    }
+    if ((which === "all" || which === "speed") && sliderTimersRef.current.speed !== undefined) {
+      window.clearTimeout(sliderTimersRef.current.speed);
+      sliderTimersRef.current.speed = undefined;
+    }
   }, []);
 
+  useEffect(() => {
+    return () => {
+      cancelPendingSliders("all");
+    };
+  }, [cancelPendingSliders]);
+
   const loadTrainer = useCallback(async () => {
+    const reqSeq = ++patchSeqRef.current;
     try {
       const data = await api<TrainerState>("/api/admin/trainer/state");
+      if (reqSeq !== patchSeqRef.current) return;
+      const dmg = Number(data.damage_mult ?? 1);
+      const spd = Number(data.speed_mult ?? 1);
+      lastConfirmedRef.current = {
+        damage: dmg,
+        speed: spd,
+        revision: Number(data.revision ?? 0),
+      };
       setTrainer(data);
-      setDamageDraft(Number(data.damage_mult ?? 1));
-      setSpeedDraft(Number(data.speed_mult ?? 1));
+      setDamageDraft(dmg);
+      setSpeedDraft(spd);
     } catch (e) {
+      if (reqSeq !== patchSeqRef.current) return;
       toast(`读取修改器状态失败: ${e instanceof Error ? e.message : String(e)}`, "err");
     }
   }, [toast]);
@@ -396,25 +421,59 @@ export default function TrainerView() {
   }, [loadTrainer, refreshTick]);
 
   const applyPatch = useCallback(
-    async (patch: Record<string, unknown>, okMsg?: string, busyId = "") => {
+    async (
+      patch: Record<string, unknown>,
+      okMsg?: string,
+      busyId = "",
+      opts?: { cancelSliders?: "all" | "damage" | "speed" | "none" },
+    ) => {
+      const cancelMode =
+        opts?.cancelSliders ??
+        ("reset" in patch || ("damage_mult" in patch && "speed_mult" in patch)
+          ? "all"
+          : "damage_mult" in patch
+            ? "damage"
+            : "speed_mult" in patch
+              ? "speed"
+              : "none");
+      if (cancelMode !== "none") {
+        cancelPendingSliders(cancelMode);
+      }
+
+      const reqSeq = ++patchSeqRef.current;
       if (busyId) setBusyKey(busyId);
       try {
         const data = await api<TrainerState>("/api/admin/trainer/state", {
           method: "POST",
           body: patch,
         });
+        const respRev = Number(data.revision ?? 0);
+        if (reqSeq !== patchSeqRef.current && respRev <= lastConfirmedRef.current.revision) {
+          return;
+        }
+        const dmg = Number(data.damage_mult ?? 1);
+        const spd = Number(data.speed_mult ?? 1);
+        lastConfirmedRef.current = { damage: dmg, speed: spd, revision: respRev };
         setTrainer(data);
-        setDamageDraft(Number(data.damage_mult ?? 1));
-        setSpeedDraft(Number(data.speed_mult ?? 1));
+        if (sliderTimersRef.current.damage === undefined) setDamageDraft(dmg);
+        if (sliderTimersRef.current.speed === undefined) setSpeedDraft(spd);
         await refreshStatus();
         if (okMsg) toast(okMsg, "ok");
       } catch (e) {
+        if (reqSeq === patchSeqRef.current) {
+          if (sliderTimersRef.current.damage === undefined) {
+            setDamageDraft(lastConfirmedRef.current.damage);
+          }
+          if (sliderTimersRef.current.speed === undefined) {
+            setSpeedDraft(lastConfirmedRef.current.speed);
+          }
+        }
         toast(`更新修改器失败: ${e instanceof Error ? e.message : String(e)}`, "err");
       } finally {
         if (busyId) setBusyKey("");
       }
     },
-    [refreshStatus, toast],
+    [cancelPendingSliders, refreshStatus, toast],
   );
 
   // Determine which preset matches current trainer state (if any)
@@ -533,7 +592,9 @@ export default function TrainerView() {
               type="button"
               disabled={Boolean(busyKey)}
               onClick={() =>
-                void applyPatch(preset.patch, `已应用方案：${preset.label}`, preset.id)
+                void applyPatch(preset.patch, `已应用方案：${preset.label}`, preset.id, {
+                  cancelSliders: "all",
+                })
               }
               className={`group relative overflow-hidden flex items-start gap-3 p-3 text-left rounded-[2px] border transition-colors cursor-pointer disabled:opacity-50 ${
                 isActive
@@ -615,11 +676,10 @@ export default function TrainerView() {
             presets={[0.5, 1, 2, 5, 10, 20, 50]}
             onChange={(val) => {
               setDamageDraft(val);
-              if (sliderTimersRef.current.damage !== undefined) {
-                window.clearTimeout(sliderTimersRef.current.damage);
-              }
+              cancelPendingSliders("damage");
               sliderTimersRef.current.damage = window.setTimeout(() => {
-                void applyPatch({ damage_mult: val });
+                sliderTimersRef.current.damage = undefined;
+                void applyPatch({ damage_mult: val }, undefined, "", { cancelSliders: "none" });
               }, 140);
             }}
           />
@@ -652,11 +712,10 @@ export default function TrainerView() {
             presets={[0.5, 1, 2, 3, 4, 6, 10]}
             onChange={(val) => {
               setSpeedDraft(val);
-              if (sliderTimersRef.current.speed !== undefined) {
-                window.clearTimeout(sliderTimersRef.current.speed);
-              }
+              cancelPendingSliders("speed");
               sliderTimersRef.current.speed = window.setTimeout(() => {
-                void applyPatch({ speed_mult: val });
+                sliderTimersRef.current.speed = undefined;
+                void applyPatch({ speed_mult: val }, undefined, "", { cancelSliders: "none" });
               }, 140);
             }}
           />

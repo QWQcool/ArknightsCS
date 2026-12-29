@@ -116,6 +116,7 @@ export default function StudioMapView() {
   const dirtyRef = useRef<boolean>(false);
   const originalIdRef = useRef<string>("");
   const packIdRef = useRef<string>("");
+  const draftRevRef = useRef<number>(0);
 
   dirtyRef.current = dirty;
   originalIdRef.current = originalId;
@@ -165,6 +166,7 @@ export default function StudioMapView() {
   }, [pack.builtin, pack.id, originalId]);
 
   const hydratePack = useCallback((raw: unknown, persistedId: string, isDirty = false) => {
+    draftRevRef.current += 1;
     const cloned = clonePack(raw);
     setPack(cloned);
     setOriginalId(persistedId);
@@ -177,12 +179,16 @@ export default function StudioMapView() {
   }, []);
 
   const loadPacks = useCallback(
-    async (silent = false, selectId = "", forceReload = false) => {
+    async (silent = false, selectId = "", forceReload = false, expectedRev?: number) => {
       setLoadingPacks(true);
       try {
         const data = await api<any>("/api/admin/studio/packs");
         const list: StudioPackSummary[] = Array.isArray(data) ? data : data.packs || data.items || [];
         setPacks(list);
+
+        if (expectedRev !== undefined && draftRevRef.current !== expectedRev) {
+          return;
+        }
 
         if (!selectId && dirtyRef.current) {
           if (!forceReload) return;
@@ -201,6 +207,9 @@ export default function StudioMapView() {
             } catch {
               // Fallback to list entry
             }
+          }
+          if (expectedRev !== undefined && draftRevRef.current !== expectedRev) {
+            return;
           }
           hydratePack(chosen, String(chosen.id || ""), false);
         }
@@ -287,6 +296,15 @@ export default function StudioMapView() {
 
   const handleArchiveConvertedToPack = useCallback(
     async (packId: string) => {
+      if (dirtyRef.current) {
+        const ok = window.confirm(
+          `离线地图包编辑器中存在未保存修改。是否丢弃当前草稿并切换到新转换的地图包「${packId}」？（点击取消将保留当前草稿，新包已在地图包列表中可用）`,
+        );
+        if (!ok) {
+          await loadPacks(true, "", false);
+          return;
+        }
+      }
       await loadPacks(true, packId, true);
       setWorkbenchTab("editor");
     },
@@ -357,15 +375,20 @@ export default function StudioMapView() {
       setMetaExpanded(true);
       return;
     }
+    const savedRev = draftRevRef.current;
     setSavingPack(true);
     try {
       const payload = buildPackPayload(pack);
       const res = await api<any>("/api/admin/studio/packs", { method: "POST", body: payload });
       const savedId = String((res.pack && res.pack.id) || res.id || trimmedId);
       setOriginalId(savedId);
-      setDirty(false);
       toast(`已保存自制包: ${savedId}`, "ok");
-      await loadPacks(true, savedId, true);
+      if (draftRevRef.current === savedRev) {
+        setDirty(false);
+        await loadPacks(true, savedId, true, savedRev);
+      } else {
+        await loadPacks(true, "", false, savedRev);
+      }
     } catch (e: any) {
       toast(`保存地图包失败: ${e.message}`, "err");
     } finally {
@@ -449,15 +472,20 @@ export default function StudioMapView() {
   };
 
   // Mutators for current zone & pack
+  const mutatePack = (updater: (prev: StudioMapPack) => StudioMapPack) => {
+    draftRevRef.current += 1;
+    setPack(updater);
+    setDirty(true);
+  };
+
   const mutateCurrentZone = (updater: (nodes: StudioMapNode[]) => StudioMapNode[]) => {
-    setPack((prev) => {
+    mutatePack((prev) => {
       const safeIdx = Math.max(0, Math.min(prev.zones.length - 1, zoneIdx));
       const zones = prev.zones.map((z, idx) =>
         idx === safeIdx ? { ...z, nodes: updater(z.nodes) } : z,
       );
       return { ...prev, zones };
     });
-    setDirty(true);
   };
 
   const handleAddZone = () => {
@@ -472,11 +500,10 @@ export default function StudioMapView() {
       ],
     };
     const nextLen = pack.zones.length;
-    setPack((prev) => ({ ...prev, zones: [...prev.zones, newZone] }));
+    mutatePack((prev) => ({ ...prev, zones: [...prev.zones, newZone] }));
     setZoneIdx(nextLen);
     setSelectedNodeId("2");
     setLinkSourceId("");
-    setDirty(true);
     toast(`已新增 Zone ${nextZ}`, "ok");
   };
 
@@ -487,20 +514,35 @@ export default function StudioMapView() {
     }
     const nextZones = pack.zones.filter((_, idx) => idx !== zoneIdx);
     const nextIdx = Math.max(0, Math.min(nextZones.length - 1, zoneIdx));
-    setPack((prev) => ({ ...prev, zones: nextZones }));
+    mutatePack((prev) => ({ ...prev, zones: nextZones }));
     setZoneIdx(nextIdx);
     setSelectedNodeId(nextZones[nextIdx]?.nodes[0]?.id || "");
     setLinkSourceId("");
-    setDirty(true);
     toast("已删除当前层", "ok");
   };
 
   const handleAddNode = () => {
     if (!currentZone) return;
+    if (currentZone.nodes.length >= 64) {
+      toast("当前层节点数已达后端上限 (64 节点)", "err");
+      return;
+    }
     const occupied = new Set(currentZone.nodes.map((n) => `${n.x},${n.y}`));
+    const maxCols = Math.max(
+      STUDIO_GRID_COLS,
+      ...currentZone.nodes.map((n) => n.x + 1),
+      13,
+    );
+    const maxRows = Math.max(5, ...currentZone.nodes.map((n) => n.y + 1));
     let placed: { x: number; y: number } | null = null;
-    for (let x = 0; x < STUDIO_GRID_COLS && !placed; x++) {
+    for (let x = 0; x < maxCols && !placed; x++) {
       for (const y of [2, 1, 3, 0, 4]) {
+        if (y < maxRows && !occupied.has(`${x},${y}`)) {
+          placed = { x, y };
+          break;
+        }
+      }
+      for (let y = 5; y < maxRows && !placed; y++) {
         if (!occupied.has(`${x},${y}`)) {
           placed = { x, y };
           break;
@@ -508,7 +550,7 @@ export default function StudioMapView() {
       }
     }
     if (!placed) {
-      toast("当前层网格已满 (8×5 = 40 节点)", "err");
+      toast("当前层网格已无空位", "err");
       return;
     }
     const id = nodeIdFor(placed.x, placed.y);
@@ -941,10 +983,7 @@ export default function StudioMapView() {
                   mono
                   compact
                   value={pack.id}
-                  onChange={(e) => {
-                    setPack((p) => ({ ...p, id: e.target.value }));
-                    setDirty(true);
-                  }}
+                  onChange={(e) => mutatePack((p) => ({ ...p, id: e.target.value }))}
                   placeholder="custom_pack_01"
                 />
               </Field>
@@ -953,10 +992,7 @@ export default function StudioMapView() {
                   id="studio-pack-name"
                   compact
                   value={pack.name}
-                  onChange={(e) => {
-                    setPack((p) => ({ ...p, name: e.target.value }));
-                    setDirty(true);
-                  }}
+                  onChange={(e) => mutatePack((p) => ({ ...p, name: e.target.value }))}
                   placeholder="自定义肉鸽路线"
                 />
               </Field>
@@ -966,10 +1002,7 @@ export default function StudioMapView() {
                   mono
                   compact
                   value={pack.theme}
-                  onChange={(e) => {
-                    setPack((p) => ({ ...p, theme: e.target.value }));
-                    setDirty(true);
-                  }}
+                  onChange={(e) => mutatePack((p) => ({ ...p, theme: e.target.value }))}
                 >
                   {ROGUE_THEMES.map((t) => (
                     <option key={t.value} value={t.value}>
@@ -983,10 +1016,7 @@ export default function StudioMapView() {
                   id="studio-pack-desc"
                   compact
                   value={pack.description}
-                  onChange={(e) => {
-                    setPack((p) => ({ ...p, description: e.target.value }));
-                    setDirty(true);
-                  }}
+                  onChange={(e) => mutatePack((p) => ({ ...p, description: e.target.value }))}
                   placeholder="路线特色、BOSS 编排或开局说明"
                 />
               </Field>
@@ -998,12 +1028,10 @@ export default function StudioMapView() {
                   type="number"
                   mono
                   compact
-                  min={0}
                   value={pack.start_bonus.gold}
                   onChange={(e) => {
-                    const v = Math.max(0, Math.round(safeNum(e.target.value, 0)));
-                    setPack((p) => ({ ...p, start_bonus: { ...p.start_bonus, gold: v } }));
-                    setDirty(true);
+                    const v = Math.round(safeNum(e.target.value, 0));
+                    mutatePack((p) => ({ ...p, start_bonus: { ...p.start_bonus, gold: v } }));
                   }}
                 />
               </Field>
@@ -1012,12 +1040,10 @@ export default function StudioMapView() {
                   type="number"
                   mono
                   compact
-                  min={0}
                   value={pack.start_bonus.hope}
                   onChange={(e) => {
-                    const v = Math.max(0, Math.round(safeNum(e.target.value, 0)));
-                    setPack((p) => ({ ...p, start_bonus: { ...p.start_bonus, hope: v } }));
-                    setDirty(true);
+                    const v = Math.round(safeNum(e.target.value, 0));
+                    mutatePack((p) => ({ ...p, start_bonus: { ...p.start_bonus, hope: v } }));
                   }}
                 />
               </Field>
@@ -1026,12 +1052,10 @@ export default function StudioMapView() {
                   type="number"
                   mono
                   compact
-                  min={0}
                   value={pack.start_bonus.hp}
                   onChange={(e) => {
-                    const v = Math.max(0, Math.round(safeNum(e.target.value, 0)));
-                    setPack((p) => ({ ...p, start_bonus: { ...p.start_bonus, hp: v } }));
-                    setDirty(true);
+                    const v = Math.round(safeNum(e.target.value, 0));
+                    mutatePack((p) => ({ ...p, start_bonus: { ...p.start_bonus, hp: v } }));
                   }}
                 />
               </Field>
@@ -1040,12 +1064,10 @@ export default function StudioMapView() {
                   type="number"
                   mono
                   compact
-                  min={0}
                   value={pack.start_bonus.shield}
                   onChange={(e) => {
-                    const v = Math.max(0, Math.round(safeNum(e.target.value, 0)));
-                    setPack((p) => ({ ...p, start_bonus: { ...p.start_bonus, shield: v } }));
-                    setDirty(true);
+                    const v = Math.round(safeNum(e.target.value, 0));
+                    mutatePack((p) => ({ ...p, start_bonus: { ...p.start_bonus, shield: v } }));
                   }}
                 />
               </Field>
@@ -1085,11 +1107,19 @@ export default function StudioMapView() {
           themeMode={theme}
           playerId={playerId}
           refreshTick={refreshTick + directorRefreshTick}
+          liveActive={liveActive}
+          existingPackIds={packs.map((p) => String(p.id))}
           onArchivesCountChange={setArchivesCount}
           onConvertedToPack={(packId) => void handleArchiveConvertedToPack(packId)}
-          onReplayedLive={() => {
+          onRulesChanged={() => void loadRules(true)}
+          onReplayedLive={(appliedToLive, fallbackPackId) => {
             setDirectorRefreshTick((t) => t + 1);
-            setWorkbenchTab("live");
+            if (appliedToLive) {
+              setWorkbenchTab("live");
+            } else if (fallbackPackId) {
+              void loadPacks(true, "", false);
+              void loadRules(true);
+            }
           }}
         />
       ) : workbenchTab === "editor" ? (

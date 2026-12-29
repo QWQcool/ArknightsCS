@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Camera,
   Compass,
@@ -105,12 +105,34 @@ function parseIdList(raw: string): string[] {
     .filter(Boolean);
 }
 
+const GACHA_RULE_LABELS: Record<string, string> = {
+  NORMAL: "常驻/标准",
+  LIMITED: "限定寻访",
+  SINGLE: "单UP",
+  DOUBLE: "双UP",
+  CLASSIC: "中坚寻访",
+  CLASSIC_DOUBLE: "中坚双UP",
+  CLASSIC_ATTAIN: "中坚甄选",
+  LINKAGE: "联动寻访",
+  ATTAIN: "定向/特选",
+  FESCLASSIC: "中坚庆典",
+  SPECIAL: "特殊寻访",
+  BACKTRACK: "复刻寻访",
+  NORM_SINGLE: "标准单UP",
+};
+
+function formatRuleTypeOption(rule: string): string {
+  const label = GACHA_RULE_LABELS[rule];
+  return label ? `${rule} ${label}` : rule;
+}
+
 export default function GachaSandboxView() {
   const { playerId, refreshTick, getPlayerEpoch, isStaleEpoch, toast } = useApp();
 
   // --- Gacha State ---
   const [gachaQ, setGachaQ] = useState<string>("");
   const [gachaRule, setGachaRule] = useState<string>("");
+  const [ruleTypes, setRuleTypes] = useState<string[]>([]);
   const [pools, setPools] = useState<GachaPoolItem[]>([]);
   const [poolTotal, setPoolTotal] = useState<number>(0);
   const [selectedPoolId, setSelectedPoolId] = useState<string>("");
@@ -120,6 +142,7 @@ export default function GachaSandboxView() {
     six_star_count: 0,
     five_star_count: 0,
   });
+  const prevPlayerRef = useRef<string>("");
   const [customUp6, setCustomUp6] = useState<string>("");
   const [customUp5, setCustomUp5] = useState<string>("");
   const [applyToBox, setApplyToBox] = useState<boolean>(true);
@@ -144,17 +167,33 @@ export default function GachaSandboxView() {
     async (qOverride?: string, ruleOverride?: string) => {
       const q = (qOverride !== undefined ? qOverride : gachaQ).trim();
       const ruleType = ruleOverride !== undefined ? ruleOverride : gachaRule;
+      const reqEpoch = getPlayerEpoch();
+      const reqPlayer = playerId;
       try {
         const data = await api<{
           pools?: GachaPoolItem[];
           items?: GachaPoolItem[];
           total?: number;
+          rule_types?: string[];
           stats?: GachaStats;
-        }>(`/api/admin/gacha/pools${qp({ q, rule_type: ruleType, limit: 80 })}`);
+        }>(
+          `/api/admin/gacha/pools${qp({
+            q,
+            rule_type: ruleType,
+            limit: 80,
+            player_id: reqPlayer || undefined,
+          })}`,
+        );
+        if (reqPlayer && isStaleEpoch(reqEpoch, reqPlayer)) return;
         const list = data.pools ?? data.items ?? [];
         setPools(list);
         setPoolTotal(data.total ?? list.length);
-        if (data.stats) setGachaStats(data.stats);
+        if (Array.isArray(data.rule_types) && data.rule_types.length > 0) {
+          setRuleTypes(data.rule_types.map(String).filter(Boolean));
+        }
+        if (data.stats && typeof data.stats === "object") {
+          setGachaStats(data.stats);
+        }
 
         // Contract fix: clear selectedPoolId when filtered out!
         setSelectedPoolId((prev) => {
@@ -166,12 +205,13 @@ export default function GachaSandboxView() {
           return "";
         });
       } catch (e) {
+        if (reqPlayer && isStaleEpoch(reqEpoch, reqPlayer)) return;
         setPools([]);
         setSelectedPoolId("");
         toast(`加载卡池失败: ${e instanceof Error ? e.message : String(e)}`, "err");
       }
     },
-    [gachaQ, gachaRule, toast],
+    [gachaQ, gachaRule, playerId, getPlayerEpoch, isStaleEpoch, toast],
   );
 
   const applySandboxRaw = useCallback((raw: unknown) => {
@@ -240,13 +280,17 @@ export default function GachaSandboxView() {
   }, [playerId, getPlayerEpoch, isStaleEpoch, applySandboxRaw, toast]);
 
   useEffect(() => {
+    const playerChanged = prevPlayerRef.current !== playerId;
+    prevPlayerRef.current = playerId;
+    if (playerChanged) {
+      setPullResults([]);
+      setGachaStats({ pity_6: 0, total_pulls: 0, six_star_count: 0, five_star_count: 0 });
+    }
     void loadGachaPools();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [refreshTick]);
+  }, [playerId, refreshTick]);
 
   useEffect(() => {
-    setPullResults([]);
-    setGachaStats({ pity_6: 0, total_pulls: 0, six_star_count: 0, five_star_count: 0 });
     applySandboxRaw(null);
     setSbSnaps([]);
     void loadSandbox();
@@ -302,6 +346,7 @@ export default function GachaSandboxView() {
   const handleResetPity = async () => {
     const reqEpoch = getPlayerEpoch();
     const reqPlayer = playerId;
+    const prevTotal = Number(gachaStats.total_pulls ?? 0);
     setBusy("reset-pity");
     try {
       const res = await api<{ stats?: GachaStats }>("/api/admin/gacha/reset-pity", {
@@ -309,8 +354,10 @@ export default function GachaSandboxView() {
         body: { player_id: reqPlayer },
       });
       if (isStaleEpoch(reqEpoch, reqPlayer)) return;
-      setGachaStats(res.stats ?? { ...gachaStats, pity_6: 0 });
-      toast("已重置 6★ 保底水位", "ok");
+      const nextStats = res.stats ?? { ...gachaStats, pity_6: 0 };
+      setGachaStats(nextStats);
+      const totalCleared = prevTotal > 0 && Number(nextStats.total_pulls ?? 0) === 0;
+      toast(totalCleared ? "已重置 6★ 保底水位及模拟抽卡统计" : "已重置 6★ 保底水位", "ok");
     } catch (e) {
       if (isStaleEpoch(reqEpoch, reqPlayer)) return;
       toast(`重置保底失败: ${e instanceof Error ? e.message : String(e)}`, "err");
@@ -495,7 +542,7 @@ export default function GachaSandboxView() {
                 onKeyDown={(e) => {
                   if (e.key === "Enter") void loadGachaPools();
                 }}
-                placeholder="搜索卡池名称 / ID / UP 干员..."
+                placeholder="搜索卡池名称 / ID..."
                 className="pl-8"
               />
             </div>
@@ -506,17 +553,17 @@ export default function GachaSandboxView() {
                 setGachaRule(e.target.value);
                 void loadGachaPools(gachaQ, e.target.value);
               }}
-              className="!w-44 shrink-0"
+              className="!w-48 shrink-0"
             >
               <option value="">全部寻访规则</option>
-              <option value="NORMAL">NORMAL 常驻/标准</option>
-              <option value="LIMITED">LIMITED 限定</option>
-              <option value="SINGLE">SINGLE 单UP</option>
-              <option value="DOUBLE">DOUBLE 双UP</option>
-              <option value="CLASSIC">CLASSIC 中坚</option>
-              <option value="LINKAGE">LINKAGE 联动</option>
-              <option value="ATTAIN">ATTAIN 定向/特选</option>
-              <option value="NEWBEE">NEWBEE 新手</option>
+              {ruleTypes.map((rt) => (
+                <option key={rt} value={rt}>
+                  {formatRuleTypeOption(rt)}
+                </option>
+              ))}
+              {gachaRule && !ruleTypes.includes(gachaRule) && (
+                <option value={gachaRule}>{formatRuleTypeOption(gachaRule)}</option>
+              )}
             </Select>
             <Button variant="secondary" size="sm" onClick={() => void loadGachaPools()}>
               搜索

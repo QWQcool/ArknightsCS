@@ -383,6 +383,14 @@ export default function StudioBundleView() {
         apply_live: campaignApplyLive,
       });
       setCampaignActivateResult(res);
+      if (res.ok === false) {
+        const errText =
+          (Array.isArray(res.errors) && res.errors.length > 0 ? res.errors.join("; ") : "") ||
+          res.message ||
+          "剧本包未通过审计，未执行激活";
+        toast(`剧本激活失败: ${errText}`, "err");
+        return;
+      }
       toast(
         res.message ||
           `剧本包「${res.pack_name || res.pack_id || "Campaign"}」已导入并激活！`,
@@ -983,45 +991,56 @@ export default function StudioBundleView() {
 
             {campaignActivateResult && (
               <Banner
-                tone={campaignActivateResult.ok ? "ok" : "danger"}
+                tone={campaignActivateResult.ok !== false ? "ok" : "danger"}
                 title={
-                  campaignActivateResult.ok
+                  campaignActivateResult.ok !== false
                     ? `剧本激活成功：${campaignActivateResult.pack_name || campaignActivateResult.entry_pack_id || campaignActivateResult.pack_id || "Campaign"}`
-                    : "剧本激活未通过审计"
+                    : "剧本激活失败 / 未通过审计"
                 }
               >
-                <div className="flex items-center gap-2 flex-wrap ak-mono text-[11px] mt-1">
-                  {(campaignActivateResult.entry_pack_id || campaignActivateResult.pack_id) && (
-                    <Badge tone="yellow">
-                      地图包: {campaignActivateResult.entry_pack_id || campaignActivateResult.pack_id}
+                {campaignActivateResult.ok !== false ? (
+                  <div className="flex items-center gap-2 flex-wrap ak-mono text-[11px] mt-1">
+                    {(campaignActivateResult.entry_pack_id || campaignActivateResult.pack_id) && (
+                      <Badge tone="yellow">
+                        地图包: {campaignActivateResult.entry_pack_id || campaignActivateResult.pack_id}
+                      </Badge>
+                    )}
+                    {campaignActivateResult.story_activated && (
+                      <Badge tone="cyan">已激活剧情: {campaignActivateResult.story_activated}</Badge>
+                    )}
+                    {(campaignActivateResult.bound_carriers !== undefined ||
+                      campaignActivateResult.levels_bound !== undefined) && (
+                      <Badge tone="emerald">
+                        关卡绑定:{" "}
+                        {Array.isArray(campaignActivateResult.bound_carriers)
+                          ? campaignActivateResult.bound_carriers.length
+                          : Array.isArray(campaignActivateResult.levels_bound)
+                            ? campaignActivateResult.levels_bound.length
+                            : campaignActivateResult.levels_bound}
+                      </Badge>
+                    )}
+                    <Badge
+                      tone={
+                        campaignActivateResult.applied_live || campaignActivateResult.live_applied
+                          ? "emerald"
+                          : "neutral"
+                      }
+                    >
+                      {campaignActivateResult.applied_live || campaignActivateResult.live_applied
+                        ? `已实时注入局内 (${campaignActivateResult.live_zone_count ?? 0}层/${campaignActivateResult.live_node_count ?? 0}节点)`
+                        : "已设为下一局默认剧本"}
                     </Badge>
-                  )}
-                  {campaignActivateResult.story_activated && (
-                    <Badge tone="cyan">已激活剧情: {campaignActivateResult.story_activated}</Badge>
-                  )}
-                  {(campaignActivateResult.bound_carriers !== undefined ||
-                    campaignActivateResult.levels_bound !== undefined) && (
-                    <Badge tone="emerald">
-                      关卡绑定:{" "}
-                      {Array.isArray(campaignActivateResult.bound_carriers)
-                        ? campaignActivateResult.bound_carriers.length
-                        : Array.isArray(campaignActivateResult.levels_bound)
-                          ? campaignActivateResult.levels_bound.length
-                          : campaignActivateResult.levels_bound}
-                    </Badge>
-                  )}
-                  <Badge
-                    tone={
-                      campaignActivateResult.applied_live || campaignActivateResult.live_applied
-                        ? "emerald"
-                        : "neutral"
-                    }
-                  >
-                    {campaignActivateResult.applied_live || campaignActivateResult.live_applied
-                      ? `已实时注入局内 (${campaignActivateResult.live_zone_count ?? 0}层/${campaignActivateResult.live_node_count ?? 0}节点)`
-                      : "已设为下一局默认剧本"}
-                  </Badge>
-                </div>
+                  </div>
+                ) : (
+                  <div className="flex items-center gap-2 flex-wrap ak-mono text-[11px] mt-1">
+                    <Badge tone="crimson">未激活 · 审计未通过</Badge>
+                    {campaignActivateResult.message && (
+                      <span className="text-[var(--accent-crimson)]">
+                        {campaignActivateResult.message}
+                      </span>
+                    )}
+                  </div>
+                )}
                 {campaignActivateResult.errors && campaignActivateResult.errors.length > 0 && (
                   <ul className="m-0 mt-1.5 pl-4 text-[11px] text-[var(--accent-crimson)] ak-mono">
                     {campaignActivateResult.errors.map((err, idx) => (

@@ -41,19 +41,22 @@ struct FastFlags {
     std::atomic<bool>  god_mode{false};
     std::atomic<float> damage_mult{1.0f};
     std::atomic<float> speed_mult{1.0f};
-    std::atomic<bool>  pause_deploy{true};
+    std::atomic<bool>  pause_deploy{false};
     std::atomic<bool>  global_range{false};
     std::atomic<bool>  anti_air{false};
     std::atomic<bool>  true_aoe{false};
     std::atomic<bool>  no_ban_card{false};
     std::atomic<bool>  allow_dup_char{false};
     std::atomic<bool>  auto_skill{false};
-    std::atomic<bool>  vision{true};
+    std::atomic<bool>  vision{false};
 };
 
 std::mutex                      g_mu;
+std::mutex                      g_hotkeyMu;
 TrainerState                    g_state;
 FastFlags                       g_fast;
+std::atomic<bool>               g_standaloneMode{false};
+std::atomic<bool>               g_trainerAllowed{false};
 UserTickCallback                g_userTickCb = nullptr;
 UserCommandCallback             g_userCmdCb = nullptr;
 std::unordered_set<std::string> g_seenUnhandledCmds;
@@ -663,7 +666,8 @@ void DetourBcFixedUpdate(Il2CppObject *self, const MethodInfo *method)
         if (g_battleCtrl.load(std::memory_order_relaxed) == self)
         {
             ak::dps_meter::OnBattleEnd(false);
-            ak::op_mods::OnBattleEnd();
+            if (g_trainerAllowed.load(std::memory_order_relaxed))
+                ak::op_mods::OnBattleEnd();
             g_battleCtrl.store(nullptr, std::memory_order_release);
             g_pendingKillAll.store(false, std::memory_order_release);
             g_pendingWinBattle.store(false, std::memory_order_release);
@@ -675,7 +679,8 @@ void DetourBcFixedUpdate(Il2CppObject *self, const MethodInfo *method)
     g_battleCtrl.store(self, std::memory_order_release);
     ak::dps_meter::OnBattleTick(self);
     if (orig) orig(self, method);
-    if (g_fast.enabled.load(std::memory_order_relaxed) && self)
+    if (g_trainerAllowed.load(std::memory_order_relaxed) &&
+        g_fast.enabled.load(std::memory_order_relaxed) && self)
     {
         ExecutePendingCommandsOnBattleThread(self);
 
@@ -715,7 +720,8 @@ void DetourBcUpdate(Il2CppObject *self, const MethodInfo *method)
         if (g_battleCtrl.load(std::memory_order_relaxed) == self)
         {
             ak::dps_meter::OnBattleEnd(false);
-            ak::op_mods::OnBattleEnd();
+            if (g_trainerAllowed.load(std::memory_order_relaxed))
+                ak::op_mods::OnBattleEnd();
             g_battleCtrl.store(nullptr, std::memory_order_release);
             g_pendingKillAll.store(false, std::memory_order_release);
             g_pendingWinBattle.store(false, std::memory_order_release);
@@ -727,7 +733,8 @@ void DetourBcUpdate(Il2CppObject *self, const MethodInfo *method)
     g_battleCtrl.store(self, std::memory_order_release);
     ak::dps_meter::OnBattleTick(self);
     if (orig) orig(self, method);
-    if (g_fast.enabled.load(std::memory_order_relaxed) && self &&
+    if (g_trainerAllowed.load(std::memory_order_relaxed) &&
+        g_fast.enabled.load(std::memory_order_relaxed) && self &&
         (g_pendingKillAll.load(std::memory_order_relaxed) ||
          g_pendingWinBattle.load(std::memory_order_relaxed)))
     {
@@ -741,7 +748,8 @@ void DetourBcDoFinishGame(Il2CppObject *self, int32_t result, uint8_t silent, co
     if (g_battleCtrl.load(std::memory_order_relaxed) == self)
     {
         ak::dps_meter::OnBattleEnd(result == 1);
-        ak::op_mods::OnBattleEnd();
+        if (g_trainerAllowed.load(std::memory_order_relaxed))
+            ak::op_mods::OnBattleEnd();
         g_battleCtrl.store(nullptr, std::memory_order_release);
         g_pendingKillAll.store(false, std::memory_order_release);
         g_pendingWinBattle.store(false, std::memory_order_release);
@@ -756,7 +764,8 @@ void DetourBcOnUnitBorn(Il2CppObject *self, Il2CppObject *unit, const MethodInfo
     if (auto orig = LoadTramp<BcOnUnitBornFn>(g_origBcOnUnitBornRaw))
         orig(self, unit, method);
     ak::dps_meter::OnUnitBorn(unit);
-    ak::op_mods::OnUnitBorn(unit);
+    if (g_trainerAllowed.load(std::memory_order_relaxed))
+        ak::op_mods::OnUnitBorn(unit);
 }
 
 void DetourBcOnCharFinished(Il2CppObject *self, Il2CppObject *ch, int32_t reason, const MethodInfo *method)
@@ -1083,7 +1092,8 @@ int32_t DetourCounterMaxCnt(Il2CppObject *self, const MethodInfo *method)
 bool DetourEntApplyMod(Il2CppObject *self, void *mod, uint8_t force, const MethodInfo *method)
 {
     DetourScope scope(g_inFlightDetours);
-    if (g_metaReady.load(std::memory_order_acquire) &&
+    if (g_trainerAllowed.load(std::memory_order_relaxed) &&
+        g_metaReady.load(std::memory_order_acquire) &&
         g_fast.enabled.load(std::memory_order_relaxed) && self && mod &&
         g_miModGetIsDamage && g_miModGetValue && g_miModSetValue &&
         (g_modValueSize == 8 || g_modValueSize == 4))
@@ -1296,30 +1306,16 @@ void InstallBattleHooks()
     if (g_hooksInstalled.exchange(true))
         return;
 
+    const bool allowTrainer = g_trainerAllowed.load(std::memory_order_acquire);
+
     g_clsBattleCtrl     = ir::FindClass("Torappu.Battle.BattleController");
     g_clsCharacter      = ir::FindClass("Torappu.Battle.Character");
     g_clsEnemy          = ir::FindClass("Torappu.Battle.Enemy");
-    g_clsTargetSelector = ir::FindClass("Torappu.Battle.TargetSelector");
-
-    Il2CppClass *clsCostMgr  = ir::FindClass("Torappu.Battle.BattleCostManager");
-    Il2CppClass *clsDeck     = ir::FindClass("Torappu.Battle.Deck");
-    Il2CppClass *clsCard     = FindNestedClass(clsDeck, "Card");
-    Il2CppClass *clsToken    = FindNestedClass(clsDeck, "TokenCard");
-    Il2CppClass *clsTile     = ir::FindClass("Torappu.Battle.Tile");
-    Il2CppClass *clsBasicSk  = ir::FindClass("Torappu.Battle.BasicSkill");
-    Il2CppClass *clsLimitSk  = ir::FindClass("Torappu.Battle.CastSkillWithLimitTimes");
-    Il2CppClass *clsCounter  = ir::FindClass("Torappu.Battle.Abilities.AbilityEventCounter");
-    Il2CppClass *clsTrap     = ir::FindClass("Torappu.Battle.Trap");
-    Il2CppClass *clsBobj     = ir::FindClass("Torappu.Battle.BObject");
     Il2CppClass *clsEntity   = ir::FindClass("Torappu.Battle.Entity");
-    Il2CppClass *clsUnitMgr  = ir::FindClass("Torappu.Battle.UnitManager");
     Il2CppClass *clsMod      = ir::FindClass("Torappu.Battle.Modifier");
-    Il2CppClass *clsAdvSel   = ir::FindClass("Torappu.Battle.AdvancedSelector");
-    Il2CppClass *clsBtlUtil  = ir::FindClass("Torappu.Battle.BattleUtil");
-    Il2CppClass *clsFog      = ir::FindClass("Torappu.Battle.ViewRangeFogManager");
     Il2CppClass *clsFp       = ir::FindClass("Torappu.FP");
 
-    // Verify FP Q32.32 scale dynamically
+    // Verify FP Q32.32 scale dynamically (needed by both DPS telemetry and trainer)
     if (clsFp)
     {
         if (MethodInfo *miFromFloat = FindConcreteMethod(clsFp, "FromFloat", 1))
@@ -1339,30 +1335,9 @@ void InstallBattleHooks()
         }
     }
 
-    // Resolve reflection helper methods (no hardcoded offsets!)
-    g_miBcGetUnitMgr         = FindConcreteMethod(g_clsBattleCtrl, "get_unitManager", 0);
-    g_miBcGetIsPaused        = FindConcreteMethod(g_clsBattleCtrl, "get_isPaused", 0);
-    g_miBcGetIsFinished      = FindConcreteMethod(g_clsBattleCtrl, "get_isFinished", 0);
-    g_miBcMarkAlwaysWin      = FindConcreteMethod(g_clsBattleCtrl, "MarkAlwaysWinWhenFinish", 1);
-    g_miBcFinishGame         = FindConcreteMethod(g_clsBattleCtrl, "FinishGame", 3);
-    g_miBcSetTimeScale       = FindConcreteMethod(g_clsBattleCtrl, "set_timeScale", 1);
-    g_miUmGetEnemies         = FindConcreteMethod(clsUnitMgr, "get_enemies", 0);
-    g_miUmGetEnemyCnt        = FindConcreteMethod(clsUnitMgr, "get_enemyCnt", 0);
-    g_miUmGetCharacters      = FindConcreteMethod(clsUnitMgr, "get_characters", 0);
-    g_miBobjGetSide          = FindConcreteMethod(clsBobj, "get_side", 0);
-    g_miEntGetIsAlive        = FindConcreteMethod(clsEntity, "get_isAlive", 0);
-    g_miEntSetHpInternal     = FindConcreteMethod(clsEntity, "SetHpInternal", 4);
-    g_miEntOnHpZero          = FindConcreteMethod(clsEntity, "OnHpZero", 2);
-    g_miEntFinishMe          = FindConcreteMethod(clsEntity, "FinishMe", 1);
-    g_miCharGetSkill         = FindConcreteMethod(g_clsCharacter, "get_skill", 0);
-    g_miCharIsInSkill        = FindConcreteMethod(g_clsCharacter, "get_isInSkillState", 0);
-    g_miCharTriggerAutoSkill = FindConcreteMethod(g_clsCharacter, "TriggerAutoSkill", 0);
-    g_miSkillGetSpEnough     = FindConcreteMethod(clsBasicSk, "get_spEnough", 0);
-    g_miModGetIsDamage       = FindConcreteMethod(clsMod, "get_isDamage", 0);
-    g_miModGetIsElemDamage   = FindConcreteMethod(clsMod, "get_isElementDamage", 0);
-    g_miModGetValue          = FindConcreteMethod(clsMod, "get_value", 0);
-    g_miModSetValue          = FindConcreteMethod(clsMod, "set_value", 1);
-    g_miTsGetOwner           = FindConcreteMethod(g_clsTargetSelector, "get_owner", 0);
+    // Read-only telemetry reflection handles (always resolved)
+    g_miBcGetIsFinished = FindConcreteMethod(g_clsBattleCtrl, "get_isFinished", 0);
+    g_miModGetValue     = FindConcreteMethod(clsMod, "get_value", 0);
 
     // Detect Modifier::get_value return value size (Torappu.FP 8 bytes vs float 4 bytes)
     g_modValueSize = 0;
@@ -1397,105 +1372,191 @@ void InstallBattleHooks()
         }
     }
 
-    // Resolve ALL dependent subsystem reflection metadata BEFORE installing any battle hooks!
-    ak::op_mods::OnIl2CppReady(g_fpOneRaw);
+    Il2CppClass *clsCostMgr  = nullptr;
+    Il2CppClass *clsDeck     = nullptr;
+    Il2CppClass *clsCard     = nullptr;
+    Il2CppClass *clsToken    = nullptr;
+    Il2CppClass *clsTile     = nullptr;
+    Il2CppClass *clsBasicSk  = nullptr;
+    Il2CppClass *clsLimitSk  = nullptr;
+    Il2CppClass *clsCounter  = nullptr;
+    Il2CppClass *clsTrap     = nullptr;
+    Il2CppClass *clsBobj     = nullptr;
+    Il2CppClass *clsUnitMgr  = nullptr;
+    Il2CppClass *clsAdvSel   = nullptr;
+    Il2CppClass *clsBtlUtil  = nullptr;
+    Il2CppClass *clsFog      = nullptr;
+
+    if (allowTrainer)
+    {
+        g_clsTargetSelector = ir::FindClass("Torappu.Battle.TargetSelector");
+        clsCostMgr  = ir::FindClass("Torappu.Battle.BattleCostManager");
+        clsDeck     = ir::FindClass("Torappu.Battle.Deck");
+        clsCard     = FindNestedClass(clsDeck, "Card");
+        clsToken    = FindNestedClass(clsDeck, "TokenCard");
+        clsTile     = ir::FindClass("Torappu.Battle.Tile");
+        clsBasicSk  = ir::FindClass("Torappu.Battle.BasicSkill");
+        clsLimitSk  = ir::FindClass("Torappu.Battle.CastSkillWithLimitTimes");
+        clsCounter  = ir::FindClass("Torappu.Battle.Abilities.AbilityEventCounter");
+        clsTrap     = ir::FindClass("Torappu.Battle.Trap");
+        clsBobj     = ir::FindClass("Torappu.Battle.BObject");
+        clsUnitMgr  = ir::FindClass("Torappu.Battle.UnitManager");
+        clsAdvSel   = ir::FindClass("Torappu.Battle.AdvancedSelector");
+        clsBtlUtil  = ir::FindClass("Torappu.Battle.BattleUtil");
+        clsFog      = ir::FindClass("Torappu.Battle.ViewRangeFogManager");
+
+        // Resolve trainer write helper methods (ONLY when trainer is explicitly allowed)
+        g_miBcGetUnitMgr         = FindConcreteMethod(g_clsBattleCtrl, "get_unitManager", 0);
+        g_miBcGetIsPaused        = FindConcreteMethod(g_clsBattleCtrl, "get_isPaused", 0);
+        g_miBcMarkAlwaysWin      = FindConcreteMethod(g_clsBattleCtrl, "MarkAlwaysWinWhenFinish", 1);
+        g_miBcFinishGame         = FindConcreteMethod(g_clsBattleCtrl, "FinishGame", 3);
+        g_miBcSetTimeScale       = FindConcreteMethod(g_clsBattleCtrl, "set_timeScale", 1);
+        g_miUmGetEnemies         = FindConcreteMethod(clsUnitMgr, "get_enemies", 0);
+        g_miUmGetEnemyCnt        = FindConcreteMethod(clsUnitMgr, "get_enemyCnt", 0);
+        g_miUmGetCharacters      = FindConcreteMethod(clsUnitMgr, "get_characters", 0);
+        g_miBobjGetSide          = FindConcreteMethod(clsBobj, "get_side", 0);
+        g_miEntGetIsAlive        = FindConcreteMethod(clsEntity, "get_isAlive", 0);
+        g_miEntSetHpInternal     = FindConcreteMethod(clsEntity, "SetHpInternal", 4);
+        g_miEntOnHpZero          = FindConcreteMethod(clsEntity, "OnHpZero", 2);
+        g_miEntFinishMe          = FindConcreteMethod(clsEntity, "FinishMe", 1);
+        g_miCharGetSkill         = FindConcreteMethod(g_clsCharacter, "get_skill", 0);
+        g_miCharIsInSkill        = FindConcreteMethod(g_clsCharacter, "get_isInSkillState", 0);
+        g_miCharTriggerAutoSkill = FindConcreteMethod(g_clsCharacter, "TriggerAutoSkill", 0);
+        g_miSkillGetSpEnough     = FindConcreteMethod(clsBasicSk, "get_spEnough", 0);
+        g_miModGetIsDamage       = FindConcreteMethod(clsMod, "get_isDamage", 0);
+        g_miModGetIsElemDamage   = FindConcreteMethod(clsMod, "get_isElementDamage", 0);
+        g_miModSetValue          = FindConcreteMethod(clsMod, "set_value", 1);
+        g_miTsGetOwner           = FindConcreteMethod(g_clsTargetSelector, "get_owner", 0);
+
+        ak::op_mods::OnIl2CppReady(g_fpOneRaw);
+    }
+
+    // Always resolve DPS meter telemetry metadata BEFORE installing any battle hooks!
     ak::dps_meter::OnIl2CppReady(g_fpOneRaw, g_modValueSize);
     g_metaReady.store(true, std::memory_order_release);
 
     int active = 0, total = 0;
+    // Always install the 6 read-only telemetry hooks (strictly passthrough when !allowTrainer)
     TryHook(g_clsBattleCtrl, "FixedUpdate", 0, (void *)DetourBcFixedUpdate, g_origBcFixedUpdateRaw, active, total);
     TryHook(g_clsBattleCtrl, "Update", 0, (void *)DetourBcUpdate, g_origBcUpdateRaw, active, total);
     TryHook(g_clsBattleCtrl, "_DoFinishGame", 2, (void *)DetourBcDoFinishGame, g_origBcDoFinishRaw, active, total);
     TryHook(g_clsBattleCtrl, "OnUnitBorn", 1, (void *)DetourBcOnUnitBorn, g_origBcOnUnitBornRaw, active, total);
     TryHook(g_clsBattleCtrl, "OnCharacterFinished", 2, (void *)DetourBcOnCharFinished, g_origBcOnCharFinishedRaw, active, total);
-    TryHook(g_clsBattleCtrl, "GetRemainingAvailableCharacterCnt", 1, (void *)DetourBcGetAvailCnt, g_origBcGetAvailCntRaw, active, total);
-    TryHook(g_clsBattleCtrl, "set_timeScale", 1, (void *)DetourBcSetTimeScale, g_origBcSetTimeScaleRaw, active, total);
-    TryHook(g_clsBattleCtrl, "get_disableDragCard", 0, (void *)DetourBcDisableDrag, g_origBcDisableDragRaw, active, total);
-    TryHook(g_clsBattleCtrl, "get_disableDragCardForced", 0, (void *)DetourBcDisableDragForced, g_origBcDisableDragForcedRaw, active, total);
-
-    TryHook(clsCostMgr, "IsCostEnough", 2, (void *)DetourCostIsEnough, g_origCostIsEnoughRaw, active, total);
-    TryHook(clsCard, "get_cost", 0, (void *)DetourCardGetCost, g_origCardGetCostRaw, active, total);
-    TryHook(clsToken, "get_cost", 0, (void *)DetourTokGetCost, g_origTokGetCostRaw, active, total);
-    TryHook(clsCard, "get_dontOccupyDeployCnt", 0, (void *)DetourCardDontOccupy, g_origCardDontOccupyRaw, active, total);
-    TryHook(clsCard, "get_dontOccupyMaxDeployCnt", 0, (void *)DetourCardDontOccupyMax, g_origCardDontOccupyMaxRaw, active, total);
-    TryHook(clsCard, "get_respawnRemainingTime", 0, (void *)DetourCardRespawnRem, g_origCardRespawnRemRaw, active, total);
-    TryHook(clsCard, "get_respawnValid", 0, (void *)DetourCardRespawnValid, g_origCardRespawnValidRaw, active, total);
-    TryHook(clsCard, "get_state", 0, (void *)DetourCardGetState, g_origCardGetStateRaw, active, total);
-    TryHook(clsCard, "get_isAvailable", 0, (void *)DetourCardIsAvail, g_origCardIsAvailRaw, active, total);
-    TryHook(clsCard, "get_isMaxDeployed", 0, (void *)DetourCardIsMaxDeployed, g_origCardIsMaxDeployedRaw, active, total);
-    TryHook(clsCard, "get_remainingCnt", 0, (void *)DetourCardRemCnt, g_origCardRemCntRaw, active, total);
-
-    TryHook(clsToken, "get_isMaxDeployed", 0, (void *)DetourTokIsMaxDeployed, g_origTokIsMaxDeployedRaw, active, total);
-    TryHook(clsToken, "get_readyToSpawn", 0, (void *)DetourTokReadyToSpawn, g_origTokReadyToSpawnRaw, active, total);
-    TryHook(clsToken, "get_cardPolicy", 0, (void *)DetourTokCardPolicy, g_origTokCardPolicyRaw, active, total);
-
-    TryHook(clsTile, "get_buildableType", 0, (void *)DetourTileBuildableType, g_origTileBuildableTypeRaw, active, total);
-    TryHook(clsTile, "CheckBuildable", 2, (void *)DetourTileCheckBuild, g_origTileCheckBuildRaw, active, total);
-    TryHook(clsTile, "CheckExtraBuildable", 1, (void *)DetourTileCheckExtra, g_origTileCheckExtraRaw, active, total);
-
-    TryHook(clsEntity, "get_sp", 0, (void *)DetourEntGetSp, g_origEntGetSpRaw, active, total);
-    TryHook(clsBasicSk, "get_spEnough", 0, (void *)DetourSkillSpEnough, g_origSkillSpEnoughRaw, active, total);
-    TryHook(clsBasicSk, "get_canCastWithNoSp", 0, (void *)DetourSkillNoSp, g_origSkillNoSpRaw, active, total);
-    TryHook(clsBasicSk, "get_spCostZero", 0, (void *)DetourSkillSpZero, g_origSkillSpZeroRaw, active, total);
-    TryHook(clsBasicSk, "get_availableCnt", 0, (void *)DetourSkillAvailCnt, g_origSkillAvailCntRaw, active, total);
-    TryHook(clsBasicSk, "get_isUsedUp", 0, (void *)DetourSkillIsUsedUp, g_origSkillIsUsedUpRaw, active, total);
-    TryHook(clsBasicSk, "ReduceSp", 1, (void *)DetourSkillReduceSp, g_origSkillReduceSpRaw, active, total);
-    TryHook(clsBasicSk, "IsAutoSkillTriggerable", 1, (void *)DetourSkillIsAuto, g_origSkillIsAutoRaw, active, total);
-
-    TryHook(g_clsCharacter, "get_withdrawable", 0, (void *)DetourCharWithdrawable, g_origCharWithdrawableRaw, active, total);
-    TryHook(g_clsCharacter, "get_manuallyWithdrawable", 0, (void *)DetourCharManualWithdraw, g_origCharManualWithdrawRaw, active, total);
-    TryHook(clsTrap, "get_withdrawable", 0, (void *)DetourTrapWithdrawable, g_origTrapWithdrawableRaw, active, total);
-
-    TryHook(clsLimitSk, "ConsumeEventCount", 2, (void *)DetourLimitConsume, g_origLimitConsumeRaw, active, total);
-    TryHook(clsCounter, "get_maxCount", 0, (void *)DetourCounterMaxCnt, g_origCounterMaxCntRaw, active, total);
-
     TryHook(clsEntity, "ApplyModifier", 2, (void *)DetourEntApplyMod, g_origEntApplyModRaw, active, total);
-    TryHook(clsEntity, "get_isHealFree", 0, (void *)DetourEntIsHealFree, g_origEntIsHealFreeRaw, active, total);
-    TryHook(clsEntity, "get_canRecoverHp", 0, (void *)DetourEntCanRecoverHp, g_origEntCanRecoverHpRaw, active, total);
 
-    TryHook(g_clsTargetSelector, "get_ignoreHitRange", 0, (void *)DetourTsIgnoreRange, g_origTsIgnoreRangeRaw, active, total);
-    TryHook(g_clsTargetSelector, "get_ignoreMapLayer", 0, (void *)DetourTsIgnoreLayer, g_origTsIgnoreLayerRaw, active, total);
-    TryHook(g_clsTargetSelector, "get_forceIgnoreCamouflage", 0, (void *)DetourTsIgnoreCamo, g_origTsIgnoreCamoRaw, active, total);
-    TryHook(clsAdvSel, "get_targetMotion", 0, (void *)DetourAdvSelTargetMotion, g_origAdvSelTargetMotionRaw, active, total);
-    TryHook(clsAdvSel, "get_maxTargetNum", 0, (void *)DetourAdvSelMaxTarget, g_origAdvSelMaxTargetRaw, active, total);
-    TryHook(clsBtlUtil, "LimitMaxNumToBlockCnt", 3, (void *)DetourLimitMaxNum, g_origLimitMaxNumRaw, active, total);
+    // Install all 43 write/cheat detours ONLY when standalone_mode == 0 && enable_battle_trainer != 0
+    if (allowTrainer)
+    {
+        TryHook(g_clsBattleCtrl, "GetRemainingAvailableCharacterCnt", 1, (void *)DetourBcGetAvailCnt, g_origBcGetAvailCntRaw, active, total);
+        TryHook(g_clsBattleCtrl, "set_timeScale", 1, (void *)DetourBcSetTimeScale, g_origBcSetTimeScaleRaw, active, total);
+        TryHook(g_clsBattleCtrl, "get_disableDragCard", 0, (void *)DetourBcDisableDrag, g_origBcDisableDragRaw, active, total);
+        TryHook(g_clsBattleCtrl, "get_disableDragCardForced", 0, (void *)DetourBcDisableDragForced, g_origBcDisableDragForcedRaw, active, total);
 
-    TryHook(clsFog, "MarkNotInView", 1, (void *)DetourFogMarkNotInView, g_origFogMarkNotInViewRaw, active, total);
+        TryHook(clsCostMgr, "IsCostEnough", 2, (void *)DetourCostIsEnough, g_origCostIsEnoughRaw, active, total);
+        TryHook(clsCard, "get_cost", 0, (void *)DetourCardGetCost, g_origCardGetCostRaw, active, total);
+        TryHook(clsToken, "get_cost", 0, (void *)DetourTokGetCost, g_origTokGetCostRaw, active, total);
+        TryHook(clsCard, "get_dontOccupyDeployCnt", 0, (void *)DetourCardDontOccupy, g_origCardDontOccupyRaw, active, total);
+        TryHook(clsCard, "get_dontOccupyMaxDeployCnt", 0, (void *)DetourCardDontOccupyMax, g_origCardDontOccupyMaxRaw, active, total);
+        TryHook(clsCard, "get_respawnRemainingTime", 0, (void *)DetourCardRespawnRem, g_origCardRespawnRemRaw, active, total);
+        TryHook(clsCard, "get_respawnValid", 0, (void *)DetourCardRespawnValid, g_origCardRespawnValidRaw, active, total);
+        TryHook(clsCard, "get_state", 0, (void *)DetourCardGetState, g_origCardGetStateRaw, active, total);
+        TryHook(clsCard, "get_isAvailable", 0, (void *)DetourCardIsAvail, g_origCardIsAvailRaw, active, total);
+        TryHook(clsCard, "get_isMaxDeployed", 0, (void *)DetourCardIsMaxDeployed, g_origCardIsMaxDeployedRaw, active, total);
+        TryHook(clsCard, "get_remainingCnt", 0, (void *)DetourCardRemCnt, g_origCardRemCntRaw, active, total);
+
+        TryHook(clsToken, "get_isMaxDeployed", 0, (void *)DetourTokIsMaxDeployed, g_origTokIsMaxDeployedRaw, active, total);
+        TryHook(clsToken, "get_readyToSpawn", 0, (void *)DetourTokReadyToSpawn, g_origTokReadyToSpawnRaw, active, total);
+        TryHook(clsToken, "get_cardPolicy", 0, (void *)DetourTokCardPolicy, g_origTokCardPolicyRaw, active, total);
+
+        TryHook(clsTile, "get_buildableType", 0, (void *)DetourTileBuildableType, g_origTileBuildableTypeRaw, active, total);
+        TryHook(clsTile, "CheckBuildable", 2, (void *)DetourTileCheckBuild, g_origTileCheckBuildRaw, active, total);
+        TryHook(clsTile, "CheckExtraBuildable", 1, (void *)DetourTileCheckExtra, g_origTileCheckExtraRaw, active, total);
+
+        TryHook(clsEntity, "get_sp", 0, (void *)DetourEntGetSp, g_origEntGetSpRaw, active, total);
+        TryHook(clsBasicSk, "get_spEnough", 0, (void *)DetourSkillSpEnough, g_origSkillSpEnoughRaw, active, total);
+        TryHook(clsBasicSk, "get_canCastWithNoSp", 0, (void *)DetourSkillNoSp, g_origSkillNoSpRaw, active, total);
+        TryHook(clsBasicSk, "get_spCostZero", 0, (void *)DetourSkillSpZero, g_origSkillSpZeroRaw, active, total);
+        TryHook(clsBasicSk, "get_availableCnt", 0, (void *)DetourSkillAvailCnt, g_origSkillAvailCntRaw, active, total);
+        TryHook(clsBasicSk, "get_isUsedUp", 0, (void *)DetourSkillIsUsedUp, g_origSkillIsUsedUpRaw, active, total);
+        TryHook(clsBasicSk, "ReduceSp", 1, (void *)DetourSkillReduceSp, g_origSkillReduceSpRaw, active, total);
+        TryHook(clsBasicSk, "IsAutoSkillTriggerable", 1, (void *)DetourSkillIsAuto, g_origSkillIsAutoRaw, active, total);
+
+        TryHook(g_clsCharacter, "get_withdrawable", 0, (void *)DetourCharWithdrawable, g_origCharWithdrawableRaw, active, total);
+        TryHook(g_clsCharacter, "get_manuallyWithdrawable", 0, (void *)DetourCharManualWithdraw, g_origCharManualWithdrawRaw, active, total);
+        TryHook(clsTrap, "get_withdrawable", 0, (void *)DetourTrapWithdrawable, g_origTrapWithdrawableRaw, active, total);
+
+        TryHook(clsLimitSk, "ConsumeEventCount", 2, (void *)DetourLimitConsume, g_origLimitConsumeRaw, active, total);
+        TryHook(clsCounter, "get_maxCount", 0, (void *)DetourCounterMaxCnt, g_origCounterMaxCntRaw, active, total);
+
+        TryHook(clsEntity, "get_isHealFree", 0, (void *)DetourEntIsHealFree, g_origEntIsHealFreeRaw, active, total);
+        TryHook(clsEntity, "get_canRecoverHp", 0, (void *)DetourEntCanRecoverHp, g_origEntCanRecoverHpRaw, active, total);
+
+        TryHook(g_clsTargetSelector, "get_ignoreHitRange", 0, (void *)DetourTsIgnoreRange, g_origTsIgnoreRangeRaw, active, total);
+        TryHook(g_clsTargetSelector, "get_ignoreMapLayer", 0, (void *)DetourTsIgnoreLayer, g_origTsIgnoreLayerRaw, active, total);
+        TryHook(g_clsTargetSelector, "get_forceIgnoreCamouflage", 0, (void *)DetourTsIgnoreCamo, g_origTsIgnoreCamoRaw, active, total);
+        TryHook(clsAdvSel, "get_targetMotion", 0, (void *)DetourAdvSelTargetMotion, g_origAdvSelTargetMotionRaw, active, total);
+        TryHook(clsAdvSel, "get_maxTargetNum", 0, (void *)DetourAdvSelMaxTarget, g_origAdvSelMaxTargetRaw, active, total);
+        TryHook(clsBtlUtil, "LimitMaxNumToBlockCnt", 3, (void *)DetourLimitMaxNum, g_origLimitMaxNumRaw, active, total);
+
+        TryHook(clsFog, "MarkNotInView", 1, (void *)DetourFogMarkNotInView, g_origFogMarkNotInViewRaw, active, total);
+    }
 
     std::lock_guard<std::mutex> lk(g_mu);
     g_state.hooks_installed = (active > 0);
     g_state.active_hooks = active;
     g_state.total_hooks = total;
-    g_state.hook_summary = "M4 IL2CPP hooks " + std::to_string(active) + "/" + std::to_string(total) +
-                           " (fpScale=" + std::to_string(g_fpOneRaw) +
-                           ", modValSz=" + std::to_string(g_modValueSize) + ")";
-    Log("[battle_trainer] %s (Card=%s Token=%s side=%s hpInt=%s onZero=%s)",
-        g_state.hook_summary.c_str(),
-        clsCard ? "ok" : "miss",
-        clsToken ? "ok" : "miss",
-        g_miBobjGetSide ? "ok" : "miss",
-        g_miEntSetHpInternal ? "ok" : "miss",
-        g_miEntOnHpZero ? "ok" : "miss");
+    if (allowTrainer)
+    {
+        g_state.hook_summary = "M4 IL2CPP hooks " + std::to_string(active) + "/" + std::to_string(total) +
+                               " (fpScale=" + std::to_string(g_fpOneRaw) +
+                               ", modValSz=" + std::to_string(g_modValueSize) + ")";
+        Log("[battle_trainer] %s (Card=%s Token=%s side=%s hpInt=%s onZero=%s)",
+            g_state.hook_summary.c_str(),
+            clsCard ? "ok" : "miss",
+            clsToken ? "ok" : "miss",
+            g_miBobjGetSide ? "ok" : "miss",
+            g_miEntSetHpInternal ? "ok" : "miss",
+            g_miEntOnHpZero ? "ok" : "miss");
+    }
+    else
+    {
+        g_state.hook_summary = "Read-only telemetry hooks " + std::to_string(active) + "/" + std::to_string(total) +
+                               " (write/cheat hooks disabled; fpScale=" + std::to_string(g_fpOneRaw) +
+                               ", modValSz=" + std::to_string(g_modValueSize) + ")";
+        Log("[battle_trainer] %s", g_state.hook_summary.c_str());
+    }
 }
 
 } // namespace
 
 bool Init(const AkConfig *cfg)
 {
+    const bool standalone   = (cfg && cfg->standalone_mode != 0);
+    const bool allowTrainer = (!standalone && cfg && cfg->enable_battle_trainer != 0);
+
     std::lock_guard<std::mutex> lk(g_mu);
+    g_standaloneMode.store(standalone, std::memory_order_release);
+    g_trainerAllowed.store(allowTrainer, std::memory_order_release);
     g_state = TrainerState{};
-    g_state.enabled = (!cfg || cfg->enable_battle_trainer != 0);
+    g_state.enabled        = allowTrainer;
+    g_state.enable_hotkeys = allowTrainer;
+    g_state.pause_deploy   = allowTrainer;
+    g_state.vision         = allowTrainer;
     g_seenUnhandledCmds.clear();
     g_battleCtrl.store(nullptr, std::memory_order_release);
     g_pendingKillAll.store(false, std::memory_order_release);
     g_pendingWinBattle.store(false, std::memory_order_release);
     g_hooksInstalled.store(false, std::memory_order_release);
-    std::memset(g_hotkeyDown, 0, sizeof(g_hotkeyDown));
+    {
+        std::lock_guard<std::mutex> hlk(g_hotkeyMu);
+        std::memset(g_hotkeyDown, 0, sizeof(g_hotkeyDown));
+    }
     SyncFastFromStateLocked();
 
-    if (!g_state.enabled)
+    if (!allowTrainer)
     {
-        Log("[battle_trainer] disabled by config");
+        Log("[battle_trainer] write hooks disabled (standalone=%d, enable_battle_trainer=%d); read-only DPS telemetry stays active",
+            standalone ? 1 : 0, cfg ? cfg->enable_battle_trainer : 0);
         return true;
     }
 
@@ -1505,13 +1566,11 @@ bool Init(const AkConfig *cfg)
 
 void OnIl2CppReady()
 {
-    bool enabled = false;
     {
         std::lock_guard<std::mutex> lk(g_mu);
         g_state.il2cpp_ready = true;
-        enabled = g_state.enabled;
     }
-    if (enabled && ir::Ready())
+    if (ir::Ready())
         InstallBattleHooks();
 }
 
@@ -1526,27 +1585,31 @@ bool IsProcessForeground()
 
 void PollBattleHotkeys(bool inBattle, bool enableHotkeys)
 {
-    if (!inBattle || !enableHotkeys)
+    if (!g_trainerAllowed.load(std::memory_order_acquire) || !inBattle || !enableHotkeys)
     {
+        std::lock_guard<std::mutex> hlk(g_hotkeyMu);
         std::memset(g_hotkeyDown, 0, sizeof(g_hotkeyDown));
         return;
     }
 
+    static const int kKeys[4] = { VK_F7, VK_F8, VK_F9, VK_F10 };
     if (g_wantCaptureKeyboard.load(std::memory_order_relaxed) || !IsProcessForeground())
     {
-        static const int kKeys[4] = { VK_F7, VK_F8, VK_F9, VK_F10 };
+        std::lock_guard<std::mutex> hlk(g_hotkeyMu);
         for (int i = 0; i < 4; ++i)
             g_hotkeyDown[i] = (GetAsyncKeyState(kKeys[i]) & 0x8000) != 0;
         return;
     }
 
-    static const int kKeys[4] = { VK_F7, VK_F8, VK_F9, VK_F10 };
     bool pressed[4] = {};
-    for (int i = 0; i < 4; ++i)
     {
-        bool down = (GetAsyncKeyState(kKeys[i]) & 0x8000) != 0;
-        pressed[i] = down && !g_hotkeyDown[i];
-        g_hotkeyDown[i] = down;
+        std::lock_guard<std::mutex> hlk(g_hotkeyMu);
+        for (int i = 0; i < 4; ++i)
+        {
+            bool down = (GetAsyncKeyState(kKeys[i]) & 0x8000) != 0;
+            pressed[i] = down && !g_hotkeyDown[i];
+            g_hotkeyDown[i] = down;
+        }
     }
 
     if (pressed[0]) // VK_F7: toggle trainer enabled
@@ -1630,6 +1693,9 @@ void OnGameThread()
         enableHotkeys = g_state.enable_hotkeys;
     }
 
+    if (!g_trainerAllowed.load(std::memory_order_acquire))
+        return;
+
     PollBattleHotkeys(inBattle, enableHotkeys);
 
     UserTickCallback cb = nullptr;
@@ -1663,6 +1729,8 @@ int InFlightCount()
 
 void Shutdown()
 {
+    g_trainerAllowed.store(false, std::memory_order_release);
+    g_standaloneMode.store(false, std::memory_order_release);
     g_fast.enabled.store(false, std::memory_order_relaxed);
     g_pendingKillAll.store(false, std::memory_order_release);
     g_pendingWinBattle.store(false, std::memory_order_release);
@@ -1764,9 +1832,25 @@ TrainerState GetState()
     return g_state;
 }
 
+bool IsTrainerAllowed()
+{
+    return g_trainerAllowed.load(std::memory_order_acquire);
+}
+
 void UpdateControls(const TrainerState &desired)
 {
+    if (!g_trainerAllowed.load(std::memory_order_acquire))
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        g_state.enabled        = false;
+        g_state.enable_hotkeys = false;
+        g_state.pause_deploy   = false;
+        g_state.vision         = false;
+        SyncFastFromStateLocked();
+        return;
+    }
     std::lock_guard<std::mutex> lk(g_mu);
+    g_state.enabled             = desired.enabled;
     g_state.zero_cost           = desired.zero_cost;
     g_state.zero_deploy_cnt     = desired.zero_deploy_cnt;
     g_state.deploy_everywhere   = desired.deploy_everywhere;
@@ -1794,6 +1878,7 @@ void UpdateControls(const TrainerState &desired)
 
 void ResetLocalDefaults()
 {
+    const bool allowTrainer = g_trainerAllowed.load(std::memory_order_acquire);
     std::lock_guard<std::mutex> lk(g_mu);
     g_state.zero_cost           = false;
     g_state.zero_deploy_cnt     = false;
@@ -1808,20 +1893,30 @@ void ResetLocalDefaults()
     g_state.god_mode            = false;
     g_state.damage_mult         = 1.0f;
     g_state.speed_mult          = 1.0f;
-    g_state.pause_deploy        = true;
+    g_state.pause_deploy        = allowTrainer;
     g_state.global_range        = false;
     g_state.anti_air            = false;
     g_state.true_aoe            = false;
     g_state.no_ban_card         = false;
     g_state.allow_dup_char      = false;
     g_state.auto_skill          = false;
-    g_state.vision              = true;
+    g_state.vision              = allowTrainer;
+    if (!allowTrainer)
+    {
+        g_state.enabled        = false;
+        g_state.enable_hotkeys = false;
+    }
     SyncFastFromStateLocked();
-    Log("[battle_trainer] toggles reset to server defaults");
+    Log("[battle_trainer] toggles reset to %s defaults", allowTrainer ? "server" : "safe read-only");
 }
 
 bool TriggerKillAllEnemies()
 {
+    if (!g_trainerAllowed.load(std::memory_order_acquire))
+    {
+        Log("[battle_trainer] 'kill_all_enemies' rejected (trainer write hooks disabled)");
+        return false;
+    }
     bool inBattle = (g_battleCtrl.load(std::memory_order_relaxed) != nullptr);
     if (inBattle)
     {
@@ -1841,6 +1936,11 @@ bool TriggerKillAllEnemies()
 
 bool TriggerWinBattle()
 {
+    if (!g_trainerAllowed.load(std::memory_order_acquire))
+    {
+        Log("[battle_trainer] 'win_battle' rejected (trainer write hooks disabled)");
+        return false;
+    }
     bool inBattle = (g_battleCtrl.load(std::memory_order_relaxed) != nullptr);
     if (inBattle)
     {
@@ -1893,7 +1993,7 @@ std::string ToAdminJson()
 
 bool ApplyAdminJsonValue(const ak::json::Value &root)
 {
-    if (!root.IsObject())
+    if (!root.IsObject() || !g_trainerAllowed.load(std::memory_order_acquire))
         return false;
 
     std::lock_guard<std::mutex> lk(g_mu);
@@ -1949,6 +2049,12 @@ bool HandlePendingCommand(const std::string &id, const std::string &command,
         std::lock_guard<std::mutex> lk(g_mu);
         RecordCommandLocked(id, command, ts, true);
         return true;
+    }
+
+    if (!g_trainerAllowed.load(std::memory_order_acquire))
+    {
+        Log("[battle_trainer] rejecting command '%s' (trainer write hooks disabled)", command.c_str());
+        return false;
     }
 
     if (command == "kill_all_enemies")

@@ -1,8 +1,10 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { ArrowRight, Moon, RefreshCw, Search, Sun, Zap } from "lucide-react";
 import { api } from "../api/client";
 import { useApp } from "../store/appStore";
 import { NAV_GROUP_MAP, NAV_ITEMS } from "./navConfig";
+import { useOverlayDialog } from "./Primitives";
 
 interface PaletteEntry {
   id: string;
@@ -29,6 +31,11 @@ export const CommandPalette: React.FC = () => {
   const [query, setQuery] = useState("");
   const [selectedIdx, setSelectedIdx] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
+
+  const closePalette = useCallback(() => setPaletteOpen(false), [setPaletteOpen]);
+  useOverlayDialog(paletteOpen, dialogRef, closePalette, false);
 
   const entries = useMemo<PaletteEntry[]>(() => {
     const navEntries: PaletteEntry[] = NAV_ITEMS.map((item) => {
@@ -187,7 +194,23 @@ export const CommandPalette: React.FC = () => {
 
   if (!paletteOpen) return null;
 
-  return (
+  const isImeComposing = (e: React.KeyboardEvent) =>
+    Boolean(e.nativeEvent.isComposing || e.keyCode === 229);
+
+  const moveSelection = (delta: number, focusButton = false) => {
+    if (!filtered.length) return;
+    setSelectedIdx((prev) => {
+      const next = (prev + delta + filtered.length) % filtered.length;
+      if (focusButton) {
+        window.requestAnimationFrame(() => itemRefs.current[next]?.focus());
+      } else {
+        itemRefs.current[next]?.scrollIntoView({ block: "nearest" });
+      }
+      return next;
+    });
+  };
+
+  const content = (
     <div
       className="fixed inset-0 z-[65] flex items-start justify-center pt-[11vh] px-4 bg-[var(--bg-overlay)] backdrop-blur-[2px]"
       onMouseDown={(e) => {
@@ -195,22 +218,12 @@ export const CommandPalette: React.FC = () => {
       }}
     >
       <div
-        className="ak-panel ak-reticle w-full max-w-[580px] overflow-hidden shadow-2xl"
-        onKeyDown={(e) => {
-          if (e.key === "Escape") {
-            e.preventDefault();
-            setPaletteOpen(false);
-          } else if (e.key === "ArrowDown") {
-            e.preventDefault();
-            setSelectedIdx((i) => (filtered.length ? (i + 1) % filtered.length : 0));
-          } else if (e.key === "ArrowUp") {
-            e.preventDefault();
-            setSelectedIdx((i) => (filtered.length ? (i - 1 + filtered.length) % filtered.length : 0));
-          } else if (e.key === "Enter") {
-            e.preventDefault();
-            executeEntry(filtered[selectedIdx]);
-          }
-        }}
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-label="快捷指令面板"
+        tabIndex={-1}
+        className="ak-panel ak-reticle w-full max-w-[580px] overflow-hidden shadow-2xl outline-none"
       >
         <div className="flex items-center gap-2.5 px-3.5 h-11 border-b border-[var(--border-default)] bg-[var(--bg-elevated)]">
           <Search size={15} className="text-[var(--accent-cyan)] shrink-0" />
@@ -219,6 +232,19 @@ export const CommandPalette: React.FC = () => {
             type="text"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (isImeComposing(e)) return;
+              if (e.key === "ArrowDown") {
+                e.preventDefault();
+                moveSelection(1, false);
+              } else if (e.key === "ArrowUp") {
+                e.preventDefault();
+                moveSelection(-1, false);
+              } else if (e.key === "Enter") {
+                e.preventDefault();
+                executeEntry(filtered[selectedIdx]);
+              }
+            }}
             placeholder="跳转全部 16 个工作台，或执行快捷 GM 指令..."
             className="flex-1 bg-transparent border-none outline-none text-[13px] text-[var(--text-primary)] placeholder:text-[var(--text-dim)]"
           />
@@ -239,8 +265,22 @@ export const CommandPalette: React.FC = () => {
               return (
                 <button
                   key={entry.id}
+                  ref={(el) => {
+                    itemRefs.current[idx] = el;
+                  }}
                   type="button"
                   onMouseEnter={() => setSelectedIdx(idx)}
+                  onFocus={() => setSelectedIdx(idx)}
+                  onKeyDown={(e) => {
+                    if (isImeComposing(e)) return;
+                    if (e.key === "ArrowDown") {
+                      e.preventDefault();
+                      moveSelection(1, true);
+                    } else if (e.key === "ArrowUp") {
+                      e.preventDefault();
+                      moveSelection(-1, true);
+                    }
+                  }}
                   onClick={() => executeEntry(entry)}
                   className={`w-full flex items-center gap-3 px-2.5 py-2 text-left rounded-[2px] transition-colors cursor-pointer ${
                     active
@@ -293,4 +333,6 @@ export const CommandPalette: React.FC = () => {
       </div>
     </div>
   );
+
+  return typeof document !== "undefined" ? createPortal(content, document.body) : content;
 };

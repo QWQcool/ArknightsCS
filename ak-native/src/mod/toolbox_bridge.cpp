@@ -4,6 +4,7 @@
 #include <imgui.h>
 
 #include "mod_config.h"
+#include "mod_state.h"
 #include "core/config.h"
 #include "core/hotkey.h"
 #include "core/log.h"
@@ -48,10 +49,12 @@ void ToolboxBridge_OnGameThread()
     if (ArkTaskPending() > 0)
         ArkTaskPump();
 
-    ArkWatchApplyWrites();
+    const AkConfig *cfg = ak::mod::GetConfig();
+    if (!cfg || cfg->standalone_mode == 0)
+        ArkWatchApplyWrites();
 }
 
-void ToolboxBridge_DrawTab()
+void ToolboxBridge_DrawTab(bool readOnly)
 {
     if (!InterlockedCompareExchange(&g_toolboxReady, 0, 0))
     {
@@ -61,15 +64,27 @@ void ToolboxBridge_DrawTab()
         return;
     }
 
+    const AkConfig *cfg = ak::mod::GetConfig();
+    const bool isReadOnly = readOnly || (cfg && cfg->standalone_mode != 0);
+    if (isReadOnly)
+    {
+        ImGui::TextColored(ImVec4(0.45f, 0.85f, 0.55f, 1.0f),
+                           "官服独立安全模式：IL2CPP 工具箱为只读模式（已隐藏对象修改、方法调用、字段监视与热键写控件）。");
+        ImGui::Separator();
+    }
+
     if (ImGui::BeginTabBar("##ak_toolbox_tabs", ImGuiTabBarFlags_Reorderable))
     {
         if (ImGui::BeginTabItem("类浏览器")) { ArkPanelClassBrowser(); ImGui::EndTabItem(); }
-        if (ImGui::BeginTabItem("对象"))     { ArkPanelObjects();      ImGui::EndTabItem(); }
-        if (ImGui::BeginTabItem("调用"))     { ArkPanelInvoke();       ImGui::EndTabItem(); }
-        if (ImGui::BeginTabItem("字段监视")) { ArkPanelWatch();        ImGui::EndTabItem(); }
-        if (ImGui::BeginTabItem("热键"))     { ArkPanelHotkeys();      ImGui::EndTabItem(); }
+        if (!isReadOnly)
+        {
+            if (ImGui::BeginTabItem("对象"))     { ArkPanelObjects();      ImGui::EndTabItem(); }
+            if (ImGui::BeginTabItem("调用"))     { ArkPanelInvoke();       ImGui::EndTabItem(); }
+            if (ImGui::BeginTabItem("字段监视")) { ArkPanelWatch();        ImGui::EndTabItem(); }
+            if (ImGui::BeginTabItem("热键"))     { ArkPanelHotkeys();      ImGui::EndTabItem(); }
+        }
         if (ImGui::BeginTabItem("Dumper"))   { ArkPanelDumper();       ImGui::EndTabItem(); }
-        if (ImGui::BeginTabItem("工具配置"))
+        if (!isReadOnly && ImGui::BeginTabItem("工具配置"))
         {
             ImGui::TextDisabled("ArkCfgRegister() 配置项 —— 自动持久化到 %ls", MOD_TOOLS_INI);
             ImGui::Separator();

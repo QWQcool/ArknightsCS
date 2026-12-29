@@ -276,8 +276,20 @@ void WorkerLoop()
             }
         }
 
-        if (!staleAfterRecv && req.cb && g_running.load(std::memory_order_acquire))
-            req.cb(resp);
+        if (req.cb && g_running.load(std::memory_order_acquire))
+        {
+            if (staleAfterRecv)
+            {
+                HttpResponse fail;
+                fail.ok = false;
+                fail.error = "cancelled: admin URL changed";
+                req.cb(fail);
+            }
+            else
+            {
+                req.cb(resp);
+            }
+        }
     }
 }
 

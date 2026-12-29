@@ -15,6 +15,7 @@ import {
   Zap,
 } from "lucide-react";
 import { api, qp } from "../api/client";
+import { toDisplayFloorNum } from "../api/directorApi";
 import {
   Badge,
   Button,
@@ -415,7 +416,7 @@ export default function OverviewView() {
               <span>{rlv2?.troop_chars?.length ?? 0}</span>
             </span>
           }
-          meta={`层数 Z${rlv2?.zone ?? 0} · 编队上限 ${rlv2?.capacity ?? 0} · 指挥 Lv.${rlv2?.level ?? 1}`}
+          meta={`层数 Z${toDisplayFloorNum(rlv2?.zone) ?? 0} · 编队上限 ${rlv2?.capacity ?? 0} · 指挥 Lv.${rlv2?.level ?? 1}`}
           accent="emerald"
           onClick={() => setActiveView("relics")}
         />

@@ -53,6 +53,7 @@ def isolated_s5(tmp_path, monkeypatch):
     monkeypatch.setattr(sl_mod, "STUDIO_LEVELS_DIR", levels_dir)
     monkeypatch.setattr(sl_mod, "LEVEL_RUNTIME_PATH", level_runtime_path)
     monkeypatch.setattr(sl_mod, "SIMULATOR_CONFIG_PATH", sim_config_path)
+    monkeypatch.setattr(sl_mod, "SIMULATOR_EXPORT_ROOT", tmp_path)
     monkeypatch.setattr(ms_mod, "OPERATOR_MODS_PATH", mods_path)
     monkeypatch.setattr(sb_mod, "OPERATOR_MODS_PATH", mods_path)
 

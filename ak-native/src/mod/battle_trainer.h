@@ -45,18 +45,18 @@ struct TrainerState {
     bool    god_mode            = false;
     float   damage_mult         = 1.0f;
     float   speed_mult          = 1.0f;
-    bool    pause_deploy        = true;
+    bool    pause_deploy        = false;
     bool    global_range        = false;
     bool    anti_air            = false;
     bool    true_aoe            = false;
     bool    no_ban_card         = false;
     bool    allow_dup_char      = false;
     bool    auto_skill          = false;
-    bool    vision              = true;
+    bool    vision              = false;
 
     // ---- Local runtime status ----
-    bool        enabled           = true;
-    bool        enable_hotkeys    = true;
+    bool        enabled           = false;
+    bool        enable_hotkeys    = false;
     bool        synced            = false;
     bool        il2cpp_ready      = false;
     bool        hooks_installed   = false;
@@ -89,6 +89,7 @@ void         RegisterUserCommandHook(UserCommandCallback cb);
 bool         HasUserHooks();
 
 TrainerState GetState();
+bool         IsTrainerAllowed();
 void         UpdateControls(const TrainerState &desired);
 void         ResetLocalDefaults();
 bool         TriggerKillAllEnemies();

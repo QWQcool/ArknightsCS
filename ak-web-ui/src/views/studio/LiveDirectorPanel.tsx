@@ -36,6 +36,7 @@ import {
   saveDirectorArchive,
   searchDirectorStages,
   searchRelicsCatalog,
+  searchTicketsCatalog,
   spliceDirectorNode,
   updateDirectorEnding,
   updateDirectorSeed,
@@ -46,6 +47,7 @@ import {
   type LevelPickerItem,
   type RelicCatalogOption,
   type StoryPickerItem,
+  type TicketCatalogOption,
 } from "../../api/directorApi";
 import {
   Badge,
@@ -73,20 +75,21 @@ import {
 } from "./mapTypes";
 
 /* ==========================================================================
-   Shared Ticket Quick-Pick Presets
+   Theme-Specific Ticket Catalog Cache & Legacy Token Guard (T4-P2-1)
    ========================================================================== */
 
-const TICKET_QUICK_CHIPS: ReadonlyArray<{ id: string; label: string }> = [
-  { id: "ALL", label: "全职招募券" },
-  { id: "WARRIOR", label: "近卫券" },
-  { id: "SNIPER", label: "狙击券" },
-  { id: "CASTER", label: "术师券" },
-  { id: "MEDIC", label: "医疗券" },
-  { id: "TANK", label: "重装券" },
-  { id: "PIONEER", label: "先锋券" },
-  { id: "SUPPORT", label: "辅助券" },
-  { id: "SPECIAL", label: "特种券" },
-];
+const TICKET_CATALOG_CACHE = new Map<string, TicketCatalogOption[]>();
+const INVALID_LEGACY_TICKET_TOKENS = new Set([
+  "ALL",
+  "WARRIOR",
+  "SNIPER",
+  "CASTER",
+  "MEDIC",
+  "TANK",
+  "PIONEER",
+  "SUPPORT",
+  "SPECIAL",
+]);
 
 /* ==========================================================================
    Reusable NodeExtendedConfigEditor (Shared by Live Director & Pack Editor)
@@ -114,7 +117,13 @@ export const NodeExtendedConfigEditor: React.FC<NodeExtendedConfigEditorProps> =
   const [relicOptions, setRelicOptions] = useState<RelicCatalogOption[]>([]);
   const [relicLoading, setRelicLoading] = useState<boolean>(false);
   const [relicManual, setRelicManual] = useState<string>("");
+  const [ticketCatalog, setTicketCatalog] = useState<TicketCatalogOption[]>(() =>
+    TICKET_CATALOG_CACHE.get(theme || "rogue_5") || [],
+  );
+  const [ticketLoading, setTicketLoading] = useState<boolean>(false);
   const [ticketManual, setTicketManual] = useState<string>("");
+  const [ticketError, setTicketError] = useState<string>("");
+  const [scrapManual, setScrapManual] = useState<string>("");
 
   const rewards: NodeCustomRewards = node.custom_rewards || {};
   const rewardsActive = hasCustomRewards(node.custom_rewards);
@@ -125,6 +134,45 @@ export const NodeExtendedConfigEditor: React.FC<NodeExtendedConfigEditorProps> =
     }
   }, [node.id]);
 
+  useEffect(() => {
+    const targetTheme = theme || "rogue_5";
+    const cached = TICKET_CATALOG_CACHE.get(targetTheme);
+    if (cached) {
+      setTicketCatalog(cached);
+      return;
+    }
+    let cancelled = false;
+    setTicketLoading(true);
+    void searchTicketsCatalog(targetTheme, "", 100)
+      .then((items) => {
+        if (cancelled) return;
+        const recruitFirst = [
+          ...items.filter((it) => it.type === "RECRUIT_TICKET"),
+          ...items.filter((it) => it.type !== "RECRUIT_TICKET"),
+        ];
+        if (recruitFirst.length > 0) {
+          TICKET_CATALOG_CACHE.set(targetTheme, recruitFirst);
+        }
+        setTicketCatalog(recruitFirst);
+      })
+      .finally(() => {
+        if (!cancelled) setTicketLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [theme]);
+
+  const recruitTicketChips = useMemo(() => {
+    const onlyRecruit = ticketCatalog.filter((it) => it.type === "RECRUIT_TICKET");
+    return (onlyRecruit.length > 0 ? onlyRecruit : ticketCatalog).slice(0, 16);
+  }, [ticketCatalog]);
+
+  const ticketCatalogMap = useMemo(
+    () => new Map(ticketCatalog.map((it) => [it.id, it])),
+    [ticketCatalog],
+  );
+
   const patchRewards = (patch: Partial<NodeCustomRewards>) => {
     const merged: NodeCustomRewards = {
       gold: rewards.gold ?? 0,
@@ -133,6 +181,7 @@ export const NodeExtendedConfigEditor: React.FC<NodeExtendedConfigEditorProps> =
       shield: rewards.shield ?? 0,
       relics: [...(rewards.relics || [])],
       tickets: [...(rewards.tickets || [])],
+      scrap: [...(rewards.scrap || [])],
       replace_default_rewards: Boolean(rewards.replace_default_rewards),
       ...patch,
     };
@@ -156,13 +205,13 @@ export const NodeExtendedConfigEditor: React.FC<NodeExtendedConfigEditorProps> =
       .map((s) => s.trim())
       .filter(Boolean);
     if (!tokens.length) return;
-    const next = [...new Set([...(rewards.relics || []), ...tokens])];
+    const next = [...(rewards.relics || []), ...tokens].slice(0, 20);
     patchRewards({ relics: next });
     setRelicManual("");
   };
 
-  const removeRelicId = (id: string) => {
-    patchRewards({ relics: (rewards.relics || []).filter((r) => r !== id) });
+  const removeRelicAt = (index: number) => {
+    patchRewards({ relics: (rewards.relics || []).filter((_, i) => i !== index) });
   };
 
   const addTicketIds = (raw: string) => {
@@ -171,13 +220,50 @@ export const NodeExtendedConfigEditor: React.FC<NodeExtendedConfigEditorProps> =
       .map((s) => s.trim())
       .filter(Boolean);
     if (!tokens.length) return;
-    const next = [...new Set([...(rewards.tickets || []), ...tokens])];
+    const badTokens: string[] = [];
+    const accepted: string[] = [];
+    for (const tk of tokens) {
+      if (INVALID_LEGACY_TICKET_TOKENS.has(tk.toUpperCase())) {
+        badTokens.push(tk);
+        continue;
+      }
+      if (ticketCatalog.length > 0 && !ticketCatalogMap.has(tk)) {
+        badTokens.push(tk);
+        continue;
+      }
+      accepted.push(tk);
+    }
+    if (badTokens.length > 0) {
+      setTicketError(
+        `无效招募券 ID（须为当前主题真实 RECRUIT_TICKET ID，不可填职业名）: ${badTokens.join(", ")}`,
+      );
+    } else {
+      setTicketError("");
+    }
+    if (!accepted.length) return;
+    const next = [...(rewards.tickets || []), ...accepted].slice(0, 10);
     patchRewards({ tickets: next });
     setTicketManual("");
   };
 
-  const removeTicketId = (id: string) => {
-    patchRewards({ tickets: (rewards.tickets || []).filter((t) => t !== id) });
+  const removeTicketAt = (index: number) => {
+    setTicketError("");
+    patchRewards({ tickets: (rewards.tickets || []).filter((_, i) => i !== index) });
+  };
+
+  const addScrapIds = (raw: string) => {
+    const tokens = raw
+      .split(/[,，\s]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (!tokens.length) return;
+    const next = [...(rewards.scrap || []), ...tokens].slice(0, 10);
+    patchRewards({ scrap: next });
+    setScrapManual("");
+  };
+
+  const removeScrapAt = (index: number) => {
+    patchRewards({ scrap: (rewards.scrap || []).filter((_, i) => i !== index) });
   };
 
   const endingInList = !node.ending_id || endings.some((e) => e.id === node.ending_id);
@@ -268,35 +354,32 @@ export const NodeExtendedConfigEditor: React.FC<NodeExtendedConfigEditorProps> =
                   onChange={(e) => patchRewards({ gold: Math.max(0, Math.round(safeNum(e.target.value, 0))) })}
                 />
               </Field>
-              <Field label="希望" hint="HOPE">
+              <Field label="希望" hint="HOPE (可为负)">
                 <Input
                   type="number"
                   compact
                   mono
-                  min={0}
                   value={rewards.hope ?? 0}
-                  onChange={(e) => patchRewards({ hope: Math.max(0, Math.round(safeNum(e.target.value, 0))) })}
+                  onChange={(e) => patchRewards({ hope: Math.round(safeNum(e.target.value, 0)) })}
                 />
               </Field>
-              <Field label="目标生命" hint="HP">
+              <Field label="目标生命" hint="HP (可为负)">
                 <Input
                   type="number"
                   compact
                   mono
-                  min={0}
                   value={rewards.hp ?? 0}
-                  onChange={(e) => patchRewards({ hp: Math.max(0, Math.round(safeNum(e.target.value, 0))) })}
+                  onChange={(e) => patchRewards({ hp: Math.round(safeNum(e.target.value, 0)) })}
                 />
               </Field>
-              <Field label="护盾" hint="SHIELD">
+              <Field label="护盾" hint="SHIELD (可为负)">
                 <Input
                   type="number"
                   compact
                   mono
-                  min={0}
                   value={rewards.shield ?? 0}
                   onChange={(e) =>
-                    patchRewards({ shield: Math.max(0, Math.round(safeNum(e.target.value, 0))) })
+                    patchRewards({ shield: Math.round(safeNum(e.target.value, 0)) })
                   }
                 />
               </Field>
@@ -315,15 +398,15 @@ export const NodeExtendedConfigEditor: React.FC<NodeExtendedConfigEditorProps> =
 
               {(rewards.relics || []).length > 0 && (
                 <div className="flex items-center gap-1 flex-wrap">
-                  {(rewards.relics || []).map((rid) => (
+                  {(rewards.relics || []).map((rid, idx) => (
                     <span
-                      key={rid}
+                      key={`${rid}-${idx}`}
                       className="ak-mono inline-flex items-center gap-1 pl-1.5 pr-1 py-0.5 text-[10.5px] bg-[var(--accent-amber-soft)] border border-[var(--accent-amber-border)] text-[var(--text-primary)] rounded-[2px]"
                     >
                       <span className="truncate max-w-[140px]">{rid}</span>
                       <button
                         type="button"
-                        onClick={() => removeRelicId(rid)}
+                        onClick={() => removeRelicAt(idx)}
                         className="text-[var(--text-muted)] hover:text-[var(--accent-crimson)] cursor-pointer"
                         aria-label={`移除藏品 ${rid}`}
                       >
@@ -358,19 +441,19 @@ export const NodeExtendedConfigEditor: React.FC<NodeExtendedConfigEditorProps> =
               {relicOptions.length > 0 && (
                 <div className="max-h-[96px] overflow-y-auto ak-scroll border border-[var(--border-default)] bg-[var(--bg-panel)] rounded-[2px] divide-y divide-[var(--border-subtle)]">
                   {relicOptions.map((item) => {
-                    const added = (rewards.relics || []).includes(item.id);
+                    const count = (rewards.relics || []).filter((r) => r === item.id).length;
                     return (
                       <button
                         key={item.id}
                         type="button"
-                        onClick={() => (added ? removeRelicId(item.id) : addRelicIds(item.id))}
+                        onClick={() => addRelicIds(item.id)}
                         className="w-full px-2 py-1 text-left flex items-center justify-between gap-2 hover:bg-[var(--bg-hover)] transition-colors cursor-pointer"
                       >
                         <span className="text-[11px] text-[var(--text-primary)] truncate">
                           {item.name}
                         </span>
                         <span className="ak-mono text-[9.5px] text-[var(--text-dim)] shrink-0">
-                          {added ? "已选 ✓" : item.id}
+                          {count > 0 ? `+1 (已选 ×${count})` : item.id}
                         </span>
                       </button>
                     );
@@ -395,56 +478,90 @@ export const NodeExtendedConfigEditor: React.FC<NodeExtendedConfigEditorProps> =
               </div>
             </div>
 
-            {/* Recruit Tickets Picker */}
+            {/* Recruit Tickets Picker (Theme-Specific RECRUIT_TICKET Catalog) */}
             <div className="flex flex-col gap-1.5">
               <div className="flex items-center justify-between">
                 <span className="text-[11px] font-medium text-[var(--text-secondary)]">
-                  招募券奖励 (tickets)
+                  招募券奖励 (tickets · {theme || "rogue_5"})
                 </span>
                 <span className="ak-mono text-[10px] text-[var(--text-dim)]">
-                  {(rewards.tickets || []).length} 张
+                  {(rewards.tickets || []).length} / 10 张
                 </span>
               </div>
 
-              <div className="flex items-center gap-1 flex-wrap">
-                {TICKET_QUICK_CHIPS.map((tk) => {
-                  const active = (rewards.tickets || []).includes(tk.id);
-                  return (
-                    <button
-                      key={tk.id}
-                      type="button"
-                      onClick={() => (active ? removeTicketId(tk.id) : addTicketIds(tk.id))}
-                      className={`px-1.5 py-0.5 text-[10px] rounded-[2px] border transition-colors cursor-pointer ${
-                        active
-                          ? "bg-[var(--active-bg)] text-[var(--active-text)] border-[var(--active-bar)] font-semibold"
-                          : "bg-[var(--bg-panel)] text-[var(--text-muted)] border-[var(--border-default)] hover:text-[var(--text-primary)]"
-                      }`}
-                    >
-                      {tk.label}
-                    </button>
-                  );
-                })}
-              </div>
-
-              {(rewards.tickets || []).some((t) => !TICKET_QUICK_CHIPS.some((c) => c.id === t)) && (
+              {(rewards.tickets || []).length > 0 && (
                 <div className="flex items-center gap-1 flex-wrap">
-                  {(rewards.tickets || [])
-                    .filter((t) => !TICKET_QUICK_CHIPS.some((c) => c.id === t))
-                    .map((tid) => (
+                  {(rewards.tickets || []).map((tid, idx) => {
+                    const meta = ticketCatalogMap.get(tid);
+                    const isInvalid =
+                      INVALID_LEGACY_TICKET_TOKENS.has(tid.toUpperCase()) ||
+                      (ticketCatalog.length > 0 && !meta);
+                    return (
                       <span
-                        key={tid}
-                        className="ak-mono inline-flex items-center gap-1 pl-1.5 pr-1 py-0.5 text-[10.5px] bg-[var(--accent-cyan-soft)] border border-[var(--accent-cyan-border)] text-[var(--text-primary)] rounded-[2px]"
+                        key={`${tid}-${idx}`}
+                        title={
+                          isInvalid
+                            ? "警告：此 ID 不在当前主题招募券目录中，可能导致战利品无法领取"
+                            : meta?.id || tid
+                        }
+                        className={`ak-mono inline-flex items-center gap-1 pl-1.5 pr-1 py-0.5 text-[10.5px] rounded-[2px] border ${
+                          isInvalid
+                            ? "bg-[var(--accent-crimson-soft)] border-[var(--accent-crimson-border)] text-[var(--accent-crimson)]"
+                            : "bg-[var(--accent-cyan-soft)] border-[var(--accent-cyan-border)] text-[var(--text-primary)]"
+                        }`}
                       >
-                        {tid}
+                        <span className="truncate max-w-[150px]">
+                          {meta ? `${meta.name} (${meta.id})` : tid}
+                        </span>
                         <button
                           type="button"
-                          onClick={() => removeTicketId(tid)}
+                          onClick={() => removeTicketAt(idx)}
                           className="text-[var(--text-muted)] hover:text-[var(--accent-crimson)] cursor-pointer"
+                          aria-label={`移除招募券 ${tid}`}
                         >
                           <X size={10} />
                         </button>
                       </span>
-                    ))}
+                    );
+                  })}
+                </div>
+              )}
+
+              {ticketLoading ? (
+                <div className="text-[10.5px] text-[var(--text-dim)] ak-mono">
+                  正在加载 {theme || "rogue_5"} 招募券目录...
+                </div>
+              ) : recruitTicketChips.length > 0 ? (
+                <div className="flex items-center gap-1 flex-wrap">
+                  {recruitTicketChips.map((tk) => {
+                    const count = (rewards.tickets || []).filter((t) => t === tk.id).length;
+                    return (
+                      <button
+                        key={tk.id}
+                        type="button"
+                        title={`${tk.name} (${tk.id})`}
+                        onClick={() => addTicketIds(tk.id)}
+                        className={`px-1.5 py-0.5 text-[10px] rounded-[2px] border transition-colors cursor-pointer ${
+                          count > 0
+                            ? "bg-[var(--active-bg)] text-[var(--active-text)] border-[var(--active-bar)] font-semibold"
+                            : "bg-[var(--bg-panel)] text-[var(--text-muted)] border-[var(--border-default)] hover:text-[var(--text-primary)]"
+                        }`}
+                      >
+                        {tk.name}
+                        {count > 0 ? ` ×${count}` : ""}
+                      </button>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div className="text-[10.5px] text-[var(--text-dim)]">
+                  未获取到主题招募券目录，请手动输入主题真实招募券 ID
+                </div>
+              )}
+
+              {ticketError && (
+                <div className="text-[10.5px] text-[var(--accent-crimson)] leading-snug">
+                  {ticketError}
                 </div>
               )}
 
@@ -453,13 +570,63 @@ export const NodeExtendedConfigEditor: React.FC<NodeExtendedConfigEditorProps> =
                   compact
                   mono
                   value={ticketManual}
-                  onChange={(e) => setTicketManual(e.target.value)}
+                  onChange={(e) => {
+                    setTicketManual(e.target.value);
+                    if (ticketError) setTicketError("");
+                  }}
                   onKeyDown={(e) => {
                     if (e.key === "Enter") addTicketIds(ticketManual);
                   }}
-                  placeholder="自定义招募券 ID (逗号分隔)"
+                  placeholder="输入真实 RECRUIT_TICKET ID (逗号分隔)"
                 />
                 <Button variant="ghost" size="xs" onClick={() => addTicketIds(ticketManual)}>
+                  <Plus size={11} />
+                </Button>
+              </div>
+            </div>
+
+            {/* Scrap / Special Drop Items (Lossless T4-P1-5) */}
+            <div className="flex flex-col gap-1.5">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-medium text-[var(--text-secondary)]">
+                  特殊道具 / 碎片奖励 (scrap)
+                </span>
+                <span className="ak-mono text-[10px] text-[var(--text-dim)]">
+                  {(rewards.scrap || []).length} / 10 项
+                </span>
+              </div>
+              {(rewards.scrap || []).length > 0 && (
+                <div className="flex items-center gap-1 flex-wrap">
+                  {(rewards.scrap || []).map((sid, idx) => (
+                    <span
+                      key={`${sid}-${idx}`}
+                      className="ak-mono inline-flex items-center gap-1 pl-1.5 pr-1 py-0.5 text-[10.5px] bg-[var(--bg-elevated)] border border-[var(--border-strong)] text-[var(--text-primary)] rounded-[2px]"
+                    >
+                      <span className="truncate max-w-[150px]">{sid}</span>
+                      <button
+                        type="button"
+                        onClick={() => removeScrapAt(idx)}
+                        className="text-[var(--text-muted)] hover:text-[var(--accent-crimson)] cursor-pointer"
+                        aria-label={`移除道具 ${sid}`}
+                      >
+                        <X size={10} />
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              )}
+              <div className="flex gap-1">
+                <Input
+                  compact
+                  mono
+                  value={scrapManual}
+                  onChange={(e) => setScrapManual(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") addScrapIds(scrapManual);
+                  }}
+                  placeholder="可选：scrap 道具 ID，逗号分隔"
+                />
+                <Button variant="ghost" size="xs" onClick={() => addScrapIds(scrapManual)}>
                   <Plus size={11} />
                 </Button>
               </div>

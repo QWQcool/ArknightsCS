@@ -144,7 +144,7 @@ def test_slots_lifecycle_presets_activate_backup_and_delete(isolated_env):
     assert act1["ok"] is True
     assert act1["activated_slot_id"] == starter_slot["slot_id"]
     assert act1["backup_id"]
-    assert (backups_root / pid / f"{act1['backup_id']}.json").is_file()
+    assert (si_mod._backup_dir(pid) / f"{act1['backup_id']}.json").is_file()
 
     # Check raw delta.json preserves deleted keys and loaded PlayerData reflects shrunk box
     delta_path = Path(MULTI_USER_SAV_DIRPATH) / pid / "delta.json"
@@ -187,7 +187,7 @@ def test_slots_lifecycle_presets_activate_backup_and_delete(isolated_env):
 
     # Verify rollback backup captured SnapshotDoc in pending_delta
     bak_data = json.loads(
-        (backups_root / pid / f"{act1['backup_id']}.json").read_text(encoding="utf-8")
+        (si_mod._backup_dir(pid) / f"{act1['backup_id']}.json").read_text(encoding="utf-8")
     )
     assert bak_data["pending_delta"]["modified"]["status"]["nickName"] == "SnapshotDoc"
 

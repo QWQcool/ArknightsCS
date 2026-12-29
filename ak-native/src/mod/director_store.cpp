@@ -7,6 +7,8 @@
 #include "core/log.h"
 
 #include <atomic>
+#include <cctype>
+#include <memory>
 #include <mutex>
 #include <utility>
 
@@ -19,14 +21,34 @@ std::atomic<bool> g_active{false};
 std::atomic<int>  g_inFlight{0};
 LiveRunSnapshot   g_snap;
 
-struct ScopedInFlightDecrement {
-    ~ScopedInFlightDecrement()
-    {
+// T5-P1-2: RAII shared_ptr token ensures g_inFlight is decremented even if a queued
+// async callback is cancelled, dropped during shutdown, or exits early.
+std::shared_ptr<void> AcquireInFlightToken()
+{
+    g_inFlight.fetch_add(1, std::memory_order_acq_rel);
+    return std::shared_ptr<void>(nullptr, [](void *) {
         int prev = g_inFlight.fetch_sub(1, std::memory_order_acq_rel);
         if (prev <= 0)
             g_inFlight.store(0, std::memory_order_release);
-    }
-};
+    });
+}
+
+bool IsRequestContextCurrent(uint64_t reqGen, const std::string &reqAdminUrl)
+{
+    return ak::gm_store::GetPlayerGeneration() == reqGen &&
+           ak::admin_client::GetAdminUrl() == reqAdminUrl;
+}
+
+std::string TrimStr(const std::string &s)
+{
+    size_t b = 0;
+    while (b < s.size() && std::isspace((unsigned char)s[b]))
+        ++b;
+    size_t e = s.size();
+    while (e > b && std::isspace((unsigned char)s[e - 1]))
+        --e;
+    return s.substr(b, e - b);
+}
 
 std::string ResolvePlayerId(const std::string &player)
 {
@@ -62,9 +84,10 @@ void SetStatus(bool ok, const std::string &msg)
     g_snap.last_status_msg = msg;
 }
 
-void ParseLiveResponseLocked(const ak::json::Value &v, const std::string &fallbackPlayer)
+void ParseLiveResponseLocked(const ak::json::Value &v, const std::string &fallbackPlayer, uint64_t playerGen)
 {
     g_snap.fetched       = true;
+    g_snap.player_gen    = playerGen;
     g_snap.active        = v.GetBool("active", false);
     g_snap.player_id     = v.GetString("player_id", fallbackPlayer);
     g_snap.theme         = v.GetString("theme", "");
@@ -166,15 +189,16 @@ void RefreshLiveInternal(const std::string &player, bool announceOnSuccess)
     if (!g_active.load(std::memory_order_acquire))
         return;
 
-    const std::string pid = ResolvePlayerId(player);
+    const std::string pid         = ResolvePlayerId(player);
+    const uint64_t    reqGen      = ak::gm_store::GetPlayerGeneration();
+    const std::string reqAdminUrl = ak::admin_client::GetAdminUrl();
     std::string path = "/api/admin/studio/director/live";
     if (!pid.empty())
         path += "?player_id=" + ak::admin_client::UrlEncode(pid);
 
-    g_inFlight.fetch_add(1, std::memory_order_acq_rel);
-    ak::admin_client::GetAsync(path, [pid, announceOnSuccess](const ak::admin_client::HttpResponse &r) {
-        ScopedInFlightDecrement dec;
-        if (!g_active.load(std::memory_order_acquire))
+    auto inFlight = AcquireInFlightToken();
+    ak::admin_client::GetAsync(path, [pid, reqGen, reqAdminUrl, announceOnSuccess, inFlight](const ak::admin_client::HttpResponse &r) {
+        if (!g_active.load(std::memory_order_acquire) || !IsRequestContextCurrent(reqGen, reqAdminUrl))
             return;
 
         if (!r.ok)
@@ -195,7 +219,9 @@ void RefreshLiveInternal(const std::string &player, bool announceOnSuccess)
 
         {
             std::lock_guard<std::mutex> lk(g_mu);
-            ParseLiveResponseLocked(root, pid);
+            if (!IsRequestContextCurrent(reqGen, reqAdminUrl))
+                return;
+            ParseLiveResponseLocked(root, pid, reqGen);
             if (announceOnSuccess || !g_snap.last_status_ok)
             {
                 g_snap.last_status_ok  = true;
@@ -246,10 +272,25 @@ void Shutdown()
 
 LiveRunSnapshot GetSnapshot()
 {
+    const uint64_t curGen = ak::gm_store::GetPlayerGeneration();
     std::lock_guard<std::mutex> lk(g_mu);
+    if (g_snap.fetched && g_snap.player_gen != curGen)
+    {
+        LiveRunSnapshot empty;
+        empty.player_gen = curGen;
+        empty.loading = (g_inFlight.load(std::memory_order_acquire) > 0);
+        return empty;
+    }
     LiveRunSnapshot copy = g_snap;
     copy.loading = (g_inFlight.load(std::memory_order_acquire) > 0);
     return copy;
+}
+
+void ResetForPlayerSwitch()
+{
+    std::lock_guard<std::mutex> lk(g_mu);
+    g_snap = LiveRunSnapshot{};
+    g_snap.player_gen = ak::gm_store::GetPlayerGeneration();
 }
 
 void ClearStatus()
@@ -270,18 +311,19 @@ void ApplyZonePreset(const std::string &player, int targetZoneIdx, const std::st
     if (!g_active.load(std::memory_order_acquire))
         return;
 
-    const std::string pid = ResolvePlayerId(player);
+    const std::string pid         = ResolvePlayerId(player);
+    const uint64_t    reqGen      = ak::gm_store::GetPlayerGeneration();
+    const std::string reqAdminUrl = ak::admin_client::GetAdminUrl();
     ak::json::Value body = MakePlayerBody(pid);
     body["target_zone_idx"]   = targetZoneIdx;
     body["preset_id"]         = presetId;
     body["clear_run_on_boss"] = clearOnBoss;
     body["ending_id"]         = endingId;
 
-    g_inFlight.fetch_add(1, std::memory_order_acq_rel);
+    auto inFlight = AcquireInFlightToken();
     ak::admin_client::PostJsonAsync("/api/admin/studio/director/zone", ak::json::Dump(body),
-        [pid, targetZoneIdx, presetId](const ak::admin_client::HttpResponse &r) {
-            ScopedInFlightDecrement dec;
-            if (!g_active.load(std::memory_order_acquire))
+        [pid, reqGen, reqAdminUrl, targetZoneIdx, presetId, inFlight](const ak::admin_client::HttpResponse &r) {
+            if (!g_active.load(std::memory_order_acquire) || !IsRequestContextCurrent(reqGen, reqAdminUrl))
                 return;
 
             if (!r.ok)
@@ -315,26 +357,31 @@ void SpliceShortcut(const std::string &player, int zoneIdx, const std::string &t
     if (!g_active.load(std::memory_order_acquire))
         return;
 
-    const std::string pid = ResolvePlayerId(player);
+    const std::string pid         = ResolvePlayerId(player);
+    const uint64_t    reqGen      = ak::gm_store::GetPlayerGeneration();
+    const std::string reqAdminUrl = ak::admin_client::GetAdminUrl();
     ak::json::Value body = MakePlayerBody(pid);
     body["zone_idx"] = zoneIdx;
     body["template"] = tmpl;
 
-    ak::json::Value rewards = ak::json::Value::MakeObject();
-    rewards["gold"] = bonusGold;
-    rewards["hope"] = bonusHope;
-
     ak::json::Value node = ak::json::Value::MakeObject();
     node["clear_run_on_win"] = clearOnWin;
-    node["ending_id"]        = endingId;
-    node["custom_rewards"]   = std::move(rewards);
-    body["node"]             = std::move(node);
+    if (!endingId.empty())
+        node["ending_id"] = endingId;
+    // T5-P1-4: Omit custom_rewards when both bonusGold and bonusHope are 0 so backend keeps template defaults.
+    if (bonusGold != 0 || bonusHope != 0)
+    {
+        ak::json::Value rewards = ak::json::Value::MakeObject();
+        rewards["gold"] = bonusGold;
+        rewards["hope"] = bonusHope;
+        node["custom_rewards"] = std::move(rewards);
+    }
+    body["node"] = std::move(node);
 
-    g_inFlight.fetch_add(1, std::memory_order_acq_rel);
+    auto inFlight = AcquireInFlightToken();
     ak::admin_client::PostJsonAsync("/api/admin/studio/director/splice", ak::json::Dump(body),
-        [pid, zoneIdx, tmpl](const ak::admin_client::HttpResponse &r) {
-            ScopedInFlightDecrement dec;
-            if (!g_active.load(std::memory_order_acquire))
+        [pid, reqGen, reqAdminUrl, zoneIdx, tmpl, inFlight](const ak::admin_client::HttpResponse &r) {
+            if (!g_active.load(std::memory_order_acquire) || !IsRequestContextCurrent(reqGen, reqAdminUrl))
                 return;
 
             if (!r.ok)
@@ -367,16 +414,17 @@ void SwitchEnding(const std::string &player, const std::string &endingId, bool t
     if (!g_active.load(std::memory_order_acquire))
         return;
 
-    const std::string pid = ResolvePlayerId(player);
+    const std::string pid         = ResolvePlayerId(player);
+    const uint64_t    reqGen      = ak::gm_store::GetPlayerGeneration();
+    const std::string reqAdminUrl = ak::admin_client::GetAdminUrl();
     ak::json::Value body = MakePlayerBody(pid);
     body["ending_id"]              = endingId;
     body["trigger_victory_settle"] = triggerVictorySettle;
 
-    g_inFlight.fetch_add(1, std::memory_order_acq_rel);
+    auto inFlight = AcquireInFlightToken();
     ak::admin_client::PostJsonAsync("/api/admin/studio/director/ending", ak::json::Dump(body),
-        [pid, endingId, triggerVictorySettle](const ak::admin_client::HttpResponse &r) {
-            ScopedInFlightDecrement dec;
-            if (!g_active.load(std::memory_order_acquire))
+        [pid, reqGen, reqAdminUrl, endingId, triggerVictorySettle, inFlight](const ak::admin_client::HttpResponse &r) {
+            if (!g_active.load(std::memory_order_acquire) || !IsRequestContextCurrent(reqGen, reqAdminUrl))
                 return;
 
             if (!r.ok)
@@ -410,15 +458,16 @@ void SaveArchive(const std::string &player, const std::string &title)
     if (!g_active.load(std::memory_order_acquire))
         return;
 
-    const std::string pid = ResolvePlayerId(player);
+    const std::string pid         = ResolvePlayerId(player);
+    const uint64_t    reqGen      = ak::gm_store::GetPlayerGeneration();
+    const std::string reqAdminUrl = ak::admin_client::GetAdminUrl();
     ak::json::Value body = MakePlayerBody(pid);
     body["title"] = title;
 
-    g_inFlight.fetch_add(1, std::memory_order_acq_rel);
+    auto inFlight = AcquireInFlightToken();
     ak::admin_client::PostJsonAsync("/api/admin/studio/director/archives", ak::json::Dump(body),
-        [pid, title](const ak::admin_client::HttpResponse &r) {
-            ScopedInFlightDecrement dec;
-            if (!g_active.load(std::memory_order_acquire))
+        [pid, reqGen, reqAdminUrl, title, inFlight](const ak::admin_client::HttpResponse &r) {
+            if (!g_active.load(std::memory_order_acquire) || !IsRequestContextCurrent(reqGen, reqAdminUrl))
                 return;
 
             if (!r.ok)
@@ -449,16 +498,21 @@ void SetSeed(const std::string &player, const std::string &seed, bool applyToRul
     if (!g_active.load(std::memory_order_acquire))
         return;
 
-    const std::string pid = ResolvePlayerId(player);
-    ak::json::Value body = MakePlayerBody(pid);
-    body["seed"]           = seed;
-    body["apply_to_rules"] = applyToRules;
+    const std::string pid         = ResolvePlayerId(player);
+    const uint64_t    reqGen      = ak::gm_store::GetPlayerGeneration();
+    const std::string reqAdminUrl = ak::admin_client::GetAdminUrl();
+    const std::string cleanSeed   = TrimStr(seed);
 
-    g_inFlight.fetch_add(1, std::memory_order_acq_rel);
+    ak::json::Value body = MakePlayerBody(pid);
+    body["seed"]           = cleanSeed;
+    body["apply_to_rules"] = applyToRules;
+    if (cleanSeed.empty())
+        body["clear"] = true;
+
+    auto inFlight = AcquireInFlightToken();
     ak::admin_client::PostJsonAsync("/api/admin/studio/director/seed", ak::json::Dump(body),
-        [pid, seed, applyToRules](const ak::admin_client::HttpResponse &r) {
-            ScopedInFlightDecrement dec;
-            if (!g_active.load(std::memory_order_acquire))
+        [pid, reqGen, reqAdminUrl, cleanSeed, applyToRules, inFlight](const ak::admin_client::HttpResponse &r) {
+            if (!g_active.load(std::memory_order_acquire) || !IsRequestContextCurrent(reqGen, reqAdminUrl))
                 return;
 
             if (!r.ok)
@@ -469,19 +523,30 @@ void SetSeed(const std::string &player, const std::string &seed, bool applyToRul
                 return;
             }
 
-            std::string msg = seed.empty()
-                ? "已清空固定种子，恢复默认随机生成"
-                : ("已应用随机种子: " + seed + (applyToRules ? "（已写入下局规则）" : ""));
+            std::string effectiveSeed = cleanSeed;
+            std::string srvMsg;
             ak::json::Value v;
             if (ak::json::Parse(r.body, v) && v.IsObject())
             {
-                std::string srvMsg = v.GetString("message");
-                if (!srvMsg.empty())
-                    msg = srvMsg;
+                srvMsg = v.GetString("message");
+                if (v.Has("seed"))
+                    effectiveSeed = v.GetString("seed", cleanSeed);
             }
-            SetStatus(true, msg);
+            std::string msg = !srvMsg.empty()
+                ? srvMsg
+                : (effectiveSeed.empty()
+                    ? "已清空固定种子，恢复默认随机生成"
+                    : ("已应用随机种子: " + effectiveSeed + (applyToRules ? "（已写入下局规则）" : "")));
+            {
+                std::lock_guard<std::mutex> lk(g_mu);
+                if (!IsRequestContextCurrent(reqGen, reqAdminUrl))
+                    return;
+                g_snap.seed            = effectiveSeed;
+                g_snap.last_status_ok  = true;
+                g_snap.last_status_msg = msg;
+            }
             Log("[director_store] POST /api/admin/studio/director/seed (seed=%s, rules=%d) -> HTTP %d OK",
-                seed.c_str(), applyToRules ? 1 : 0, r.status_code);
+                effectiveSeed.c_str(), applyToRules ? 1 : 0, r.status_code);
             RefreshLiveInternal(pid, false);
         });
 }

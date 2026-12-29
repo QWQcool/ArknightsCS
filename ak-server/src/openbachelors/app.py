@@ -63,7 +63,10 @@ async def lifespan(app: FastAPI):
         await pool.close()
         clear_db_pool()
 
-    await httpx_client.aclose()
+    try:
+        await httpx_client.aclose()
+    finally:
+        get_httpx_client.cache_clear()
 
 
 app = FastAPI(lifespan=lifespan)

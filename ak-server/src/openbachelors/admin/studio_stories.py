@@ -7,13 +7,20 @@ import json
 from pathlib import Path
 import random
 import re
+import threading
 import time
 from typing import Any
 
 from ..const.filepath import ROGUELIKE_TOPIC_TABLE
 from ..const.json_const import null
 from ..util.const_json_loader import const_json_loader
-from .snapshots import _atomic_write_json, replace_overlay_dict
+from .snapshots import (
+    _atomic_write_json,
+    _compute_run_seed_pos_stage,
+    infer_player_id,
+    is_rlv2_active,
+    replace_overlay_dict,
+)
 from .studio_roguelike import (
     _copy_mapping,
     _get_theme_relic_pool,
@@ -24,6 +31,95 @@ from .studio_roguelike import (
 
 STUDIO_STORIES_DIR = Path("save/studio/story_packs")
 STORY_STATE_PATH = Path("save/studio/story_state.json")
+
+_TRANSIENT_STORY_LOCK = threading.Lock()
+_TRANSIENT_STORY_OVERRIDES: dict[str, dict[str, Any]] = {}
+_TRANSIENT_STORY_REVISION: int = 0
+
+
+def _story_scope_key(player_data: Any) -> tuple[str, str, str]:
+    pid = infer_player_id(player_data)
+    run_id = ""
+    try:
+        cur = _mget(_mget(player_data, "rlv2"), "current")
+        cur_plain = _copy_mapping(cur)
+        if cur_plain:
+            run_id = _compute_run_seed_pos_stage(cur_plain)[0]
+    except Exception:
+        run_id = ""
+    return (f"{pid}:{run_id}", pid, run_id)
+
+
+def _set_transient_story_overrides(
+    player_data: Any,
+    scene_ov: dict[str, dict[str, str]],
+    choice_ov: dict[str, dict[str, str]],
+    story_id: str,
+    *,
+    node_bound: bool = False,
+) -> None:
+    global _TRANSIENT_STORY_REVISION
+    scope_key, pid, run_id = _story_scope_key(player_data)
+    with _TRANSIENT_STORY_LOCK:
+        _TRANSIENT_STORY_OVERRIDES[scope_key] = {
+            "player_id": pid,
+            "run_id": run_id,
+            "story_id": story_id,
+            "node_bound": bool(node_bound),
+            "scene_overrides": deepcopy(scene_ov),
+            "choice_overrides": deepcopy(choice_ov),
+        }
+        _TRANSIENT_STORY_REVISION += 1
+
+
+def clear_transient_story_overrides(player_data: Any = None, *, player_id: str | None = None) -> bool:
+    """Clear per-player/run transient story overrides when leaving a node or terminating a run."""
+    global _TRANSIENT_STORY_REVISION
+    removed = False
+    with _TRANSIENT_STORY_LOCK:
+        if player_data is not None:
+            scope_key, pid, run_id = _story_scope_key(player_data)
+            if scope_key in _TRANSIENT_STORY_OVERRIDES:
+                _TRANSIENT_STORY_OVERRIDES.pop(scope_key, None)
+                removed = True
+            if not run_id:
+                for k in list(_TRANSIENT_STORY_OVERRIDES.keys()):
+                    if _TRANSIENT_STORY_OVERRIDES[k].get("player_id") == pid:
+                        _TRANSIENT_STORY_OVERRIDES.pop(k, None)
+                        removed = True
+        elif player_id:
+            for k in list(_TRANSIENT_STORY_OVERRIDES.keys()):
+                if _TRANSIENT_STORY_OVERRIDES[k].get("player_id") == str(player_id):
+                    _TRANSIENT_STORY_OVERRIDES.pop(k, None)
+                    removed = True
+        if removed:
+            _TRANSIENT_STORY_REVISION += 1
+    return removed
+
+
+def get_effective_story_runtime(
+    player_id: str | None = None,
+    run_id: str | None = None,
+) -> dict[str, Any]:
+    """Return persistent global story overrides overlaid with matching transient run overrides."""
+    state = get_story_state()
+    scene_ov = deepcopy(state.get("runtime_scene_overrides") or {})
+    choice_ov = deepcopy(state.get("runtime_choice_overrides") or {})
+    with _TRANSIENT_STORY_LOCK:
+        extra_rev = _TRANSIENT_STORY_REVISION
+        for entry in _TRANSIENT_STORY_OVERRIDES.values():
+            if player_id and entry.get("player_id") != str(player_id):
+                continue
+            if run_id and entry.get("run_id") != str(run_id):
+                continue
+            scene_ov.update(deepcopy(entry.get("scene_overrides") or {}))
+            choice_ov.update(deepcopy(entry.get("choice_overrides") or {}))
+    return {
+        "active_story_id": str(state.get("active_story_id") or ""),
+        "revision": int(state.get("revision") or 0) + extra_rev,
+        "runtime_scene_overrides": scene_ov,
+        "runtime_choice_overrides": choice_ov,
+    }
 
 _SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
 _TEMPLATE_TOKEN_RE = re.compile(r"\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}")
@@ -93,10 +189,21 @@ def _normalize_effect(raw_eff: Any, scene_id: str, choice_id: str) -> dict[str, 
         )
 
     if eff_type in ("add_gold", "add_hope", "add_hp", "add_shield"):
-        raw_val = raw_eff.get("value", raw_eff.get("count", 0))
-        if isinstance(raw_val, bool):
+        if "value" in raw_eff:
+            raw_val = raw_eff["value"]
+        elif "count" in raw_eff:
+            raw_val = raw_eff["count"]
+        else:
+            raw_val = 0
+        if raw_val is None or isinstance(raw_val, bool):
             raise ValueError(f"Invalid numeric effect value in {scene_id}/{choice_id}")
-        return {"type": eff_type, "value": int(raw_val)}
+        if isinstance(raw_val, float) and not raw_val.is_integer():
+            raise ValueError(f"Invalid numeric effect value in {scene_id}/{choice_id}")
+        try:
+            int_val = int(raw_val)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Invalid numeric effect value in {scene_id}/{choice_id}") from exc
+        return {"type": eff_type, "value": int_val}
 
     if eff_type == "grant_relic":
         relic_id = str(
@@ -110,10 +217,21 @@ def _normalize_effect(raw_eff: Any, scene_id: str, choice_id: str) -> dict[str, 
         return {"type": "grant_relic", "relic_id": relic_id}
 
     if eff_type == "grant_random_relic":
-        raw_cnt = raw_eff.get("count", raw_eff.get("value", 1))
-        if isinstance(raw_cnt, bool):
+        if "count" in raw_eff:
+            raw_cnt = raw_eff["count"]
+        elif "value" in raw_eff:
+            raw_cnt = raw_eff["value"]
+        else:
+            raw_cnt = 1
+        if raw_cnt is None or isinstance(raw_cnt, bool):
             raise ValueError(f"Invalid grant_random_relic count in {scene_id}/{choice_id}")
-        count = max(1, min(10, int(raw_cnt or 1)))
+        if isinstance(raw_cnt, float) and not raw_cnt.is_integer():
+            raise ValueError(f"Invalid grant_random_relic count in {scene_id}/{choice_id}")
+        try:
+            int_cnt = int(raw_cnt)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Invalid grant_random_relic count in {scene_id}/{choice_id}") from exc
+        count = max(1, min(10, int_cnt))
         return {"type": "grant_random_relic", "count": count}
 
     if eff_type == "grant_special_op":
@@ -150,9 +268,12 @@ def _normalize_cond(raw_cond: Any, scene_id: str, choice_id: str) -> dict[str, A
     for key in ("min_gold", "min_hope", "min_hp"):
         if key in raw_cond and raw_cond[key] is not None:
             val = raw_cond[key]
-            if isinstance(val, bool):
+            if isinstance(val, bool) or (isinstance(val, float) and not val.is_integer()):
                 raise ValueError(f"Invalid {key} in {scene_id}/{choice_id}")
-            out[key] = max(0, int(val))
+            try:
+                out[key] = max(0, int(val))
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"Invalid {key} in {scene_id}/{choice_id}") from exc
     if "require_flag" in raw_cond and raw_cond["require_flag"]:
         flag = str(raw_cond["require_flag"]).strip()
         if flag:
@@ -910,7 +1031,7 @@ def get_cursor_node_story_id(player_data: Any) -> str:
     """Return node-bound `_studio_story_id` on the current cursor node, or empty string."""
     try:
         cur = _mget(_mget(player_data, "rlv2"), "current")
-        if not cur or not _copy_mapping(_mget(cur, "game")):
+        if not is_rlv2_active(_copy_mapping(cur)):
             return ""
         node_obj = _get_cursor_node_obj(cur)
         if not node_obj:
@@ -1028,9 +1149,10 @@ def _apply_story_effects(
 def on_rlv2_move_to_story(player_data: Any) -> bool:
     """Replace an ENCOUNTER/SCENE or node-bound custom story node with a custom story."""
     cur = _mget(_mget(player_data, "rlv2"), "current")
-    if not cur or not _copy_mapping(_mget(cur, "game")):
+    if not is_rlv2_active(_copy_mapping(cur)):
         return False
 
+    live_theme = _safe_theme_id(player_data)
     player = cur["player"]
     has_scene, existing_idx, existing_scene_id = _pending_has_scene(player)
     node_obj = _get_cursor_node_obj(cur)
@@ -1062,6 +1184,10 @@ def on_rlv2_move_to_story(player_data: Any) -> bool:
         except (KeyError, ValueError):
             return False
 
+        story_theme = str(story.get("theme") or "").strip()
+        if story_theme and live_theme and story_theme != live_theme:
+            return False
+
         if node_type is not None:
             # Global active story only hijacks ENCOUNTER (32); skip REST/WISH/SACRIFICE/BOSS.
             if node_type != 32:
@@ -1078,10 +1204,12 @@ def on_rlv2_move_to_story(player_data: Any) -> bool:
             return False
 
     flags: dict[str, Any] = {}
-    ctx = _build_template_ctx(player_data=player_data, theme=story.get("theme", "rogue_5"))
-    scene_idx, entry_scene = _get_scene_by_id(story, story["entry_scene_id"])
+    effective_theme = live_theme or str(story.get("theme") or "rogue_5")
+    ctx = _build_template_ctx(player_data=player_data, theme=effective_theme)
+    story_for_run = {**story, "theme": effective_theme}
+    scene_idx, entry_scene = _get_scene_by_id(story_for_run, story_for_run["entry_scene_id"])
     pending_obj, carrier_sid, choice_map, s_ov, c_ov = _build_bound_pending_scene(
-        story,
+        story_for_run,
         scene_idx,
         entry_scene,
         ctx,
@@ -1101,19 +1229,14 @@ def on_rlv2_move_to_story(player_data: Any) -> bool:
             "choice_map": choice_map,
             "flags": flags,
             "node_bound": node_bound,
+            "theme": effective_theme,
         },
     )
 
-    state["runtime_scene_overrides"] = {
-        **state.get("runtime_scene_overrides", {}),
-        **s_ov,
-    }
-    state["runtime_choice_overrides"] = {
-        **state.get("runtime_choice_overrides", {}),
-        **c_ov,
-    }
-    state["revision"] += 1
-    _save_story_state(state)
+    # Scope rendered overrides per player/run instead of polluting shared global story_state.json
+    _set_transient_story_overrides(
+        player_data, s_ov, c_ov, story["id"], node_bound=node_bound
+    )
     return True
 
 
@@ -1124,11 +1247,9 @@ def on_rlv2_select_choice_story(
 ) -> bool:
     """Resolve a custom story choice if active; return False to fall back to stock logic."""
     cur = _mget(_mget(player_data, "rlv2"), "current")
-    if not cur:
+    if not is_rlv2_active(_copy_mapping(cur)):
         return False
     game = _mget(cur, "game")
-    if not game or not _copy_mapping(game):
-        return False
 
     story_ctx = _copy_mapping(_mget(game, "_studio_story_ctx"))
     if not story_ctx:
@@ -1155,8 +1276,10 @@ def on_rlv2_select_choice_story(
         return False
 
     flags = dict(story_ctx.get("flags") or {})
-    theme_id = _safe_theme_id(player_data, story.get("theme"))
-    ctx_before = _build_template_ctx(player_data=player_data, theme=story.get("theme", theme_id))
+    # Always resolve relics and template context against the live run's theme
+    live_theme = _safe_theme_id(player_data)
+    theme_id = live_theme or str(story.get("theme") or "rogue_5")
+    ctx_before = _build_template_ctx(player_data=player_data, theme=theme_id)
     if not _eval_choice_cond(chosen.get("cond") or {}, ctx_before, flags):
         return True
 
@@ -1164,11 +1287,12 @@ def on_rlv2_select_choice_story(
     next_scene_id = str(chosen.get("next_scene_id") or "").strip()
     next_payload: tuple[dict[str, Any], str, dict[str, str], dict[str, dict[str, str]], dict[str, dict[str, str]]] | None = None
     if next_scene_id:
-        next_idx, next_scene = _get_scene_by_id(story, next_scene_id)
+        story_for_run = {**story, "theme": theme_id}
+        next_idx, next_scene = _get_scene_by_id(story_for_run, next_scene_id)
         if next_scene.get("scene_id") == next_scene_id:
             sim_ctx, sim_flags = _preview_effects_state(ctx_before, flags, effects)
             next_payload = _build_bound_pending_scene(
-                story,
+                story_for_run,
                 next_idx,
                 next_scene,
                 sim_ctx,
@@ -1194,24 +1318,22 @@ def on_rlv2_select_choice_story(
                     "carrier_scene_id": carrier_sid,
                     "choice_map": next_choice_map,
                     "flags": flags,
+                    "node_bound": bool(story_ctx.get("node_bound")),
+                    "theme": theme_id,
                 },
             )
-            state = get_story_state()
-            state["runtime_scene_overrides"] = {
-                **state.get("runtime_scene_overrides", {}),
-                **s_ov,
-            }
-            state["runtime_choice_overrides"] = {
-                **state.get("runtime_choice_overrides", {}),
-                **c_ov,
-            }
-            state["revision"] += 1
-            _save_story_state(state)
+            _set_transient_story_overrides(
+                player_data,
+                s_ov,
+                c_ov,
+                story["id"],
+                node_bound=bool(story_ctx.get("node_bound")),
+            )
         except Exception:
             pass
         return True
 
-    # Terminal choice: clear pending & story context, advance node
+    # Terminal choice: clear pending, story context & scoped transient overrides, advance node
     try:
         player["pending"] = []
         player["state"] = "WAIT_MOVE"
@@ -1220,6 +1342,7 @@ def on_rlv2_select_choice_story(
                 del game["_studio_story_ctx"]
         except Exception:
             game["_studio_story_ctx"] = null
+        clear_transient_story_overrides(player_data)
 
         cursor_pos = _mget(_mget(player, "cursor"), "position")
         if cursor_pos is not None and rlv2_manager is not None and hasattr(rlv2_manager, "leave_node"):

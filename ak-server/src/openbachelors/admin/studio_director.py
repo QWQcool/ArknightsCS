@@ -17,10 +17,19 @@ from uuid import uuid4
 from ..const.filepath import ROGUELIKE_TOPIC_TABLE
 from ..const.json_const import false, null, true
 from ..util.const_json_loader import const_json_loader
+from ..util.save_lock import player_save_lock
 from .battle_reports import aggregate_reports_for_run
-from .snapshots import _atomic_write_json, infer_player_id, replace_overlay_dict
+from .snapshots import (
+    _atomic_write_json,
+    _compute_run_seed_pos_stage,
+    infer_player_id,
+    is_rlv2_active,
+    replace_overlay_dict,
+)
 from .studio_roguelike import (
+    BUILTIN_PACK_IDS,
     NODE_TYPE_INT_TO_NAME,
+    STUDIO_PACKS_DIR,
     _copy_mapping,
     _get_cursor_node_info,
     _get_theme_relic_pool,
@@ -29,8 +38,11 @@ from .studio_roguelike import (
     _grant_relics_to_player_data,
     _mget,
     _pick_theme_stages,
+    _rebuild_theme_modules_for_zones,
     _require_active_game,
     _safe_theme_id,
+    _sanitize_pack_id,
+    _strict_int,
     get_studio_rules,
     make_node_id,
     normalize_node_custom_rewards,
@@ -449,6 +461,42 @@ def _get_ending_meta(theme_id: str, ending_id: str) -> dict[str, Any] | None:
     return None
 
 
+def _validate_ending_id(theme_id: str, ending_id: str) -> str:
+    target = str(ending_id or "").strip()
+    if not target:
+        return ""
+    valid = [e["id"] for e in get_theme_endings(theme_id)]
+    if target not in valid:
+        raise ValueError(
+            f"Ending {target!r} is not valid for theme {theme_id!r}. Valid endings: {valid}"
+        )
+    return target
+
+
+def _pack_exists(pack_id: str) -> bool:
+    try:
+        safe = _sanitize_pack_id(pack_id)
+    except ValueError:
+        return False
+    if safe in BUILTIN_PACK_IDS:
+        return True
+    from . import studio_roguelike
+
+    return studio_roguelike._pack_file(safe).is_file()
+
+
+def _extract_run_seed(game: dict[str, Any]) -> str:
+    if game.get("_studio_seed_cleared"):
+        return ""
+    raw_studio = game.get("_studio_seed")
+    if raw_studio is not None and str(raw_studio).strip() != "":
+        return str(raw_studio).strip()
+    raw_game = game.get("seed")
+    if raw_game is not None and str(raw_game).strip() != "":
+        return str(raw_game).strip()
+    return ""
+
+
 def _get_theme_stage_pool(
     theme_id: str,
     kind: str,
@@ -802,6 +850,7 @@ def build_zone_from_preset(
         )
 
     theme = str(theme_id or "rogue_5").strip() or "rogue_5"
+    validated_ending = _validate_ending_id(theme, ending_id) if ending_id else ""
     norm_zone_idx = _normalize_zone_idx(zone_idx)
     zone_num = max(0, norm_zone_idx - 1000)
 
@@ -814,7 +863,7 @@ def build_zone_from_preset(
     rng.shuffle(normal_pool)
     rng.shuffle(elite_pool)
 
-    ending_meta = _get_ending_meta(theme, ending_id) if ending_id else None
+    ending_meta = _get_ending_meta(theme, validated_ending) if validated_ending else None
     preferred_boss_stage = str((ending_meta or {}).get("boss_stage") or "")
     if not preferred_boss_stage:
         if boss_pool:
@@ -866,8 +915,8 @@ def build_zone_from_preset(
 
         if clear_run_on_boss and type_int == 4:
             node_out["_studio_clear_on_win"] = True
-            if ending_id:
-                node_out["_studio_ending_id"] = str(ending_id).strip()
+            if validated_ending:
+                node_out["_studio_ending_id"] = validated_ending
 
         nodes_out[nid] = node_out
 
@@ -985,7 +1034,7 @@ def _sync_rogue6_grid_zone(cur: Any, theme: str, zone_obj: dict[str, Any]) -> No
 
 
 def _find_entrance_node_id_and_pos(nodes: dict[str, Any]) -> tuple[str, dict[str, int] | None]:
-    best_key: tuple[int, int, str] | None = None
+    best_key: tuple[int, int, int, str] | None = None
     best_id = ""
     best_pos: dict[str, int] | None = None
     for nid, nd in nodes.items():
@@ -994,7 +1043,8 @@ def _find_entrance_node_id_and_pos(nodes: dict[str, Any]) -> tuple[str, dict[str
         if "x" not in pos or "y" not in pos:
             continue
         x, y = int(pos["x"]), int(pos["y"])
-        key = (x, y, str(nid))
+        is_explicit_entrance = 0 if int(nd_dict.get("type") or 0) == 268435456 else 1
+        key = (is_explicit_entrance, x, y, str(nid))
         if best_key is None or key < best_key:
             best_key = key
             best_id = str(nid)
@@ -1049,12 +1099,14 @@ def inspect_live_run(player_data: Any, player_id: str = "default") -> dict[str, 
     rules = get_studio_rules()
     try:
         cur = _mget(_mget(player_data, "rlv2"), "current")
+        cur_plain = _copy_mapping(cur)
         game = _copy_mapping(_mget(cur, "game")) if cur else {}
     except Exception:
         cur = None
+        cur_plain = {}
         game = {}
 
-    if not cur or not game:
+    if not cur or not is_rlv2_active(cur_plain):
         theme = _safe_theme_id(player_data)
         return {
             "ok": True,
@@ -1090,12 +1142,7 @@ def inspect_live_run(player_data: Any, player_id: str = "default") -> dict[str, 
     cur_zone, cur_pos, cur_node_id = _resolve_cursor_info(cur)
     state = str(_mget(player, "state", "") or "")
     to_ending = str(_mget(player, "toEnding", "") or "")
-    seed = str(
-        game.get("_studio_seed")
-        or game.get("seed")
-        or rules.get("custom_seed")
-        or ""
-    ).strip()
+    seed = _extract_run_seed(game)
 
     raw_zones = _copy_mapping(_mget(_mget(cur, "map"), "zones"))
     sorted_keys = sorted(
@@ -1172,8 +1219,12 @@ def _normalize_custom_zone_data(
         if not isinstance(item, dict):
             raise ValueError("Each node in zone_data must be an object")
         pos = item.get("pos") if isinstance(item.get("pos"), dict) else item
-        x = int(pos.get("x", 0))
-        y = int(pos.get("y", 0))
+        if "x" in pos and pos["x"] is None:
+            raise ValueError("Node x coordinate must be an integer, got None")
+        if "y" in pos and pos["y"] is None:
+            raise ValueError("Node y coordinate must be an integer, got None")
+        x = _strict_int(pos.get("x", 0), "node.x")
+        y = _strict_int(pos.get("y", 0), "node.y")
         if x < 0 or y < 0:
             raise ValueError(f"Node coordinates must be non-negative: ({x}, {y})")
         nid = make_node_id(x, y)
@@ -1196,7 +1247,7 @@ def _normalize_custom_zone_data(
         seen_next: set[tuple[int, int]] = set()
         for ref in raw.get("next") or []:
             if isinstance(ref, dict) and "x" in ref and "y" in ref:
-                c = (int(ref["x"]), int(ref["y"]))
+                c = (_strict_int(ref["x"], "next.x"), _strict_int(ref["y"], "next.y"))
             elif isinstance(ref, str) and ref in coord_by_id:
                 c = coord_by_id[ref]
             else:
@@ -1237,7 +1288,7 @@ def _normalize_custom_zone_data(
             raw.get("ending_id") or raw.get("_studio_ending_id") or (ending_id if clear_flag else "")
         ).strip()
         if nd_ending:
-            nd_out["_studio_ending_id"] = nd_ending
+            nd_out["_studio_ending_id"] = _validate_ending_id(theme, nd_ending)
 
         story_id = str(raw.get("story_pack_id") or raw.get("_studio_story_id") or "").strip()
         if story_id:
@@ -1280,6 +1331,9 @@ def apply_zone_to_live_run(
         seed or _mget(game, "_studio_seed") or _mget(game, "seed") or ""
     ).strip()
 
+    if ending_id:
+        ending_id = _validate_ending_id(theme, ending_id)
+
     if preset_id:
         zone_obj = build_zone_from_preset(
             theme,
@@ -1287,7 +1341,7 @@ def apply_zone_to_live_run(
             preset_id,
             seed=effective_seed or None,
             clear_run_on_boss=bool(clear_run_on_boss),
-            ending_id=str(ending_id or "").strip(),
+            ending_id=ending_id,
         )
     elif zone_data is not None:
         zone_obj = _normalize_custom_zone_data(
@@ -1295,7 +1349,7 @@ def apply_zone_to_live_run(
             z_idx,
             theme,
             clear_run_on_boss=bool(clear_run_on_boss),
-            ending_id=str(ending_id or "").strip(),
+            ending_id=ending_id,
         )
     else:
         raise ValueError("Either preset_id or zone_data is required")
@@ -1313,8 +1367,10 @@ def apply_zone_to_live_run(
             if entrance_pos is not None:
                 player["cursor"]["position"] = entrance_pos
 
-    if ending_id and clear_run_on_boss:
-        player["toEnding"] = str(ending_id).strip()
+    # Only update current target ending immediately when editing the current zone;
+    # future-zone ending overrides stay node-local until victory.
+    if ending_id and clear_run_on_boss and is_current_zone:
+        player["toEnding"] = ending_id
         player["chgEnding"] = True
 
     _sync_rogue6_grid_zone(cur, theme, zone_obj)
@@ -1408,8 +1464,11 @@ def splice_node_into_live_run(
         from_y = int(fpos.get("y", 0) or 0)
 
     spec = dict(node_spec or {})
-    if spec.get("x") is not None and spec.get("y") is not None:
-        nx, ny = int(spec["x"]), int(spec["y"])
+    if "x" in spec or "y" in spec:
+        if spec.get("x") is None or spec.get("y") is None:
+            raise ValueError("Splice coordinates x and y must both be integers when provided")
+        nx = _strict_int(spec["x"], "node.x")
+        ny = _strict_int(spec["y"], "node.y")
         if nx < 0 or ny < 0:
             raise ValueError(f"Splice coordinates must be non-negative: ({nx}, {ny})")
         cmap = _coord_to_node_id_map(nodes)
@@ -1502,14 +1561,26 @@ def splice_node_into_live_run(
     if "clear_run_on_win" in spec and spec["clear_run_on_win"] is not None:
         clear_run_on_win = bool(spec["clear_run_on_win"])
     if "ending_id" in spec and spec["ending_id"] is not None:
-        ending_id = str(spec["ending_id"] or "").strip()
+        ending_id = _validate_ending_id(theme, str(spec["ending_id"]).strip())
+    elif ending_id:
+        ending_id = _validate_ending_id(theme, ending_id)
     if "story_pack_id" in spec and spec["story_pack_id"] is not None:
         story_pack_id = str(spec["story_pack_id"] or "").strip()
     if "custom_level_id" in spec and spec["custom_level_id"] is not None:
         custom_level_id = str(spec["custom_level_id"] or "").strip()
 
     if "custom_rewards" in spec:
-        custom_rewards = normalize_node_custom_rewards(spec.get("custom_rewards"))
+        raw_custom = spec.get("custom_rewards")
+        if raw_custom is None:
+            custom_rewards = None
+        elif isinstance(raw_custom, dict) and isinstance(default_rewards, dict):
+            # Merge explicit overrides onto template default_rewards so omitted tickets/relics are preserved
+            merged_rewards = deepcopy(default_rewards)
+            for rk, rv in raw_custom.items():
+                merged_rewards[rk] = rv
+            custom_rewards = normalize_node_custom_rewards(merged_rewards)
+        else:
+            custom_rewards = normalize_node_custom_rewards(raw_custom)
     else:
         custom_rewards = normalize_node_custom_rewards(default_rewards)
 
@@ -1671,7 +1742,7 @@ def patch_live_node(
         seen: set[tuple[int, int]] = set()
         for ref in patch["next"]:
             if isinstance(ref, dict) and "x" in ref and "y" in ref:
-                c = (int(ref["x"]), int(ref["y"]))
+                c = (_strict_int(ref["x"], "next.x"), _strict_int(ref["y"], "next.y"))
             elif isinstance(ref, str) and ref in coord_by_id:
                 c = coord_by_id[ref]
             else:
@@ -1698,7 +1769,7 @@ def patch_live_node(
     if "ending_id" in patch and patch["ending_id"] is not None:
         eid = str(patch["ending_id"]).strip()
         if eid:
-            node_obj["_studio_ending_id"] = eid
+            node_obj["_studio_ending_id"] = _validate_ending_id(theme, eid)
         else:
             node_obj.pop("_studio_ending_id", None)
 
@@ -1756,11 +1827,16 @@ def set_live_ending(
     theme = _safe_theme_id(player_data)
 
     endings = get_theme_endings(theme)
-    target_ending = str(
-        ending_id
-        or _mget(player, "toEnding")
-        or (endings[0]["id"] if endings else "")
-    ).strip()
+    valid_ending_ids = {e["id"] for e in endings}
+    if ending_id and str(ending_id).strip():
+        target_ending = _validate_ending_id(theme, str(ending_id).strip())
+    else:
+        cur_to = str(_mget(player, "toEnding") or "").strip()
+        target_ending = (
+            cur_to
+            if cur_to and cur_to in valid_ending_ids
+            else (endings[0]["id"] if endings else "")
+        )
 
     player["toEnding"] = target_ending
     player["chgEnding"] = True
@@ -1804,22 +1880,52 @@ def set_live_ending(
 
 def set_live_seed(
     player_data: Any,
-    seed: str,
+    seed: str | int | None = None,
     apply_to_rules: bool = False,
+    *,
+    clear: bool = False,
 ) -> dict[str, Any]:
-    """Set deterministic run seed on the active run and/or global studio rules."""
-    seed_val = str(seed or "").strip() or generate_run_seed()
+    """Set or clear deterministic run seed on the active run and/or global studio rules.
+
+    Distinguishes:
+      - clear=True or explicit empty string seed=="": clears fixed seed (restores random)
+      - seed is None (and not clear): generates a new random fixed seed
+      - seed=="0" or 0 or any non-empty string: sets that exact seed
+    """
+    is_clearing = bool(clear) or (
+        seed is not None and not isinstance(seed, bool) and str(seed).strip() == ""
+    )
+    if isinstance(seed, bool):
+        raise ValueError("seed must be a string or integer, not boolean")
+
+    if is_clearing:
+        seed_val = ""
+    elif seed is None:
+        seed_val = generate_run_seed()
+    else:
+        seed_val = str(seed).strip()
+
     applied_to_live = False
 
     try:
         cur = _mget(_mget(player_data, "rlv2"), "current")
-        game = _mget(cur, "game") if cur else None
-        if cur and game is not None and _copy_mapping(game):
+        cur_plain = _copy_mapping(cur)
+        if cur and is_rlv2_active(cur_plain):
+            game = cur["game"]
             game["_studio_seed"] = seed_val
             game["seed"] = seed_val
+            game["_studio_seed_cleared"] = is_clearing
+            game["_studio_player_seed"] = bool(seed_val)
             applied_to_live = True
     except Exception:
         applied_to_live = False
+
+    try:
+        extra_save = getattr(player_data, "extra_save", None)
+        if extra_save is not None and isinstance(extra_save.save_obj, dict):
+            extra_save.save_obj["_rlv2_player_seed"] = seed_val
+    except Exception:
+        pass
 
     if apply_to_rules:
         update_studio_rules({"custom_seed": seed_val})
@@ -1827,6 +1933,7 @@ def set_live_seed(
     return {
         "ok": True,
         "seed": seed_val,
+        "cleared": is_clearing,
         "applied_to_live": applied_to_live,
         "applied_to_rules": bool(apply_to_rules),
     }
@@ -1837,15 +1944,49 @@ def set_live_seed(
 # ---------------------------------------------------------------------------
 
 
-def prepare_node_custom_level(stage_id: str, level_id: str) -> dict[str, Any] | None:
-    """Auto-bind a Studio S5 custom level to the node's stage carrier before battle start."""
+def _level_scope_key(player_data: Any = None) -> tuple[str, str]:
+    if player_data is None:
+        return ("_global:", "")
+    pid = infer_player_id(player_data)
+    run_id = ""
+    try:
+        cur = _mget(_mget(player_data, "rlv2"), "current")
+        cur_plain = _copy_mapping(cur)
+        if cur_plain:
+            run_id = _compute_run_seed_pos_stage(cur_plain)[0]
+    except Exception:
+        run_id = ""
+    return (f"{pid}:{run_id}", pid)
+
+
+def prepare_node_custom_level(
+    stage_id: str,
+    level_id: str,
+    *,
+    player_data: Any = None,
+) -> dict[str, Any] | None:
+    """Temporarily bind a Studio S5 custom level for this player/run without mutating global bindings."""
     sid = str(stage_id or "").strip()
     lid = str(level_id or "").strip()
     if not sid or not lid:
         return None
     from . import studio_levels
 
-    return studio_levels.bind_level_to_carrier(level_id=lid, stage_id=sid)
+    scope_key, _ = _level_scope_key(player_data)
+    return studio_levels.set_transient_level_binding(scope_key, level_id=lid, stage_id=sid)
+
+
+def clear_node_custom_level(player_data: Any = None) -> bool:
+    """Remove any transient node-bound custom level override for this player/run."""
+    from . import studio_levels
+
+    scope_key, pid = _level_scope_key(player_data)
+    if player_data is None:
+        return studio_levels.clear_transient_level_binding(scope_key)
+    cleared = studio_levels.clear_transient_level_binding(scope_key)
+    if scope_key.endswith(":"):
+        cleared = studio_levels.clear_transient_level_binding(player_id=pid) or cleared
+    return cleared
 
 
 def apply_node_custom_rewards_on_battle_finish(
@@ -1856,7 +1997,7 @@ def apply_node_custom_rewards_on_battle_finish(
 ) -> list[dict[str, Any]]:
     """Apply direct stat bonuses and append/replace official BATTLE_REWARD option groups."""
     cur = _mget(_mget(player_data, "rlv2"), "current")
-    if not cur or not _copy_mapping(_mget(cur, "game")):
+    if not cur or not is_rlv2_active(_copy_mapping(cur)):
         return reward_options
 
     _, node_obj = _get_cursor_node_info(cur)
@@ -1946,7 +2087,7 @@ def apply_node_custom_rewards_on_battle_finish(
 def apply_node_custom_rewards_on_move_to(player_data: Any, theme_id: str) -> bool:
     """Grant custom rewards directly when stepping onto a non-battle supply/event node."""
     cur = _mget(_mget(player_data, "rlv2"), "current")
-    if not cur or not _copy_mapping(_mget(cur, "game")):
+    if not cur or not is_rlv2_active(_copy_mapping(cur)):
         return False
 
     zone_idx, node_obj = _get_cursor_node_info(cur)
@@ -2146,21 +2287,45 @@ def handle_clear_run_on_win(
         return False
 
     cur = _mget(_mget(player_data, "rlv2"), "current")
-    if not cur or not _copy_mapping(_mget(cur, "game")):
+    if not cur or not is_rlv2_active(_copy_mapping(cur)):
         return False
 
     game = cur["game"]
-    if _mget(game, "_studio_last_battle_win") is False:
+    node_type = int(node_plain.get("type") or 0)
+    is_battle_node = node_type in (1, 2, 4) or bool(str(node_plain.get("stage") or "").strip())
+    if is_battle_node:
+        battle_res = _copy_mapping(_mget(game, "_studio_last_battle_result"))
+        expected_nid = str(node_plain.get("index") or "").strip()
+        res_nid = str(battle_res.get("node_id") or "").strip()
+        res_zone = battle_res.get("zone")
+        if (
+            battle_res.get("win") is not True
+            or battle_res.get("consumed") is True
+            or res_zone is None
+            or int(res_zone) != int(zone_idx)
+            or (expected_nid and res_nid and expected_nid != res_nid)
+        ):
+            return False
+        # Consume the confirmed win result once so it cannot be replayed
+        battle_res["consumed"] = True
+        game["_studio_last_battle_result"] = battle_res
+        game["_studio_last_battle_win"] = False
+    elif _mget(game, "_studio_last_battle_win") is False:
         return False
 
     player = cur["player"]
     theme = _safe_theme_id(player_data)
     endings = get_theme_endings(theme)
-    ending_id = str(
+    valid_ending_ids = {e["id"] for e in endings}
+    candidate_ending = str(
         node_plain.get("_studio_ending_id")
         or _mget(player, "toEnding")
-        or (endings[0]["id"] if endings else "")
+        or ""
     ).strip()
+    if candidate_ending in valid_ending_ids:
+        ending_id = candidate_ending
+    else:
+        ending_id = endings[0]["id"] if endings else ""
 
     player["toEnding"] = ending_id
     player["chgEnding"] = True
@@ -2206,10 +2371,10 @@ def auto_archive_if_active(
     """Safely archive an active run before giveUp/gameSettle without duplicate archiving."""
     try:
         cur = _mget(_mget(player_data, "rlv2"), "current")
-        game = _mget(cur, "game") if cur else None
-        game_dict = _copy_mapping(game)
-        if not cur or not game_dict:
+        if not cur or not is_rlv2_active(_copy_mapping(cur)):
             return None
+        game = _mget(cur, "game")
+        game_dict = _copy_mapping(game)
 
         prev_id = str(game_dict.get("_studio_archived_id") or "").strip()
         prev_outcome = str(game_dict.get("_studio_archived_outcome") or "").strip()
@@ -2308,13 +2473,22 @@ def _build_report_card_payload(
     stored_dps = (archive.get("report_card") or {}).get("dps_summary")
     dps_summary = stored_dps if isinstance(stored_dps, dict) else None
     if refresh_dps or dps_summary is None:
-        stage_ids = _collect_archive_stage_ids(zones)
+        fought = archive.get("fought_stages")
+        stage_ids = (
+            [str(s).strip() for s in fought if str(s).strip()]
+            if isinstance(fought, list) and fought
+            else _collect_archive_stage_ids(zones)
+        )
         start_ts = int(archive.get("start_ts") or 0)
         end_ts = int(archive.get("end_ts") or 0)
+        arch_pid = str(archive.get("player_id") or "").strip()
+        arch_run_id = str(archive.get("run_id") or "").strip()
         live_dps = aggregate_reports_for_run(
             start_ts=max(0, start_ts - 5) if start_ts > 0 else 0,
             end_ts=(end_ts + 30) if end_ts > 0 else 0,
             stage_ids=stage_ids or None,
+            player_id=arch_pid,
+            run_id=arch_run_id,
         )
         if dps_summary is None or live_dps.get("battles_count", 0) >= dps_summary.get("battles_count", 0):
             dps_summary = live_dps
@@ -2383,17 +2557,15 @@ def archive_run_from_player_data(
 ) -> dict[str, Any]:
     """Snapshot full live run topology, seed, relics, troop, splices, and DPS report card."""
     cur = _require_active_game(player_data)
+    cur_plain = _copy_mapping(cur)
     game = _copy_mapping(_mget(cur, "game"))
     player = _mget(cur, "player")
     theme = _safe_theme_id(player_data, game.get("theme"))
-    rules = get_studio_rules()
 
-    seed = str(
-        game.get("_studio_seed")
-        or game.get("seed")
-        or rules.get("custom_seed")
-        or ""
-    ).strip()
+    seed = _extract_run_seed(game)
+    run_id = str(game.get("_studio_run_id") or "").strip() or _compute_run_seed_pos_stage(cur_plain)[0]
+    raw_fought = game.get("_studio_fought_stages")
+    fought_stages = [str(s).strip() for s in raw_fought if str(s).strip()] if isinstance(raw_fought, list) else []
 
     resolved_outcome = str(outcome or "in_progress").strip().lower() or "in_progress"
     if resolved_outcome not in ("victory", "give_up", "defeat", "in_progress"):
@@ -2459,6 +2631,8 @@ def archive_run_from_player_data(
     archive: dict[str, Any] = {
         "id": archive_id,
         "player_id": str(player_id or "default"),
+        "run_id": run_id,
+        "fought_stages": fought_stages,
         "title": resolved_title,
         "note": str(note or "").strip(),
         "outcome": resolved_outcome,
@@ -2487,21 +2661,24 @@ def archive_run_from_player_data(
     }
     archive["report_card"] = _build_report_card_payload(archive, refresh_dps=True)
 
-    _atomic_write_json(_archive_file_path(archive_id), archive)
+    with player_save_lock("studio_run_archives"):
+        _atomic_write_json(_archive_file_path(archive_id), archive)
 
-    entries = [_summarize_archive_entry(archive)] + [
-        e for e in _read_archive_index() if e.get("id") != archive_id
-    ]
-    pruned = entries[MAX_RUN_ARCHIVES:]
-    kept = entries[:MAX_RUN_ARCHIVES]
-    for old in pruned:
-        old_id = str(old.get("id") or "")
-        if old_id:
-            try:
-                _archive_file_path(old_id).unlink(missing_ok=True)
-            except Exception:
-                pass
-    _write_archive_index(kept)
+        entries = [_summarize_archive_entry(archive)] + [
+            e for e in _read_archive_index() if e.get("id") != archive_id
+        ]
+        pruned = entries[MAX_RUN_ARCHIVES:]
+        kept = entries[:MAX_RUN_ARCHIVES]
+        # Commit updated index before deleting unreferenced archive files
+        _write_archive_index(kept)
+        kept_ids = {str(e.get("id") or "") for e in kept}
+        for old in pruned:
+            old_id = str(old.get("id") or "")
+            if old_id and old_id not in kept_ids:
+                try:
+                    _archive_file_path(old_id).unlink(missing_ok=True)
+                except Exception:
+                    pass
     return archive
 
 
@@ -2531,13 +2708,15 @@ def get_run_archive(archive_id: str) -> dict[str, Any]:
 def delete_run_archive(archive_id: str) -> dict[str, Any]:
     safe_id = _sanitize_archive_id(archive_id)
     path = _archive_file_path(safe_id)
-    entries = _read_archive_index()
-    new_entries = [e for e in entries if e.get("id") != safe_id]
-    existed = path.is_file() or (len(new_entries) != len(entries))
-    if not existed:
-        raise KeyError(f"Run archive not found: {safe_id}")
-    path.unlink(missing_ok=True)
-    _write_archive_index(new_entries)
+    with player_save_lock("studio_run_archives"):
+        entries = _read_archive_index()
+        new_entries = [e for e in entries if e.get("id") != safe_id]
+        existed = path.is_file() or (len(new_entries) != len(entries))
+        if not existed:
+            raise KeyError(f"Run archive not found: {safe_id}")
+        # Commit index before unlinking archive file
+        _write_archive_index(new_entries)
+        path.unlink(missing_ok=True)
     return {"ok": True, "deleted": safe_id}
 
 
@@ -2562,6 +2741,7 @@ def convert_archive_to_pack(
     pack_id: str | None = None,
     name: str | None = None,
     description: str | None = None,
+    overwrite: bool = False,
 ) -> dict[str, Any]:
     """Convert every zone and node in an archived run into an editable .akrogue.json pack."""
     archive = get_run_archive(archive_id)
@@ -2651,7 +2831,22 @@ def convert_archive_to_pack(
     if not pack_zones:
         raise ValueError(f"Archive {archive_id} had no convertible nodes")
 
-    target_pack_id = str(pack_id or "").strip() or f"arch_{archive['id']}"[:72]
+    explicit_pack_id = str(pack_id or "").strip()
+    if explicit_pack_id:
+        safe_explicit = _sanitize_pack_id(explicit_pack_id)
+        if _pack_exists(safe_explicit) and not overwrite:
+            raise FileExistsError(
+                f"Map pack '{safe_explicit}' already exists; pass overwrite=true or choose another pack_id"
+            )
+        target_pack_id = safe_explicit
+    else:
+        base_id = f"arch_{archive['id']}"[:64]
+        target_pack_id = base_id
+        if _pack_exists(target_pack_id):
+            suffix = 2
+            while _pack_exists(f"{base_id}_{suffix}"[:72]):
+                suffix += 1
+            target_pack_id = f"{base_id}_{suffix}"[:72]
     target_name = str(name or "").strip() or f"归档地图 · {archive.get('title') or archive['id']}"
     target_desc = (
         str(description).strip()
@@ -2673,6 +2868,7 @@ def convert_archive_to_pack(
     return {
         "ok": True,
         "archive_id": archive["id"],
+        "pack_id": saved["id"],
         "pack": saved,
     }
 
@@ -2682,8 +2878,9 @@ def replay_archive(
     player_data: Any = None,
     *,
     mode: str = "apply_map",
+    allow_fallback_pack: bool = False,
 ) -> dict[str, Any]:
-    """Replay an archived run either by setting its deterministic seed or re-applying its full map."""
+    """Replay an archived run either by setting next-run seed or re-applying its full map."""
     archive = get_run_archive(archive_id)
     replay_mode = str(mode or "apply_map").strip().lower()
     if replay_mode not in ("apply_map", "set_seed_only"):
@@ -2696,28 +2893,34 @@ def replay_archive(
     if player_data is not None:
         try:
             cur = _mget(_mget(player_data, "rlv2"), "current")
-            has_active_run = bool(cur and _copy_mapping(_mget(cur, "game")))
+            has_active_run = bool(cur and is_rlv2_active(_copy_mapping(cur)))
         except Exception:
             has_active_run = False
 
     if replay_mode == "set_seed_only":
-        if seed:
-            update_studio_rules({"custom_seed": seed})
-        applied_to_live = False
-        if has_active_run and cur is not None and seed:
-            cur["game"]["_studio_seed"] = seed
-            cur["game"]["seed"] = seed
-            applied_to_live = True
+        if not seed:
+            raise ValueError(f"Archive '{archive['id']}' has no seed to apply")
+        # Strictly only configure the next-run seed in global Studio rules;
+        # never mutate the currently active run's seed.
+        update_studio_rules({"custom_seed": seed})
         return {
             "ok": True,
             "mode": "set_seed_only",
             "archive_id": archive["id"],
             "seed": seed,
-            "applied_to_live": applied_to_live,
+            "applied_to_live": False,
+            "applied_to_rules": True,
         }
 
     # mode == "apply_map"
     if has_active_run and cur is not None:
+        live_theme = str(_mget(cur["game"], "theme") or "").strip()
+        archive_theme = str(archive.get("theme") or "").strip()
+        if live_theme and archive_theme and live_theme != archive_theme:
+            raise ValueError(
+                f"Archive '{archive['id']}' theme ({archive_theme}) does not match active run theme ({live_theme})"
+            )
+
         replay_zones = deepcopy(archive.get("zones") or {})
         if not replay_zones:
             raise ValueError(f"Archive {archive_id} has no map zones to replay")
@@ -2743,18 +2946,35 @@ def replay_archive(
         if seed:
             game["_studio_seed"] = seed
             game["seed"] = seed
-            update_studio_rules({"custom_seed": seed})
-        for stale_key in ("_studio_victory", "_studio_archived_id", "_studio_archived_outcome"):
+            game["_studio_seed_cleared"] = False
+        for stale_key in (
+            "_studio_victory",
+            "_studio_archived_id",
+            "_studio_archived_outcome",
+            "_studio_story_ctx",
+            "_studio_last_battle_win",
+            "_studio_last_battle_result",
+            "_studio_active_battle",
+            "_studio_endless_pending",
+            "_studio_endless_from_zone",
+        ):
             try:
                 if stale_key in game:
                     del game[stale_key]
             except Exception:
                 game[stale_key] = null
+        replace_overlay_dict(cur, "record", {"brief": null})
 
-        theme = _safe_theme_id(player_data, archive.get("theme"))
-        for z_obj in replay_zones.values():
-            if isinstance(z_obj, dict):
-                _sync_rogue6_grid_zone(cur, theme, z_obj)
+        try:
+            clear_node_custom_level(player_data)
+            from . import studio_stories
+
+            studio_stories.clear_transient_story_overrides(player_data)
+        except Exception:
+            pass
+
+        theme = _safe_theme_id(player_data, archive_theme or None)
+        _rebuild_theme_modules_for_zones(cur, theme, replay_zones)
 
         node_count = sum(
             len(z.get("nodes") or {}) for z in replay_zones.values() if isinstance(z, dict)
@@ -2770,10 +2990,23 @@ def replay_archive(
             "needs_map_refresh": True,
         }
 
-    # No active run: convert archive to replayable pack & activate via Studio rules
+    # No active run: do NOT silently create & activate a persistent fallback pack unless opted in
+    if not allow_fallback_pack:
+        raise ValueError(
+            "No active roguelike run to apply archive map to; pass allow_fallback_pack=true to convert and activate a persistent replay pack"
+        )
+
+    base_replay_id = f"replay_{archive['id']}"[:64]
+    replay_pack_id = base_replay_id
+    if _pack_exists(replay_pack_id):
+        suffix = 2
+        while _pack_exists(f"{base_replay_id}_{suffix}"[:72]):
+            suffix += 1
+        replay_pack_id = f"{base_replay_id}_{suffix}"[:72]
+
     conv = convert_archive_to_pack(
         archive["id"],
-        pack_id=f"replay_{archive['id']}"[:72],
+        pack_id=replay_pack_id,
     )
     pack = conv["pack"]
     patch_rules: dict[str, Any] = {"active_pack_id": pack["id"]}
@@ -2787,6 +3020,7 @@ def replay_archive(
         "archive_id": archive["id"],
         "seed": seed,
         "applied_to_live": False,
+        "fallback_pack_activated": True,
         "pack_id": pack["id"],
         "pack": pack,
         "zone_count": len(pack.get("zones") or []),

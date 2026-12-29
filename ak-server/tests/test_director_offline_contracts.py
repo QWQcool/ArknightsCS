@@ -237,9 +237,18 @@ def test_live_zone_surgery_hot_splice_custom_rewards_and_victory_settle(isolated
     assert "rogue_5_recruit_ticket_warrior_sp" in item_ids
     assert pd["rlv2"]["current"]["player"]["property"]["shield"] >= 7  # 2 + 5
 
-    # 5. Trigger clear_run_on_win -> WAIT_SETTLE + real brief + auto-archive!
+    # 5. Trigger clear_run_on_win -> requires confirmed battle win (T3-P1-1), then WAIT_SETTLE + real brief + auto-archive!
+    assert sd_mod.handle_clear_run_on_win(pd, 1000, spliced_node) is False
+    pd["rlv2"]["current"]["game"]["_studio_last_battle_result"] = {
+        "win": True,
+        "zone": 1000,
+        "node_id": new_nid,
+        "consumed": False,
+    }
     cleared = sd_mod.handle_clear_run_on_win(pd, 1000, spliced_node)
     assert cleared is True
+    # Consumed once: repeated call must not re-trigger
+    assert sd_mod.handle_clear_run_on_win(pd, 1000, spliced_node) is False
     assert pd["rlv2"]["current"]["player"]["state"] == "WAIT_SETTLE"
     brief = pd["rlv2"]["current"]["record"]["brief"]
     assert brief["over"] is True
@@ -268,16 +277,32 @@ def test_rogue6_gridzone_sync_and_archive_convert_pack_report_card(isolated_dire
         if n.get("stage")
     ]
     assert zone_stages
+    # Add a battle report scoped to this player & run (T3-P2-9) plus an unrelated player report
+    pd["rlv2"]["current"]["game"]["_studio_run_id"] = "run_r6_9999"
+    pd["rlv2"]["current"]["game"]["_studio_fought_stages"] = [zone_stages[0]]
     br_mod.save_battle_report(
         {
             "stage_id": zone_stages[0],
             "mode": "rlv2",
             "duration_sec": 45.0,
             "victory": True,
+            "player_id": "tester",
+            "run_id": "run_r6_9999",
             "operators": [
                 {"char_id": "char_002_amiya", "damage": 32000, "dps": 711.1},
                 {"char_id": "char_504_rguard", "damage": 18000, "dps": 400.0},
             ],
+        }
+    )
+    br_mod.save_battle_report(
+        {
+            "stage_id": zone_stages[0],
+            "mode": "rlv2",
+            "duration_sec": 20.0,
+            "victory": True,
+            "player_id": "other_player",
+            "run_id": "other_run",
+            "operators": [{"char_id": "char_002_amiya", "damage": 999999, "dps": 50000.0}],
         }
     )
 

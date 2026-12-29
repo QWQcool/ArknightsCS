@@ -99,6 +99,7 @@
 
       this.activeModel = null;
       this.activeKey = "";
+      this.pendingKey = "";
       this.speed = 1.0;
       this.popoutEnabled = true;
       this.isDragging = false;
@@ -177,12 +178,19 @@
       }
     }
 
+    cancelPendingLoad() {
+      this.loadToken += 1;
+      this.pendingKey = "";
+    }
+
     setVisible(visible) {
       this.visible = Boolean(visible);
       if (this.canvas) {
         this.canvas.classList.toggle("is-hidden", !this.visible);
       }
       if (!this.visible) {
+        // Invalidate any in-flight Spine load so leaving Spine mode cannot be undone late
+        this.cancelPendingLoad();
         this._stopLoop();
         this._clearCanvas();
       } else if (this.activeModel && !this.pausedByVisibility) {
@@ -229,9 +237,48 @@
       return Boolean(this.activeModel);
     }
 
+    getActiveKey() {
+      return this.activeKey;
+    }
+
+    getPendingKey() {
+      return this.pendingKey;
+    }
+
     getActiveAnimations() {
       if (!this.activeModel) return [];
       return this.activeModel.animations.slice();
+    }
+
+    _disposeResources(glTextures, atlas) {
+      const disposed = new Set();
+      if (atlas && Array.isArray(atlas.pages)) {
+        for (let i = 0; i < atlas.pages.length; i += 1) {
+          const p = atlas.pages[i];
+          if (p && p.texture) disposed.add(p.texture);
+        }
+        if (typeof atlas.dispose === "function") {
+          try {
+            atlas.dispose();
+          } catch (_) {
+            // ignore disposal error
+          }
+        }
+      }
+      if (Array.isArray(glTextures)) {
+        for (let i = 0; i < glTextures.length; i += 1) {
+          const tex = glTextures[i];
+          if (!tex || disposed.has(tex)) continue;
+          disposed.add(tex);
+          try {
+            if (typeof tex.dispose === "function") {
+              tex.dispose();
+            }
+          } catch (_) {
+            // ignore disposal error
+          }
+        }
+      }
     }
 
     async load(baseUrl, manifestInput) {
@@ -249,183 +296,221 @@
 
       const token = ++this.loadToken;
       let manifest = manifestInput && typeof manifestInput === "object" ? manifestInput : null;
+      const initialSkel = manifest ? manifest.skel_file || "model.skel" : "";
+      const initialGen = manifest && manifest.generation ? String(manifest.generation) : "";
+      const reqKey = `${normBase}|${initialSkel}|${initialGen}`;
+      this.pendingKey = reqKey;
 
-      if (!manifest) {
-        const mRes = await fetch(joinUrl(normBase, "manifest.json"));
-        if (!mRes.ok) {
-          throw new Error(`Failed to fetch Spine manifest (${mRes.status})`);
-        }
-        manifest = await mRes.json();
-        if (token !== this.loadToken) return { stale: true };
-      }
-
-      const skelFile = manifest.skel_file || "model.skel";
-      const atlasFile = manifest.atlas_file || "model.atlas";
-      const isJson =
-        manifest.format === "json" || /\.json$/i.test(String(skelFile));
-
-      const [atlasResp, skelResp] = await Promise.all([
-        fetch(joinUrl(normBase, atlasFile)),
-        fetch(joinUrl(normBase, skelFile))
-      ]);
-      if (token !== this.loadToken) return { stale: true };
-
-      if (!atlasResp.ok) {
-        throw new Error(`Failed to fetch Spine atlas (${atlasResp.status})`);
-      }
-      if (!skelResp.ok) {
-        throw new Error(`Failed to fetch Spine skeleton (${skelResp.status})`);
-      }
-
-      const [atlasText, skelPayload] = await Promise.all([
-        atlasResp.text(),
-        isJson ? skelResp.json() : skelResp.arrayBuffer()
-      ]);
-      if (token !== this.loadToken) return { stale: true };
-
-      const pageNames = parseAtlasPageNames(atlasText);
-      const manifestTextures = Array.isArray(manifest.textures) ? manifest.textures : [];
-      const allTextureNames = Array.from(new Set([...pageNames, ...manifestTextures]));
-
-      const loadedImages = new Map();
-      await Promise.all(
-        allTextureNames.map(async (texName) => {
-          const img = await loadImageElement(joinUrl(normBase, texName));
-          loadedImages.set(texName, img);
-        })
-      );
-      if (token !== this.loadToken) return { stale: true };
-
-      // Build Spine WebGL textures and skeleton
-      const spine = global.spine;
-      const gl = this.gl;
-      const isPma = Boolean(manifest.pma);
-      const glTextures = [];
-
-      spine.webgl.GLTexture.DISABLE_UNPACK_PREMULTIPLIED_ALPHA_WEBGL = false;
-
-      const atlas = new spine.TextureAtlas(atlasText, (pagePath) => {
-        const cleanName = String(pagePath || "").trim();
-        let img = loadedImages.get(cleanName);
-        if (!img) {
-          const base = cleanName.replace(/^.*\//, "");
-          img = loadedImages.get(base) || loadedImages.values().next().value;
-        }
-        if (!img) {
-          throw new Error(`Missing atlas texture page: ${cleanName}`);
-        }
-        // Straight-alpha PNG (pma=false): premultiply on GPU upload once.
-        // Pre-multiplied PNG (pma=true): keep pixels untouched on upload.
-        gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, !isPma);
-        const isWebGL2 =
-          typeof global.WebGL2RenderingContext !== "undefined" &&
-          gl instanceof global.WebGL2RenderingContext;
-        const canMipMap = isWebGL2 || (isPowerOfTwo(img.width) && isPowerOfTwo(img.height));
-        const tex = new spine.webgl.GLTexture(this.context, img, canMipMap);
-        gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
-        glTextures.push(tex);
-        return tex;
-      });
-
-      const atlasLoader = new spine.AtlasAttachmentLoader(atlas);
-      const skeletonData = isJson
-        ? new spine.SkeletonJson(atlasLoader).readSkeletonData(skelPayload)
-        : new spine.SkeletonBinary(atlasLoader).readSkeletonData(new Uint8Array(skelPayload));
-
-      const skeleton = new spine.Skeleton(skeletonData);
-      skeleton.setToSetupPose();
-
-      const animNames = (skeletonData.animations || []).map((a) => a.name);
-      const idleAnim =
-        findAnimByCandidates(animNames, [
-          manifest.default_idle,
-          "Idle",
-          "Default",
-          "Relax",
-          "Stand"
-        ]) ||
-        animNames[0] ||
-        "";
-
-      let startAnim = findAnimByCandidates(animNames, [manifest.start_anim, "Start"]);
-      if (startAnim === idleAnim) startAnim = "";
-
-      const manifestInteracts = Array.isArray(manifest.interact_anims)
-        ? manifest.interact_anims
-        : [];
-      const interactAnims = [];
-      for (let i = 0; i < manifestInteracts.length; i += 1) {
-        const found = findAnimByCandidates(animNames, [manifestInteracts[i]]);
-        if (found && found !== idleAnim && !interactAnims.includes(found)) {
-          interactAnims.push(found);
-        }
-      }
-      if (interactAnims.length === 0) {
-        for (let i = 0; i < animNames.length; i += 1) {
-          const name = animNames[i];
-          if (name !== idleAnim && name !== startAnim) {
-            interactAnims.push(name);
+      try {
+        if (!manifest) {
+          const mRes = await fetch(joinUrl(normBase, "manifest.json"));
+          if (token !== this.loadToken) return { stale: true };
+          if (!mRes.ok) {
+            throw new Error(`Failed to fetch Spine manifest (${mRes.status})`);
           }
+          manifest = await mRes.json();
+          if (token !== this.loadToken) return { stale: true };
+        }
+
+        const skelFile = manifest.skel_file || "model.skel";
+        const atlasFile = manifest.atlas_file || "model.atlas";
+        const genTag = manifest.generation ? String(manifest.generation) : "";
+        const modelKey = `${normBase}|${skelFile}|${genTag}`;
+        this.pendingKey = modelKey;
+        const isJson =
+          manifest.format === "json" || /\.json$/i.test(String(skelFile));
+
+        const [atlasResp, skelResp] = await Promise.all([
+          fetch(joinUrl(normBase, atlasFile)),
+          fetch(joinUrl(normBase, skelFile))
+        ]);
+        if (token !== this.loadToken) return { stale: true };
+
+        if (!atlasResp.ok) {
+          throw new Error(`Failed to fetch Spine atlas (${atlasResp.status})`);
+        }
+        if (!skelResp.ok) {
+          throw new Error(`Failed to fetch Spine skeleton (${skelResp.status})`);
+        }
+
+        const [atlasText, skelPayload] = await Promise.all([
+          atlasResp.text(),
+          isJson ? skelResp.json() : skelResp.arrayBuffer()
+        ]);
+        if (token !== this.loadToken) return { stale: true };
+
+        const pageNames = parseAtlasPageNames(atlasText);
+        const manifestTextures = Array.isArray(manifest.textures) ? manifest.textures : [];
+        const allTextureNames = Array.from(new Set([...pageNames, ...manifestTextures]));
+
+        const loadedImages = new Map();
+        await Promise.all(
+          allTextureNames.map(async (texName) => {
+            const img = await loadImageElement(joinUrl(normBase, texName));
+            loadedImages.set(texName, img);
+          })
+        );
+        if (token !== this.loadToken) return { stale: true };
+
+        // Build Spine WebGL textures and skeleton; dispose partial GPU resources on any error or stale cancellation
+        const spine = global.spine;
+        const gl = this.gl;
+        const isPma = Boolean(manifest.pma);
+        const glTextures = [];
+        let atlas = null;
+
+        spine.webgl.GLTexture.DISABLE_UNPACK_PREMULTIPLIED_ALPHA_WEBGL = false;
+
+        let nextModel = null;
+        try {
+          atlas = new spine.TextureAtlas(atlasText, (pagePath) => {
+            const cleanName = String(pagePath || "").trim();
+            let img = loadedImages.get(cleanName);
+            if (!img) {
+              const base = cleanName.replace(/^.*\//, "");
+              img = loadedImages.get(base) || loadedImages.values().next().value;
+            }
+            if (!img) {
+              throw new Error(`Missing atlas texture page: ${cleanName}`);
+            }
+            // Straight-alpha PNG (pma=false): premultiply on GPU upload once.
+            // Pre-multiplied PNG (pma=true): keep pixels untouched on upload.
+            let tex = null;
+            try {
+              gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, !isPma);
+              const isWebGL2 =
+                typeof global.WebGL2RenderingContext !== "undefined" &&
+                gl instanceof global.WebGL2RenderingContext;
+              const canMipMap = isWebGL2 || (isPowerOfTwo(img.width) && isPowerOfTwo(img.height));
+              tex = new spine.webgl.GLTexture(this.context, img, canMipMap);
+              glTextures.push(tex);
+            } finally {
+              try {
+                gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+              } catch (_) {
+                // ignore GL pixelStore reset errors
+              }
+            }
+            return tex;
+          });
+
+          const atlasLoader = new spine.AtlasAttachmentLoader(atlas);
+          const skeletonData = isJson
+            ? new spine.SkeletonJson(atlasLoader).readSkeletonData(skelPayload)
+            : new spine.SkeletonBinary(atlasLoader).readSkeletonData(new Uint8Array(skelPayload));
+
+          const skeleton = new spine.Skeleton(skeletonData);
+          skeleton.setToSetupPose();
+
+          const animNames = (skeletonData.animations || []).map((a) => a.name);
+          const idleAnim =
+            findAnimByCandidates(animNames, [
+              manifest.default_idle,
+              "Idle",
+              "Default",
+              "Relax",
+              "Stand"
+            ]) ||
+            animNames[0] ||
+            "";
+
+          let startAnim = findAnimByCandidates(animNames, [manifest.start_anim, "Start"]);
+          if (startAnim === idleAnim) startAnim = "";
+
+          const manifestInteracts = Array.isArray(manifest.interact_anims)
+            ? manifest.interact_anims
+            : [];
+          const interactAnims = [];
+          for (let i = 0; i < manifestInteracts.length; i += 1) {
+            const found = findAnimByCandidates(animNames, [manifestInteracts[i]]);
+            if (found && found !== idleAnim && !interactAnims.includes(found)) {
+              interactAnims.push(found);
+            }
+          }
+          if (interactAnims.length === 0) {
+            for (let i = 0; i < animNames.length; i += 1) {
+              const name = animNames[i];
+              if (name !== idleAnim && name !== startAnim) {
+                interactAnims.push(name);
+              }
+            }
+          }
+
+          const stateData = new spine.AnimationStateData(skeletonData);
+          stateData.defaultMix = 0.25;
+          const state = new spine.AnimationState(stateData);
+
+          // Compute stable bounding box on Idle pose for Auto-Framing
+          const bounds = this._measureIdleBounds(skeleton, state, idleAnim);
+          const autoScale = this._computeAutoScale(bounds);
+
+          // Start with Start -> Idle if present, else straight into looping Idle
+          state.clearTracks();
+          skeleton.setToSetupPose();
+          if (startAnim && idleAnim) {
+            state.setAnimation(0, startAnim, false);
+            state.addAnimation(0, idleAnim, true, 0);
+          } else if (idleAnim) {
+            state.setAnimation(0, idleAnim, true);
+          }
+          state.update(0);
+          state.apply(skeleton);
+
+          if (token !== this.loadToken) {
+            this._disposeResources(glTextures, atlas);
+            return { stale: true };
+          }
+
+          nextModel = {
+            key: modelKey,
+            id: manifest.id || "",
+            atlas,
+            glTextures,
+            skeleton,
+            state,
+            bounds,
+            autoScale,
+            animations: animNames,
+            idleAnim,
+            startAnim,
+            interactAnims,
+            interactCursor: 0
+          };
+        } catch (buildErr) {
+          this._disposeResources(glTextures, atlas);
+          throw buildErr;
+        }
+
+        // Dispose previous active model cleanly before swapping
+        this._disposeActiveModel();
+        this.activeModel = nextModel;
+        this.activeKey = nextModel.key;
+        if (this.pendingKey === modelKey) {
+          this.pendingKey = "";
+        }
+
+        this._applySkeletonLayout(nextModel);
+        this.setVisible(true);
+        this.renderFrame(0);
+        if (!this.pausedByVisibility) {
+          this.lastFrameMs = 0;
+          this._startLoop();
+        }
+
+        return {
+          stale: false,
+          id: nextModel.id,
+          key: nextModel.key,
+          animations: nextModel.animations,
+          idleAnim: nextModel.idleAnim,
+          interactAnims: nextModel.interactAnims,
+          bounds: nextModel.bounds
+        };
+      } finally {
+        if (token === this.loadToken) {
+          this.pendingKey = "";
         }
       }
-
-      const stateData = new spine.AnimationStateData(skeletonData);
-      stateData.defaultMix = 0.25;
-      const state = new spine.AnimationState(stateData);
-
-      // Compute stable bounding box on Idle pose for Auto-Framing
-      const bounds = this._measureIdleBounds(skeleton, state, idleAnim);
-      const autoScale = this._computeAutoScale(bounds);
-
-      // Start with Start -> Idle if present, else straight into looping Idle
-      state.clearTracks();
-      skeleton.setToSetupPose();
-      if (startAnim && idleAnim) {
-        state.setAnimation(0, startAnim, false);
-        state.addAnimation(0, idleAnim, true, 0);
-      } else if (idleAnim) {
-        state.setAnimation(0, idleAnim, true);
-      }
-      state.update(0);
-      state.apply(skeleton);
-
-      const nextModel = {
-        key: `${normBase}|${skelFile}`,
-        id: manifest.id || "",
-        atlas,
-        glTextures,
-        skeleton,
-        state,
-        bounds,
-        autoScale,
-        animations: animNames,
-        idleAnim,
-        startAnim,
-        interactAnims,
-        interactCursor: 0
-      };
-
-      // Dispose previous active model cleanly before swapping
-      this._disposeActiveModel();
-      this.activeModel = nextModel;
-      this.activeKey = nextModel.key;
-
-      this._applySkeletonLayout(nextModel);
-      this.setVisible(true);
-      this.renderFrame(0);
-      if (!this.pausedByVisibility) {
-        this.lastFrameMs = 0;
-        this._startLoop();
-      }
-
-      return {
-        stale: false,
-        id: nextModel.id,
-        animations: animNames,
-        idleAnim,
-        interactAnims,
-        bounds
-      };
     }
 
     _measureIdleBounds(skeleton, state, idleAnim) {
@@ -588,26 +673,11 @@
       if (!m) return;
       this.activeModel = null;
       this.activeKey = "";
-      if (Array.isArray(m.glTextures)) {
-        for (let i = 0; i < m.glTextures.length; i += 1) {
-          try {
-            m.glTextures[i].dispose();
-          } catch (_) {
-            // ignore disposal error
-          }
-        }
-      }
-      if (m.atlas && typeof m.atlas.dispose === "function") {
-        try {
-          m.atlas.dispose();
-        } catch (_) {
-          // ignore
-        }
-      }
+      this._disposeResources(m.glTextures, m.atlas);
     }
 
     unload() {
-      this.loadToken += 1;
+      this.cancelPendingLoad();
       this._stopLoop();
       this._disposeActiveModel();
       this._clearCanvas();

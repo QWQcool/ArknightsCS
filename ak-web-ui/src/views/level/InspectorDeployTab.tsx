@@ -24,6 +24,8 @@ import type {
 
 export interface InspectorDeployTabProps {
   level: AkLevel;
+  isPersistedClean: boolean;
+  persistedGuardReason?: string;
   bindings: LevelBinding[];
   simConfig: SimulatorBridgeConfig;
   simStatus: { online: boolean | null; latencyMs: number | null; label: string };
@@ -42,6 +44,8 @@ export interface InspectorDeployTabProps {
 
 export const InspectorDeployTab: React.FC<InspectorDeployTabProps> = ({
   level,
+  isPersistedClean,
+  persistedGuardReason,
   bindings,
   simConfig,
   simStatus,
@@ -179,6 +183,11 @@ export const InspectorDeployTab: React.FC<InspectorDeployTabProps> = ({
         )}
 
         {/* Bind Action */}
+        {!isPersistedClean && (
+          <div className="px-2 py-1.5 bg-[var(--accent-amber-soft)] border border-[var(--accent-amber-border)] rounded-[2px] text-[10.5px] text-[var(--accent-amber)] leading-snug">
+            {persistedGuardReason || "请先保存当前关卡草稿，再执行实机挂载或导出目录写入"}
+          </div>
+        )}
         <div className="flex items-center gap-1.5">
           <Input
             id="studio-level-bind-stage"
@@ -193,7 +202,8 @@ export const InspectorDeployTab: React.FC<InspectorDeployTabProps> = ({
             size="xs"
             variant="primary"
             loading={bindingBusy}
-            disabled={!bindStageId.trim() || !level.id.trim()}
+            disabled={!bindStageId.trim() || !isPersistedClean}
+            title={!isPersistedClean ? persistedGuardReason : undefined}
             onClick={() => void handleBind()}
             className="h-[28px] shrink-0"
           >
@@ -350,7 +360,8 @@ export const InspectorDeployTab: React.FC<InspectorDeployTabProps> = ({
           <Button
             size="xs"
             variant="secondary"
-            disabled={simBusy}
+            disabled={simBusy || !isPersistedClean}
+            title={!isPersistedClean ? persistedGuardReason : undefined}
             onClick={() => void withSimBusy(onWriteToSimDir)}
           >
             <FolderOutput size={11} />

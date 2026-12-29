@@ -51,6 +51,22 @@ thread_local ActiveLoad t_activeLoad;
 thread_local bool       t_inABLoad = false;
 thread_local bool       t_inCtrlLoad = false;
 
+struct ScopedBoolFlag {
+    bool &flag;
+    explicit ScopedBoolFlag(bool &f) : flag(f) { flag = true; }
+    ~ScopedBoolFlag() { flag = false; }
+    ScopedBoolFlag(const ScopedBoolFlag &) = delete;
+    ScopedBoolFlag &operator=(const ScopedBoolFlag &) = delete;
+};
+
+struct ScopedActiveLoadReset {
+    ActiveLoad &slot;
+    explicit ScopedActiveLoadReset(ActiveLoad &s) : slot(s) { slot = ActiveLoad{}; }
+    ~ScopedActiveLoadReset() { slot = ActiveLoad{}; }
+    ScopedActiveLoadReset(const ScopedActiveLoadReset &) = delete;
+    ScopedActiveLoadReset &operator=(const ScopedActiveLoadReset &) = delete;
+};
+
 std::mutex                                          g_mu;
 Config                                              g_cfg;
 Status                                              g_status;
@@ -901,7 +917,7 @@ Il2CppObject *HandleABLoad(Il2CppObject *self, Il2CppString *pathStr, const Meth
     if (!g_enabled.load(std::memory_order_acquire) || t_inABLoad || !pathStr)
         return callOrig(pathStr);
 
-    t_inABLoad = true;
+    ScopedBoolFlag abGuard(t_inABLoad);
     Il2CppString *effectivePath = pathStr;
 
     std::string rawPath = ir::DotNetStringToUtf8((Il2CppObject *)pathStr);
@@ -943,9 +959,7 @@ Il2CppObject *HandleABLoad(Il2CppObject *self, Il2CppString *pathStr, const Meth
         }
     }
 
-    Il2CppObject *res = callOrig(effectivePath);
-    t_inABLoad = false;
-    return res;
+    return callOrig(effectivePath);
 }
 
 Il2CppObject *DetourABLoadInst(Il2CppObject *self, Il2CppString *pathStr, const MethodInfo *method)
@@ -978,8 +992,8 @@ Il2CppObject *HandleCtrlLoad(Il2CppObject *self, void *skinArg, Il2CppObject *pa
     if (!g_enabled.load(std::memory_order_acquire) || t_inCtrlLoad)
         return callOrig();
 
-    t_inCtrlLoad = true;
-    t_activeLoad = ActiveLoad{};
+    ScopedBoolFlag ctrlGuard(t_inCtrlLoad);
+    ScopedActiveLoadReset activeGuard(t_activeLoad);
 
     Il2CppObject *img = callOrig();
     if (img)
@@ -1052,8 +1066,6 @@ Il2CppObject *HandleCtrlLoad(Il2CppObject *self, void *skinArg, Il2CppObject *pa
         }
     }
 
-    t_activeLoad = ActiveLoad{};
-    t_inCtrlLoad = false;
     return img;
 }
 

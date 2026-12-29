@@ -14,6 +14,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 
 #include <imgui.h>
 
@@ -66,6 +67,7 @@ volatile LONG g_classFromNameInFlight = 0;
 volatile LONG g_imguiSynced = 0;
 volatile LONG g_imguiAllocSynced = 0;
 
+std::mutex    g_statusMu;
 char          g_statusText[128] = "initializing";
 
 using ClassFromNameFn = Il2CppClass *(*)(Il2CppImage *, const char *, const char *);
@@ -74,6 +76,7 @@ void *g_origClassFromNameRaw = nullptr;
 void SetStatusText(const char *s)
 {
     if (!s) return;
+    std::lock_guard<std::mutex> lk(g_statusMu);
     strncpy(g_statusText, s, sizeof(g_statusText) - 1);
     g_statusText[sizeof(g_statusText) - 1] = 0;
 }
@@ -160,7 +163,10 @@ Il2CppClass *DetourClassFromName(Il2CppImage *image, const char *ns, const char 
         ~InFlightScope() { InterlockedDecrement(&g_classFromNameInFlight); }
     } scope;
     InterlockedIncrement(&g_classFromNameHits);
-    AkMod_OnGameThread();
+    // T5-P1-6: il2cpp_class_from_name can run on worker/loader threads; only pump main-thread
+    // game callbacks when executing on the captured Unity main thread.
+    if (ArkTaskBusIsMainThread())
+        AkMod_OnGameThread();
     ClassFromNameFn orig = reinterpret_cast<ClassFromNameFn>(
         __atomic_load_n(&g_origClassFromNameRaw, __ATOMIC_ACQUIRE));
     return orig ? orig(image, ns, name) : nullptr;
@@ -247,6 +253,21 @@ DWORD WINAPI ModWorkerThread(LPVOID)
 
     if (!InterlockedCompareExchange(&g_stop, 0, 0))
     {
+        // Capture Unity main thread TID early if game HWND is already created
+        if (ArkTaskBusMainThread() == 0 && g_api.get_game_hwnd)
+        {
+            HWND hw = (HWND)g_api.get_game_hwnd();
+            if (hw && IsWindow(hw))
+            {
+                DWORD tid = GetWindowThreadProcessId(hw, nullptr);
+                if (tid)
+                {
+                    ArkTaskBusSetMainThread(tid);
+                    Log("[mod] Unity main thread TID captured early from HWND: %lu", (unsigned long)tid);
+                }
+            }
+        }
+
         // 6. Install class_from_name game-thread detour (publishes trampoline before patching bytes)
         if (ir::Api().il2cpp_class_from_name)
         {
@@ -386,7 +407,11 @@ RuntimeStats GetRuntimeStats()
     s.class_from_name_hits = (long)InterlockedCompareExchange(&g_classFromNameHits, 0, 0);
     s.generation = (g_apiValid && g_api.get_generation) ? g_api.get_generation() : 0U;
     s.imgui_ctx_synced = InterlockedCompareExchange(&g_imguiSynced, 0, 0) != 0;
-    strncpy(s.status_text, g_statusText, sizeof(s.status_text) - 1);
+    {
+        std::lock_guard<std::mutex> lk(g_statusMu);
+        strncpy(s.status_text, g_statusText, sizeof(s.status_text) - 1);
+        s.status_text[sizeof(s.status_text) - 1] = 0;
+    }
     return s;
 }
 

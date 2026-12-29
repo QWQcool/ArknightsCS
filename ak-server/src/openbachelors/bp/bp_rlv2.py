@@ -1,12 +1,13 @@
 from contextlib import contextmanager
 from enum import Enum
 from copy import deepcopy
+import math
 import random
 import re
 import time
+from uuid import uuid4
 
-from fastapi import APIRouter
-from fastapi import Request, Response
+from fastapi import APIRouter, HTTPException, Request, Response
 
 from ..const.json_const import true, false, null
 from ..const.filepath import (
@@ -40,6 +41,118 @@ THEME_OFFICIAL_ZONES = {
 }
 
 router = APIRouter()
+
+
+def _parse_strict_int(val, field_name: str = "value") -> int:
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise ValueError(f"{field_name} must be an integer")
+    return val
+
+
+def _split_template_content(content):
+    """Normalize template content markers into (base_content, is_zone_end)."""
+    if content is None:
+        return None, False
+    if content in ("EXIT", "SKY_EXIT"):
+        return "FINAL", True
+    if content == "PORTAL":
+        return "PORTAL", True
+    if content == "FINAL":
+        return "FINAL", False
+    if isinstance(content, str) and content.endswith("_EXIT"):
+        base = content[: -len("_EXIT")]
+        return (base or None), True
+    return content, False
+
+
+def _extract_request_seed(request_json: dict) -> tuple[bool, str]:
+    """Distinguish missing seed from numeric 0 ('0') and explicit empty string ('')."""
+    if not isinstance(request_json, dict):
+        return False, ""
+    if "seed" in request_json and request_json["seed"] is not None:
+        raw = request_json["seed"]
+        if isinstance(raw, bool):
+            return False, ""
+        return True, str(raw).strip()
+    if "seedStr" in request_json and request_json["seedStr"] is not None:
+        raw = request_json["seedStr"]
+        if isinstance(raw, bool):
+            return False, ""
+        return True, str(raw).strip()
+    return False, ""
+
+
+def _cleanup_transient_run_overrides(player_data) -> None:
+    """Clear per-player/run transient level and story overrides cleanly."""
+    try:
+        from ..admin import studio_director, studio_stories
+
+        studio_director.clear_node_custom_level(player_data)
+        studio_stories.clear_transient_story_overrides(player_data)
+    except Exception:
+        pass
+
+
+def _find_persisted_zone_and_node(player_data, zone_idx, node_idx, pos=None):
+    """Safely look up (zone_plain, node_plain) from persisted OverlayJson without .get()."""
+    try:
+        zones_ov = player_data["rlv2"]["current"]["map"]["zones"]
+        zones_plain = zones_ov.copy() if hasattr(zones_ov, "copy") else zones_ov
+        if not isinstance(zones_plain, dict):
+            return None, None
+        z_plain = zones_plain.get(str(zone_idx))
+        if not isinstance(z_plain, dict):
+            return None, None
+        nodes_plain = z_plain.get("nodes") or {}
+        if not isinstance(nodes_plain, dict):
+            return z_plain, None
+        nd = nodes_plain.get(str(node_idx))
+        if isinstance(nd, dict):
+            return z_plain, nd
+        if isinstance(pos, dict) and "x" in pos and "y" in pos:
+            px, py = pos["x"], pos["y"]
+            for cand in nodes_plain.values():
+                if isinstance(cand, dict):
+                    cpos = cand.get("pos")
+                    if isinstance(cpos, dict) and cpos.get("x") == px and cpos.get("y") == py:
+                        return z_plain, cand
+        return z_plain, None
+    except Exception:
+        return None, None
+
+
+def _record_fought_stage(player_data, stage_id: str) -> None:
+    sid = str(stage_id or "").strip()
+    if not sid:
+        return
+    try:
+        game = player_data["rlv2"]["current"]["game"]
+        if game is None:
+            return
+        raw = game["_studio_fought_stages"] if "_studio_fought_stages" in game else []
+        lst = list(raw.copy() if hasattr(raw, "copy") else (raw or []))
+        if sid not in lst:
+            lst.append(sid)
+            game["_studio_fought_stages"] = lst
+    except Exception:
+        pass
+
+
+def _is_active_rlv2_run(player_data) -> bool:
+    try:
+        from ..admin.snapshots import is_rlv2_active
+
+        cur = player_data["rlv2"]["current"]
+        cur_plain = cur.copy() if hasattr(cur, "copy") else cur
+        return is_rlv2_active(cur_plain)
+    except Exception:
+        return False
+
+
+def _replace_rlv2_current(player_data, new_current: dict) -> None:
+    from ..admin.snapshots import replace_overlay_dict
+
+    replace_overlay_dict(player_data["rlv2"], "current", new_current)
 
 
 @contextmanager
@@ -126,7 +239,7 @@ class Rlv2BasicManager:
 
     def rlv2_createGame(self):
         mode = self.request_json["mode"]
-        mode_grade = self.request_json["modeGrade"]
+        mode_grade = _parse_strict_int(self.request_json["modeGrade"], "modeGrade")
 
         roguelike_topic_table = const_json_loader[ROGUELIKE_TOPIC_TABLE]
 
@@ -159,16 +272,33 @@ class Rlv2BasicManager:
             [k for k, v in roguelike_topic_table["details"][self.theme_id]["endings"]]
         )
 
-        # Studio D2: 初始化本局确定性随机种子
+        # Studio D2: 初始化本局确定性随机种子（优先玩家专属种子，再回退全局 Studio 规则，最后随机生成）
         run_seed = ""
+        player_seed_used = False
         try:
-            from ..admin import studio_director, studio_roguelike
-
-            run_seed = str(studio_roguelike.get_studio_rules().get("custom_seed") or "").strip()
-            if not run_seed:
-                run_seed = studio_director.generate_run_seed()
+            extra_save = getattr(self.player_data, "extra_save", None)
+            extra_obj = getattr(extra_save, "save_obj", None) if extra_save is not None else None
+            if isinstance(extra_obj, dict):
+                raw_pseed = extra_obj.get("_rlv2_player_seed")
+                if raw_pseed is not None and str(raw_pseed).strip() != "":
+                    run_seed = str(raw_pseed).strip()
+                    player_seed_used = True
         except Exception:
-            run_seed = f"AK-{random.randint(0, 0xFFFF):04X}-{random.randint(0, 0xFFFF):04X}"
+            pass
+        if not run_seed:
+            try:
+                from ..admin import studio_director, studio_roguelike
+
+                raw_rule_seed = studio_roguelike.get_studio_rules().get("custom_seed")
+                if raw_rule_seed is not None and str(raw_rule_seed).strip() != "":
+                    run_seed = str(raw_rule_seed).strip()
+                else:
+                    run_seed = studio_director.generate_run_seed()
+            except Exception:
+                run_seed = f"AK-{random.randint(0, 0xFFFF):04X}-{random.randint(0, 0xFFFF):04X}"
+
+        _cleanup_transient_run_overrides(self.player_data)
+        run_uuid = str(uuid4())
 
         rlv2_obj = {
             "player": {
@@ -244,12 +374,15 @@ class Rlv2BasicManager:
                 "exploreTool": {},
             },
             "game": {
+                "theme": self.theme_id,
                 "mode": mode,
                 "predefined": null,
                 "outer": {"support": false},
                 "start": 1700000000,
+                "_studio_run_id": run_uuid,
                 "_studio_start_ts": int(time.time()),
                 "_studio_seed": run_seed,
+                "_studio_player_seed": player_seed_used,
                 "seed": run_seed,
                 "modeGrade": mode_grade,
                 "equivalentGrade": mode_grade,
@@ -259,37 +392,46 @@ class Rlv2BasicManager:
             "module": {},
         }
 
-        self.player_data["rlv2"]["current"] = rlv2_obj
+        _replace_rlv2_current(self.player_data, rlv2_obj)
+        try:
+            extra_save = getattr(self.player_data, "extra_save", None)
+            if extra_save is not None and isinstance(extra_save.save_obj, dict):
+                extra_save.save_obj.pop("_rlv2_last_settled_brief", None)
+        except Exception:
+            pass
 
     def rlv2_giveUpGame(self):
-        self.player_data["rlv2"]["current"] = {
-            "player": null,
-            "map": null,
-            "troop": null,
-            "inventory": null,
-            "game": null,
-            "buff": null,
-            "module": null,
-            "record": null,
-        }
+        _cleanup_transient_run_overrides(self.player_data)
+        _replace_rlv2_current(
+            self.player_data,
+            {
+                "player": null,
+                "map": null,
+                "troop": null,
+                "inventory": null,
+                "game": null,
+                "buff": null,
+                "module": null,
+                "record": null,
+            },
+        )
 
     def rlv2_setSeed(self):
-        seed = str(
-            self.request_json.get("seed")
-            or self.request_json.get("seedStr")
-            or ""
-        ).strip()
-        cur = self.player_data["rlv2"]["current"]
-        if cur is not None and cur["game"] is not None:
+        present, seed = _extract_request_seed(self.request_json)
+        if not present:
+            seed = ""
+        try:
+            extra_save = getattr(self.player_data, "extra_save", None)
+            if extra_save is not None and isinstance(extra_save.save_obj, dict):
+                extra_save.save_obj["_rlv2_player_seed"] = seed
+        except Exception:
+            pass
+        if _is_active_rlv2_run(self.player_data):
+            cur = self.player_data["rlv2"]["current"]
             cur["game"]["_studio_seed"] = seed
             cur["game"]["seed"] = seed
-        if seed:
-            try:
-                from ..admin import studio_roguelike
-
-                studio_roguelike.update_studio_rules({"custom_seed": seed})
-            except Exception:
-                pass
+            cur["game"]["_studio_player_seed"] = bool(seed)
+            cur["game"]["_studio_seed_cleared"] = (present and seed == "")
         self.response["seed"] = seed
 
     def rlv2_chooseInitialRelic(self):
@@ -903,8 +1045,47 @@ class Rlv2BasicManager:
             },
         }
 
+    def get_zone_entrance_pos_from_zone(self, zone_obj):
+        """从已持久化的层节点推导入口坐标：优先显式入口节点(type=2^28)，否则取最小 (x, y)。"""
+        if zone_obj is None:
+            return None
+        z_plain = zone_obj.copy() if hasattr(zone_obj, "copy") else zone_obj
+        if not isinstance(z_plain, dict):
+            return None
+        nodes = z_plain.get("nodes") or {}
+        if not isinstance(nodes, dict) or not nodes:
+            return None
+        entry_pool = []
+        all_pool = []
+        for nd in nodes.values():
+            nd_plain = nd.copy() if hasattr(nd, "copy") else nd
+            if not isinstance(nd_plain, dict):
+                continue
+            pos = nd_plain.get("pos")
+            pos_plain = pos.copy() if hasattr(pos, "copy") else pos
+            if not isinstance(pos_plain, dict) or "x" not in pos_plain or "y" not in pos_plain:
+                continue
+            coord = (int(pos_plain["x"]), int(pos_plain["y"]))
+            all_pool.append(coord)
+            if int(nd_plain.get("type") or 0) == 268435456:
+                entry_pool.append(coord)
+        pool = entry_pool or all_pool
+        if not pool:
+            return None
+        bx, by = min(pool)
+        return {"x": bx, "y": by}
+
     def get_zone_entrance_pos(self, zone_num):
-        """层入口坐标：x 最小（并列取 y 最小）的节点"""
+        """层入口坐标：优先读取已持久化目标层 nodes，回退模板最小 (x, y)。"""
+        zone_idx = self.get_zone_idx(zone_num)
+        try:
+            zones_ov = self.player_data["rlv2"]["current"]["map"]["zones"]
+            if str(zone_idx) in zones_ov:
+                pos = self.get_zone_entrance_pos_from_zone(zones_ov[str(zone_idx)])
+                if pos is not None:
+                    return pos
+        except Exception:
+            pass
         template = self.get_template_for_zone(zone_num)
         best = min(template, key=lambda e: (e[1][0], e[1][1]))
         return {"x": best[1][0], "y": best[1][1]}
@@ -1358,10 +1539,28 @@ class Rlv2BasicManager:
         return None
 
     def rlv2_moveTo(self):
-        cursor_pos = self.request_json["to"]
+        self._advanced_on_move_to = False
+        cursor_pos = self.request_json.get("to")
+        if (
+            not isinstance(cursor_pos, dict)
+            or "x" not in cursor_pos
+            or "y" not in cursor_pos
+            or isinstance(cursor_pos["x"], bool)
+            or isinstance(cursor_pos["y"], bool)
+            or not isinstance(cursor_pos["x"], int)
+            or not isinstance(cursor_pos["y"], int)
+        ):
+            raise HTTPException(status_code=400, detail="Invalid moveTo target position")
         self.player_data["rlv2"]["current"]["player"]["cursor"]["position"] = cursor_pos
+        try:
+            from ..admin import studio_director
 
-        content_kind = self.get_node_content_kind()
+            studio_director.clear_node_custom_level(self.player_data)
+        except Exception:
+            pass
+
+        raw_kind = self.get_node_content_kind()
+        content_kind, _ = _split_template_content(raw_kind)
         if content_kind == "SHOP":
             self.move_to_shop()
             return
@@ -1379,6 +1578,27 @@ class Rlv2BasicManager:
             return
         if content_kind == "TREASURE":
             self.grant_random_relic()
+            try:
+                from ..admin import studio_director
+
+                studio_director.apply_node_custom_rewards_on_move_to(
+                    self.player_data, self.theme_id
+                )
+            except Exception:
+                pass
+            zone_idx = self.player_data["rlv2"]["current"]["player"]["cursor"]["zone"]
+            node_idx = self.get_node_idx(cursor_pos["x"], cursor_pos["y"])
+            _, cur_node = _find_persisted_zone_and_node(
+                self.player_data, zone_idx, node_idx, cursor_pos
+            )
+            has_node_story = bool(cur_node and cur_node.get("_studio_story_id"))
+            if (
+                not has_node_story
+                and cur_node is not None
+                and (cur_node.get("zone_end") or cur_node.get("_studio_clear_on_win"))
+            ):
+                self.leave_node()
+                self._advanced_on_move_to = True
             return
 
         node_type_int = self.get_current_node_type_int()
@@ -1463,7 +1683,10 @@ class Rlv2BasicManager:
             )
         self.response["result"] = 1
         player["pending"] = []
-        player["state"] = "WAIT_MOVE"
+        game = self.player_data["rlv2"]["current"]["game"]
+        has_victory = bool(game is not None and "_studio_victory" in game and game["_studio_victory"])
+        if player["state"] != "WAIT_SETTLE" and not has_victory:
+            player["state"] = "WAIT_MOVE"
 
     def apply_dice_mutation(self, mutation_id, char_ids):
         # 主题钩子：骰子突变上身（rogue_2=排异反应写干员 charBuff），其他主题无
@@ -1823,10 +2046,19 @@ class Rlv2BasicManager:
 
         sold_idx_lst = []
 
-        for good_idx in self.request_json["buy"]:
-            good_idx = int(good_idx)
+        for raw_good_idx in self.request_json.get("buy") or []:
+            try:
+                good_idx = int(raw_good_idx)
+            except (TypeError, ValueError):
+                continue
+            shop_pending = self.get_shop_pending()
+            if shop_pending is null:
+                break
+            goods_lst = shop_pending["content"]["shop"]["goods"]
+            if good_idx < 0 or good_idx >= len(goods_lst):
+                continue
 
-            good_obj = shop_pending["content"]["shop"]["goods"][good_idx]
+            good_obj = goods_lst[good_idx]
 
             if "_sold" in good_obj and good_obj["_sold"]:
                 continue
@@ -1836,11 +2068,15 @@ class Rlv2BasicManager:
             if price_id == gold_id and price_count > 0:
                 if prop["gold"] < price_count:
                     continue
-                prop["gold"] -= price_count
 
             sold_idx_lst.append(good_idx)
 
-            self.mark_shop_goods_sold(sold_idx_lst)
+            if not self.mark_shop_goods_sold(sold_idx_lst):
+                sold_idx_lst.pop()
+                continue
+
+            if price_id == gold_id and price_count > 0:
+                prop["gold"] -= price_count
 
             good_id = good_obj["itemId"]
 
@@ -1902,7 +2138,7 @@ class Rlv2BasicManager:
                     "ts": 1700000000,
                 }
 
-    def write_shop_pending(self, goods, refresh_cnt=0):
+    def write_shop_pending(self, goods, refresh_cnt=None):
         # pending 树深层为只读包装视图，这里用 .copy() 导出纯对象、
         # 整体重建 pending 列表后写回
         player = self.player_data["rlv2"]["current"]["player"]
@@ -1911,19 +2147,24 @@ class Rlv2BasicManager:
 
         shop_pending_idx = None
         for i, pending_obj in enumerate(pending_plain):
-            if pending_obj["type"] == "SHOP":
+            if pending_obj.get("type") in ("SHOP", "BATTLE_SHOP"):
                 shop_pending_idx = i
                 break
         if shop_pending_idx is None:
-            return
+            return False
 
         shop_src = pending_plain[shop_pending_idx]["content"]["shop"]
+        effective_refresh = (
+            int(shop_src.get("refreshCnt", 0))
+            if refresh_cnt is None
+            else int(refresh_cnt)
+        )
         new_shop = {
             "bank": dict(shop_src["bank"]),
             "id": shop_src["id"],
             "goods": goods,
             "_done": bool(shop_src["_done"]),
-            "refreshCnt": refresh_cnt,
+            "refreshCnt": effective_refresh,
         }
         pending_plain[shop_pending_idx] = {
             "index": pending_plain[shop_pending_idx]["index"],
@@ -1932,12 +2173,18 @@ class Rlv2BasicManager:
         }
 
         player["pending"] = pending_plain
+        return True
 
     def mark_shop_goods_sold(self, sold_idx_lst):
-        shop_src = self.get_shop_pending()["content"]["shop"]
+        shop_pending = self.get_shop_pending()
+        if shop_pending is null:
+            return False
+        shop_src = shop_pending["content"]["shop"]
+        prev_refresh_cnt = int(shop_src.get("refreshCnt", 0))
 
         new_goods = []
         for gi, good_obj in enumerate(shop_src["goods"]):
+            already_sold = bool(good_obj.get("_sold", False))
             new_goods.append(
                 {
                     "index": good_obj["index"],
@@ -1948,11 +2195,11 @@ class Rlv2BasicManager:
                     "origCost": good_obj["origCost"],
                     "displayPriceChg": bool(good_obj["displayPriceChg"]),
                     "_retainDiscount": good_obj["_retainDiscount"],
-                    "_sold": true if gi in sold_idx_lst else false,
+                    "_sold": true if (already_sold or gi in sold_idx_lst) else false,
                 }
             )
 
-        self.write_shop_pending(new_goods)
+        return self.write_shop_pending(new_goods, refresh_cnt=prev_refresh_cnt)
 
     def rlv2_refreshShop(self):
         player = self.player_data["rlv2"]["current"]["player"]
@@ -1964,7 +2211,7 @@ class Rlv2BasicManager:
         # 官方规则（PRTS）：首次刷新 4 源石锭，每次 +4，单节点最多 4 次
         refresh_cnt = 0
         if "refreshCnt" in shop_pending["content"]["shop"]:
-            refresh_cnt = shop_pending["content"]["shop"]["refreshCnt"]
+            refresh_cnt = int(shop_pending["content"]["shop"]["refreshCnt"] or 0)
         if refresh_cnt >= 4:
             return
 
@@ -1972,9 +2219,9 @@ class Rlv2BasicManager:
         prop = player["property"]
         if prop["gold"] < refresh_cost:
             return
-        prop["gold"] -= refresh_cost
 
-        self.write_shop_pending(self.get_good_lst(), refresh_cnt + 1)
+        if self.write_shop_pending(self.get_good_lst(), refresh_cnt + 1):
+            prop["gold"] -= refresh_cost
 
     def rlv2_bankPut(self):
         roguelike_topic_table = const_json_loader[ROGUELIKE_TOPIC_TABLE]
@@ -2091,22 +2338,32 @@ class Rlv2BasicManager:
     def get_difficulty_buff_lst(self, mode_grade):
         difficulty_buff_lst = []
 
+        if isinstance(mode_grade, bool) or not isinstance(mode_grade, (int, float)):
+            return difficulty_buff_lst
+        if isinstance(mode_grade, float) and not math.isfinite(mode_grade):
+            return difficulty_buff_lst
+        target_grade = int(mode_grade)
+
         rlv2_data = const_json_loader[RLV2_DATA]
 
         if self.theme_id in rlv2_data["difficulty_buff_lst"]:
-            while (
-                str(mode_grade) not in rlv2_data["difficulty_buff_lst"][self.theme_id]
-            ):
-                mode_grade -= 1
-            for i, child_mode_grade in rlv2_data["difficulty_buff_lst"][self.theme_id][
-                str(mode_grade)
-            ]["child_mode_grade_lst"]:
-                difficulty_buff_lst += rlv2_data["difficulty_buff_lst"][self.theme_id][
-                    str(child_mode_grade)
-                ]["buff_lst"].copy()
-            difficulty_buff_lst += rlv2_data["difficulty_buff_lst"][self.theme_id][
-                str(mode_grade)
-            ]["buff_lst"].copy()
+            theme_grades = rlv2_data["difficulty_buff_lst"][self.theme_id]
+            numeric_grades = []
+            for grade_k, _ in theme_grades:
+                try:
+                    numeric_grades.append(int(grade_k))
+                except (TypeError, ValueError):
+                    continue
+            eligible = [g for g in numeric_grades if g <= target_grade]
+            if not eligible:
+                return difficulty_buff_lst
+            matched_grade = max(eligible)
+            matched_obj = theme_grades[str(matched_grade)]
+            for i, child_mode_grade in matched_obj["child_mode_grade_lst"]:
+                child_key = str(int(child_mode_grade))
+                if child_key in theme_grades:
+                    difficulty_buff_lst += theme_grades[child_key]["buff_lst"].copy()
+            difficulty_buff_lst += matched_obj["buff_lst"].copy()
 
         return difficulty_buff_lst
 
@@ -2173,49 +2430,74 @@ class Rlv2BasicManager:
             }
         )
 
-        cursor_pos = self.request_json["to"]
+        cursor_pos = self.request_json.get("to")
         if cursor_pos is not None:
+            if (
+                not isinstance(cursor_pos, dict)
+                or "x" not in cursor_pos
+                or "y" not in cursor_pos
+                or isinstance(cursor_pos["x"], bool)
+                or isinstance(cursor_pos["y"], bool)
+                or not isinstance(cursor_pos["x"], int)
+                or not isinstance(cursor_pos["y"], int)
+            ):
+                raise HTTPException(status_code=400, detail="Invalid battle target position")
             self.player_data["rlv2"]["current"]["player"]["cursor"]["position"] = (
                 cursor_pos
             )
 
+        player = self.player_data["rlv2"]["current"]["player"]
+        cur_cursor = player["cursor"]
+        cur_zone = int(cur_cursor["zone"])
+        cur_pos_raw = cur_cursor["position"]
+        cur_pos_plain = cur_pos_raw.copy() if hasattr(cur_pos_raw, "copy") else cur_pos_raw
+        cur_node_id = (
+            self.get_node_idx(cur_pos_plain["x"], cur_pos_plain["y"])
+            if isinstance(cur_pos_plain, dict) and "x" in cur_pos_plain and "y" in cur_pos_plain
+            else ""
+        )
+        _, node_plain = _find_persisted_zone_and_node(
+            self.player_data, cur_zone, cur_node_id, cur_pos_plain
+        )
+        node_stage = str((node_plain or {}).get("stage") or "").strip()
+
         # 主题专属 buff 逻辑（如 rogue_5）依赖请求中的 stageId，
         # gridZone 路径不携带该字段，这里从目标节点自动补齐
-        if "stageId" not in self.request_json:
-            try:
-                node_obj = self.get_cursor_node_obj()
-                if "stage" in node_obj:
-                    self.request_json["stageId"] = node_obj["stage"]
-                else:
-                    self.request_json["stageId"] = ""
-            except (KeyError, TypeError):
-                self.request_json["stageId"] = ""
+        if "stageId" not in self.request_json or not self.request_json["stageId"]:
+            self.request_json["stageId"] = node_stage
 
-        # Studio D1/S5: 若当前节点绑定了自定义 S5 关卡，开战前自动绑定到该关卡载体
+        # Studio D1/S5: 若当前节点绑定了自定义 S5 关卡，开战前以玩家/对局作用域临时绑定当前节点载体
         try:
-            node_obj = self.get_cursor_node_obj()
-            level_id = (
-                str(node_obj["_studio_level_id"]).strip()
-                if node_obj is not None
-                and "_studio_level_id" in node_obj
-                and node_obj["_studio_level_id"]
-                else ""
-            )
-            stage_id = str(
-                self.request_json.get("stageId")
-                or (
-                    node_obj["stage"]
-                    if node_obj is not None and "stage" in node_obj
-                    else ""
-                )
-                or ""
-            ).strip()
-            if level_id and stage_id:
-                from ..admin import studio_director
+            from ..admin import studio_director
 
-                studio_director.prepare_node_custom_level(stage_id, level_id)
+            studio_director.clear_node_custom_level(self.player_data)
+            level_id = str((node_plain or {}).get("_studio_level_id") or "").strip()
+            # 载体必须来自当前节点自身的 stage，避免被请求伪造 stageId 污染其他关卡
+            carrier_stage = node_stage
+            if level_id and carrier_stage:
+                studio_director.prepare_node_custom_level(
+                    carrier_stage, level_id, player_data=self.player_data
+                )
         except Exception:
             pass
+
+        cur_game = self.player_data["rlv2"]["current"]["game"]
+        if cur_game is not None:
+            cur_game["_studio_active_battle"] = {
+                "zone": cur_zone,
+                "node_id": str((node_plain or {}).get("index") or cur_node_id),
+                "stage_id": node_stage or str(self.request_json.get("stageId") or ""),
+            }
+            cur_game["_studio_last_battle_win"] = False
+            cur_game["_studio_last_battle_result"] = {
+                "win": False,
+                "zone": cur_zone,
+                "node_id": str((node_plain or {}).get("index") or cur_node_id),
+                "consumed": True,
+            }
+        _record_fought_stage(
+            self.player_data, node_stage or str(self.request_json.get("stageId") or "")
+        )
 
         roguelike_topic_table = const_json_loader[ROGUELIKE_TOPIC_TABLE]
 
@@ -2254,6 +2536,75 @@ class Rlv2BasicManager:
         ]
 
     def rlv2_battleFinish(self):
+        self._battle_processed = False
+        self._battle_won = False
+        player = self.player_data["rlv2"]["current"]["player"]
+        pending_plain = player["pending"].copy()
+        has_battle_pending = bool(pending_plain and pending_plain[0].get("type") == "BATTLE")
+        cur_game = self.player_data["rlv2"]["current"]["game"]
+        active_battle = (
+            cur_game["_studio_active_battle"].copy()
+            if cur_game is not None
+            and "_studio_active_battle" in cur_game
+            and cur_game["_studio_active_battle"] is not None
+            and hasattr(cur_game["_studio_active_battle"], "copy")
+            else (
+                dict(cur_game["_studio_active_battle"])
+                if cur_game is not None
+                and "_studio_active_battle" in cur_game
+                and isinstance(cur_game["_studio_active_battle"], dict)
+                else None
+            )
+        )
+        if not has_battle_pending and not active_battle:
+            return
+
+        cur_zone = int(player["cursor"]["zone"])
+        cur_pos_raw = player["cursor"]["position"]
+        cur_pos_plain = cur_pos_raw.copy() if hasattr(cur_pos_raw, "copy") else cur_pos_raw
+        cur_node_id = (
+            self.get_node_idx(cur_pos_plain["x"], cur_pos_plain["y"])
+            if isinstance(cur_pos_plain, dict) and "x" in cur_pos_plain and "y" in cur_pos_plain
+            else ""
+        )
+        _, node_plain = _find_persisted_zone_and_node(
+            self.player_data, cur_zone, cur_node_id, cur_pos_plain
+        )
+        resolved_node_id = str((node_plain or {}).get("index") or cur_node_id)
+        if active_battle is not None:
+            if (
+                int(active_battle.get("zone", -1)) != cur_zone
+                or str(active_battle.get("node_id") or "") != resolved_node_id
+            ):
+                return
+
+        self._battle_processed = True
+        is_win_flag = _infer_battle_is_win(self.player_data, self.request_json)
+        self._battle_won = bool(is_win_flag)
+
+        if cur_game is not None:
+            cur_game["_studio_active_battle"] = null
+            cur_game["_studio_last_battle_win"] = bool(is_win_flag)
+            cur_game["_studio_last_battle_result"] = {
+                "win": bool(is_win_flag),
+                "zone": cur_zone,
+                "node_id": resolved_node_id,
+                "consumed": False,
+            }
+
+        if not is_win_flag:
+            # 显式失败/撤退/无确认胜利结果：不发经验、不发奖励、不触发通关节算
+            try:
+                from ..admin import studio_director
+
+                studio_director.clear_node_custom_level(self.player_data)
+            except Exception:
+                pass
+            player["pending"] = []
+            hp_cur = int(player["property"]["hp"]["current"])
+            player["state"] = "WAIT_SETTLE" if hp_cur <= 0 else "WAIT_MOVE"
+            return
+
         roguelike_topic_table = const_json_loader[ROGUELIKE_TOPIC_TABLE]
         detail_obj = roguelike_topic_table["details"][self.theme_id]
 
@@ -2271,7 +2622,6 @@ class Rlv2BasicManager:
         ):
             exp_gain = 36
 
-        player = self.player_data["rlv2"]["current"]["player"]
         prop = player["property"]
 
         # 官方余数模型：升级消耗累计经验，property.exp 为扣除后的余数
@@ -2310,18 +2660,13 @@ class Rlv2BasicManager:
             },
         ]
 
-        # Studio D1: 节点自定义战斗奖励 & 胜负标记
+        # Studio D1: 节点自定义战斗奖励
         try:
-            is_win_flag = _infer_battle_is_win(self.player_data, self.request_json)
-            cur_game = self.player_data["rlv2"]["current"]["game"]
-            if cur_game is not None:
-                cur_game["_studio_last_battle_win"] = bool(is_win_flag)
-            if is_win_flag:
-                from ..admin import studio_director
+            from ..admin import studio_director
 
-                reward_options = studio_director.apply_node_custom_rewards_on_battle_finish(
-                    self.player_data, self.theme_id, reward_options, detail_obj
-                )
+            reward_options = studio_director.apply_node_custom_rewards_on_battle_finish(
+                self.player_data, self.theme_id, reward_options, detail_obj
+            )
         except Exception:
             pass
 
@@ -2427,11 +2772,13 @@ class Rlv2BasicManager:
         player["pending"] = pending_plain + change_copper_extra
 
     def rlv2_activeRecruitTicket(self):
-        ticket_id = self.request_json["id"]
+        ticket_id = self.request_json.get("id")
+        if not isinstance(ticket_id, str) or not ticket_id:
+            raise HTTPException(status_code=400, detail="Missing recruit ticket id")
         recruit_inv = self.player_data["rlv2"]["current"]["inventory"]["recruit"]
 
         if ticket_id not in recruit_inv:
-            return
+            raise HTTPException(status_code=400, detail=f"Unknown recruit ticket: {ticket_id}")
 
         ticket_obj = recruit_inv[ticket_id]
         if ticket_obj["state"] != 0:
@@ -2441,8 +2788,26 @@ class Rlv2BasicManager:
         ticket_obj["state"] = 1
 
     def rlv2_finishBattleReward(self):
-        self.player_data["rlv2"]["current"]["player"]["state"] = "WAIT_MOVE"
-        self.player_data["rlv2"]["current"]["player"]["pending"] = []
+        self._reward_finished = False
+        player = self.player_data["rlv2"]["current"]["player"]
+        pending_plain = player["pending"].copy()
+        if not any(
+            isinstance(p, dict) and p.get("type") == "BATTLE_REWARD"
+            for p in pending_plain
+        ):
+            return
+        remaining_pending = [
+            p for p in pending_plain if not (isinstance(p, dict) and p.get("type") == "BATTLE_REWARD")
+        ]
+        player["pending"] = remaining_pending
+        player["state"] = "PENDING" if remaining_pending else "WAIT_MOVE"
+        self._reward_finished = True
+        try:
+            from ..admin import studio_director
+
+            studio_director.clear_node_custom_level(self.player_data)
+        except Exception:
+            pass
 
         self.leave_node()
 
@@ -2460,12 +2825,28 @@ class Rlv2BasicManager:
         return str(char_inst_id)
 
     def rlv2_recruitChar(self):
-        ticket_id = self.request_json["ticketIndex"]
-        char_idx = int(self.request_json["optionId"])
+        ticket_id = self.request_json.get("ticketIndex")
+        raw_opt = self.request_json.get("optionId")
+        if not isinstance(ticket_id, str) or not ticket_id:
+            raise HTTPException(status_code=400, detail="Missing ticketIndex")
+        if isinstance(raw_opt, bool):
+            raise HTTPException(status_code=400, detail="Invalid optionId")
+        try:
+            char_idx = int(raw_opt)
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail="Invalid optionId") from exc
 
-        char_obj = self.player_data["rlv2"]["current"]["inventory"]["recruit"][
-            ticket_id
-        ]["list"][char_idx].copy()
+        recruit_inv = self.player_data["rlv2"]["current"]["inventory"]["recruit"]
+        if ticket_id not in recruit_inv:
+            raise HTTPException(status_code=400, detail=f"Unknown recruit ticket: {ticket_id}")
+        ticket_ov = recruit_inv[ticket_id]
+        if ticket_ov["state"] != 1:
+            raise HTTPException(status_code=400, detail=f"Recruit ticket {ticket_id} is not active")
+        options_list = ticket_ov["list"].copy()
+        if not isinstance(options_list, list) or char_idx < 0 or char_idx >= len(options_list):
+            raise HTTPException(status_code=400, detail=f"Invalid recruit optionId: {char_idx}")
+
+        char_obj = deepcopy(options_list[char_idx])
 
         self.player_data["rlv2"]["current"]["inventory"]["recruit"][ticket_id][
             "state"
@@ -2530,33 +2911,68 @@ class Rlv2BasicManager:
         ] = char_inst_id
 
         pending_lst = self.player_data["rlv2"]["current"]["player"]["pending"].copy()
-        if pending_lst and pending_lst[0].get("type") == "RECRUIT":
-            pending_lst.pop(0)
+        pop_idx = next(
+            (
+                i
+                for i, p in enumerate(pending_lst)
+                if isinstance(p, dict)
+                and p.get("type") == "RECRUIT"
+                and (p.get("content") or {}).get("recruit", {}).get("ticket") == ticket_id
+            ),
+            None,
+        )
+        if pop_idx is None and pending_lst and pending_lst[0].get("type") == "RECRUIT":
+            pop_idx = 0
+        if pop_idx is not None:
+            pending_lst.pop(pop_idx)
         self.player_data["rlv2"]["current"]["player"]["pending"] = pending_lst
 
         self.response.update({"chars": [char_obj]})
 
     def rlv2_closeRecruitTicket(self):
-        ticket_id = self.request_json["id"]
+        ticket_id = self.request_json.get("id")
+        if not isinstance(ticket_id, str) or not ticket_id:
+            raise HTTPException(status_code=400, detail="Missing recruit ticket id")
+        recruit_inv = self.player_data["rlv2"]["current"]["inventory"]["recruit"]
+        if ticket_id not in recruit_inv:
+            raise HTTPException(status_code=400, detail=f"Unknown recruit ticket: {ticket_id}")
+        ticket_ov = recruit_inv[ticket_id]
+        if ticket_ov["state"] == 2:
+            raise HTTPException(status_code=400, detail=f"Recruit ticket {ticket_id} already closed")
 
-        self.player_data["rlv2"]["current"]["inventory"]["recruit"][ticket_id][
-            "state"
-        ] = 2
-        self.player_data["rlv2"]["current"]["inventory"]["recruit"][ticket_id][
-            "list"
-        ] = []
+        ticket_ov["state"] = 2
+        ticket_ov["list"] = []
 
         pending_lst = self.player_data["rlv2"]["current"]["player"]["pending"].copy()
-        pending_lst.pop(0)
-        self.player_data["rlv2"]["current"]["player"]["pending"] = pending_lst
+        pop_idx = next(
+            (
+                i
+                for i, p in enumerate(pending_lst)
+                if isinstance(p, dict)
+                and p.get("type") == "RECRUIT"
+                and (p.get("content") or {}).get("recruit", {}).get("ticket") == ticket_id
+            ),
+            None,
+        )
+        if pop_idx is not None:
+            pending_lst.pop(pop_idx)
+            self.player_data["rlv2"]["current"]["player"]["pending"] = pending_lst
 
     def convert_gridZone_req(self):
-        node_id = self.request_json["route"][-1]
+        route = self.request_json.get("route")
+        if not isinstance(route, list) or not route or not all(isinstance(n, str) and n for n in route):
+            raise HTTPException(status_code=400, detail="Invalid or empty gridZone route")
+        node_id = route[-1]
 
         zone_idx = self.player_data["rlv2"]["current"]["player"]["cursor"]["zone"]
-        node_obj = self.player_data["rlv2"]["current"]["map"]["zones"][str(zone_idx)][
-            "nodes"
-        ][node_id]
+        zones_ov = self.player_data["rlv2"]["current"]["map"]["zones"]
+        if str(zone_idx) not in zones_ov:
+            raise HTTPException(status_code=400, detail=f"Zone {zone_idx} not found")
+        nodes_ov = zones_ov[str(zone_idx)]["nodes"]
+        for step_id in route:
+            if step_id not in nodes_ov:
+                raise HTTPException(status_code=400, detail=f"Unknown gridZone node: {step_id}")
+        node_obj = nodes_ov[node_id]
 
         node_pos_x = node_obj["pos"]["x"]
         node_pos_y = node_obj["pos"]["y"]
@@ -2567,18 +2983,16 @@ class Rlv2BasicManager:
         }
 
     def rlv2_gridZone_moveAndBattleStart(self):
+        self.convert_gridZone_req()
         route = self.request_json["route"]
         self.consume_grid_steps(max(1, len(route) - 1))
-
-        self.convert_gridZone_req()
 
         self.rlv2_moveAndBattleStart()
 
     def rlv2_gridZone_moveTo(self):
+        self.convert_gridZone_req()
         route = self.request_json["route"]
         self.consume_grid_steps(max(1, len(route) - 1))
-
-        self.convert_gridZone_req()
 
         self.rlv2_moveTo()
 
@@ -2636,12 +3050,20 @@ class Rlv2GridTemplateMixin:
         template = deep if deep is not None else self.get_template_for_zone(zone_num)
         pos_of_id = {nid: pos for nid, pos, *_ in template}
         stage_id_lst = self.get_template_stage_ids(zone_num)
+        fallback_stages = list(stage_id_lst) or [
+            sid
+            for sid, _ in const_json_loader[ROGUELIKE_TOPIC_TABLE]["details"][
+                self.theme_id
+            ]["stages"]
+        ]
+        fb_cursor = 0
 
         nodes = {}
         for entry in template:
             node_id, pos, node_type = entry[0], entry[1], entry[2]
             next_ids, content = entry[3], entry[4]
             visibility = entry[5] if len(entry) > 5 else 0
+            base_content, is_zone_end = _split_template_content(content)
             node_obj = {
                 "index": node_id,
                 "pos": {"x": pos[0], "y": pos[1]},
@@ -2653,8 +3075,9 @@ class Rlv2GridTemplateMixin:
             }
             if visibility:
                 node_obj["visibility"] = visibility
-            if content in ("BATTLE", "BOSS_EXIT") and stage_id_lst:
-                if content == "BOSS_EXIT":
+            is_battle = base_content in ("BATTLE", "BOSS") or node_type in (1, 2, 4)
+            if is_battle:
+                if base_content == "BOSS" or node_type == 4:
                     # 结局 Boss 优先取本层官方 Boss 关卡（roN_b_层号）
                     boss_pref = f"ro{self.get_theme_num_id()}_b_{zone_num + 1}"
                     match = next(
@@ -2664,12 +3087,21 @@ class Rlv2GridTemplateMixin:
                     if match:
                         node_obj["stage"] = match
                         stage_id_lst.remove(match)
-                    else:
+                    elif stage_id_lst:
                         node_obj["stage"] = stage_id_lst.pop(0)
+                    elif fallback_stages:
+                        node_obj["stage"] = fallback_stages[fb_cursor % len(fallback_stages)]
+                        fb_cursor += 1
                 else:
-                    node_obj["stage"] = stage_id_lst.pop(0)
-            if content in ("EXIT", "SHOP_EXIT", "BOSS_EXIT"):
+                    if stage_id_lst:
+                        node_obj["stage"] = stage_id_lst.pop(0)
+                    elif fallback_stages:
+                        node_obj["stage"] = fallback_stages[fb_cursor % len(fallback_stages)]
+                        fb_cursor += 1
+            if is_zone_end:
                 node_obj["zone_end"] = true
+            if base_content and base_content not in ("BATTLE", "BOSS"):
+                node_obj["_content_kind"] = base_content
             nodes[node_id] = node_obj
 
         return {
@@ -2682,12 +3114,38 @@ class Rlv2GridTemplateMixin:
     def get_node_content_kind(self):
         cursor = self.player_data["rlv2"]["current"]["player"]["cursor"]
         zone_idx = cursor["zone"]
-        node_idx = self.get_node_idx(cursor["position"]["x"], cursor["position"]["y"])
+        pos_raw = cursor["position"]
+        pos_plain = pos_raw.copy() if hasattr(pos_raw, "copy") else pos_raw
+        node_idx = self.get_node_idx(pos_plain["x"], pos_plain["y"])
         is_studio_custom, studio_kind = _resolve_studio_custom_node_kind(
             self.player_data, zone_idx, node_idx
         )
         if is_studio_custom:
             return studio_kind
+        _, persisted_node = _find_persisted_zone_and_node(
+            self.player_data, zone_idx, node_idx, pos_plain
+        )
+        if isinstance(persisted_node, dict):
+            if persisted_node.get("stage"):
+                return None
+            saved_kind, _ = _split_template_content(persisted_node.get("_content_kind"))
+            if saved_kind and saved_kind not in ("BATTLE", "BOSS"):
+                return saved_kind
+            node_type = persisted_node.get("type")
+            if node_type in (1, 2, 4):
+                return None
+            if node_type in (8, 4096):
+                return "SHOP"
+            if node_type == 64:
+                return "TREASURE"
+            if node_type == 8192:
+                return "PORTAL"
+            if node_type in (32, 512, 1024, 2048, 128, 16384, 32768, 65536):
+                return "SCENE"
+            if node_type == 256:
+                return "FINAL" if persisted_node.get("zone_end") else "SCENE"
+            if persisted_node.get("zone_end"):
+                return "FINAL"
         zone_num = zone_idx - 1000
         template = self.get_template_for_zone(zone_num)
         for entry in template:
@@ -2695,43 +3153,19 @@ class Rlv2GridTemplateMixin:
             content = entry[4]
             if node_id != node_idx:
                 continue
-            if content == "EXIT":
-                return "FINAL"
-            if content == "BOSS_EXIT":
-                return None  # 结局 Boss 走战斗流程
-            if content is not None:
-                return content
-            if node_type in (32, 512, 1024):  # 事端/许愿/献祭
+            base_content, is_zone_end = _split_template_content(content)
+            if base_content in ("BATTLE", "BOSS") or node_type in (1, 2, 4):
+                return None
+            if base_content is not None:
+                return base_content
+            if node_type in (32, 512, 1024):
                 return "SCENE"
-            if node_type in (8, 4096):  # 商店/战斗商店
+            if node_type in (8, 4096):
                 return "SHOP"
-            if node_type == 256:  # 迷雾节点
-                return "SCENE"
-        # 官方拓扑节点不在模板里：按节点类型兜底解析
-        official = THEME_OFFICIAL_ZONES.get(self.theme_id, {}).get(str(zone_idx))
-        node_type = null
-        if official is not None:
-            node_obj = official["nodes"].get(str(node_idx))
-            if node_obj is not None:
-                node_type = node_obj.get("type")
-        else:
-            zones = self.player_data["rlv2"]["current"]["map"]["zones"]
-            zone_obj = zones.get(str(zone_idx))
-            if zone_obj is not None:
-                node_obj = zone_obj["nodes"].get(str(node_idx))
-                if node_obj is not None and "type" in node_obj:
-                    node_type = node_obj["type"]
-        if node_type is null:
-            return None
-        if node_type in (32, 512, 1024, 2048, 128, 16384):
-            # 事端/许愿/献祭/远征/演出/任务 → 事件场景
-            return "SCENE"
-        if node_type in (8, 4096):
-            return "SHOP"
-        if node_type == 64:
-            return "TREASURE"
-        if node_type == 256:
-            return "SCENE"
+            if node_type == 64:
+                return "TREASURE"
+            if node_type == 256:
+                return "FINAL" if is_zone_end else "SCENE"
         return None
 
     def push_scene_by_id(self, scene_id):
@@ -2973,6 +3407,8 @@ class Rlv2Theme2BasicManager(Rlv2GridTemplateMixin, Rlv2BasicManager):
 
     def rlv2_moveTo(self):
         super().rlv2_moveTo()
+        if getattr(self, "_advanced_on_move_to", False):
+            return
         # 回响：改造（进非战斗节点+3 锭）/枯荣（进战斗节点-1 目标生命，最低 1）/
         # 适应（本层首次得偿所愿得随机收藏品）
         variations = self.get_active_variations()
@@ -3274,9 +3710,18 @@ class Rlv2Theme2BasicManager(Rlv2GridTemplateMixin, Rlv2BasicManager):
 
     def rlv2_finishBattleReward(self):
         super().rlv2_finishBattleReward()
+        if not getattr(self, "_reward_finished", False):
+            return
+        cur = self.player_data["rlv2"]["current"]
+        player = cur["player"]
+        game = cur["game"]
+        if player["state"] == "WAIT_SETTLE" or (
+            game is not None and "_studio_victory" in game and game["_studio_victory"]
+        ):
+            return
         # 回响经济效果（Wiki：徒长/给养）
         variations = self.get_active_variations()
-        prop = self.player_data["rlv2"]["current"]["player"]["property"]
+        prop = player["property"]
         if "rogue_2_variation_7" in variations:  # 徒长：战斗胜利目标生命上限+1
             prop["hp"]["max"] += 1
             prop["hp"]["current"] += 1
@@ -3317,11 +3762,18 @@ class Rlv2Theme2BasicManager(Rlv2GridTemplateMixin, Rlv2BasicManager):
 
     def rlv2_shopAction(self):
         super().rlv2_shopAction()
+        cur = self.player_data["rlv2"]["current"]
+        player = cur["player"]
+        game = cur["game"]
+        if player["state"] == "WAIT_SETTLE" or (
+            game is not None and "_studio_victory" in game and game["_studio_victory"]
+        ):
+            return
         # 商店离开/刷新后骰（官服 e_23/e_48 实证）
         if (
             self.request_json.get("leave")
             and random.random() < 0.3
-            and not self.player_data["rlv2"]["current"]["player"]["pending"].copy()
+            and not player["pending"].copy()
         ):
             self.push_dice_pending(random.choice(self.DICE_SANCHECK_GROUPS), is_sancheck=true)
 
@@ -3339,8 +3791,14 @@ class Rlv2Theme2BasicManager(Rlv2GridTemplateMixin, Rlv2BasicManager):
             wish_scene = "wish" in scene_id
         super().rlv2_selectChoice()
         # 场景结束后的骰子（官服 e_16/e_35/e_78/e_82：许愿组带收藏品奖励）
-        player = self.player_data["rlv2"]["current"]["player"]
-        if player["state"] != "WAIT_MOVE" or player["pending"].copy():
+        cur = self.player_data["rlv2"]["current"]
+        player = cur["player"]
+        game = cur["game"]
+        if (
+            player["state"] != "WAIT_MOVE"
+            or player["pending"].copy()
+            or (game is not None and "_studio_victory" in game and game["_studio_victory"])
+        ):
             return
         if wish_scene:
             self.push_dice_pending(
@@ -3479,41 +3937,6 @@ class Rlv2Theme4BasicManager(Rlv2BasicManager):
     STAGES_PER_ZONE = 6
     # 官服抓包拓扑（rogue_4 萨卡兹的无终奇语）：
     # zone_1 双入口 8 节点（作战/紧急/事端→BATTLE_SHOP 收尾）
-    def get_node_content_kind(self):
-        # 官方拓扑节点类型→到达效果（capture_new r4 实证类型集合）
-        cursor = self.player_data["rlv2"]["current"]["player"]["cursor"]
-        zone_idx = cursor["zone"]
-        node_idx = self.get_node_idx(cursor["position"]["x"], cursor["position"]["y"])
-        zones = self.player_data["rlv2"]["current"]["map"]["zones"]
-        zone_obj = zones.get(str(zone_idx))
-        if zone_obj is None:
-            return None
-        zone_nodes = dict(zone_obj["nodes"])
-        node_obj = zone_nodes.get(str(node_idx))
-        if node_obj is None:
-            cur_pos = dict(cursor["position"])
-            for nid, nd in zone_nodes.items():
-                nd = dict(nd)
-                if "pos" not in nd:
-                    continue
-                nd_pos = dict(nd["pos"])
-                if nd_pos.get("x") == cur_pos.get("x") and nd_pos.get(
-                    "y"
-                ) == cur_pos.get("y"):
-                    node_obj = nd
-                    break
-        if node_obj is None or "type" not in node_obj:
-            return None
-        node_type = node_obj["type"]
-        if node_type == 131072:  # ALCHEMY（萨卡兹 2^17）
-            return "ALCHEMY"
-        if node_type in (32, 512, 1024, 2048, 256, 32768):
-            return "SCENE"
-        if node_type in (8, 4096):
-            return "SHOP"
-        if node_type == 64:
-            return "TREASURE"
-        return None
 
     def consume_fragments(self, index_lst):
         # 官服（capture_new）：module.fragment.fragments 槽位标记 used
@@ -3686,9 +4109,17 @@ class Rlv2Theme4BasicManager(Rlv2BasicManager):
 
         pos_of_id = {nid: pos for nid, pos, _, _, _ in template}
         stage_id_lst = self.get_template_stage_ids(zone_num)
+        fallback_stages = list(stage_id_lst) or [
+            sid
+            for sid, _ in const_json_loader[ROGUELIKE_TOPIC_TABLE]["details"][
+                self.theme_id
+            ]["stages"]
+        ]
+        fb_cursor = 0
 
         nodes = {}
         for node_id, pos, node_type, next_ids, content in template:
+            base_content, is_zone_end = _split_template_content(content)
             node_obj = {
                 "index": node_id,
                 "pos": {"x": pos[0], "y": pos[1]},
@@ -3698,12 +4129,16 @@ class Rlv2Theme4BasicManager(Rlv2BasicManager):
                 ],
                 "type": node_type,
             }
-            if content in ("BATTLE", "BOSS_EXIT") and stage_id_lst:
-                node_obj["stage"] = stage_id_lst.pop(0)
-            if content in ("SHOP_EXIT", "BOSS_EXIT"):
+            if base_content in ("BATTLE", "BOSS") or node_type in (1, 2, 4):
+                if stage_id_lst:
+                    node_obj["stage"] = stage_id_lst.pop(0)
+                elif fallback_stages:
+                    node_obj["stage"] = fallback_stages[fb_cursor % len(fallback_stages)]
+                    fb_cursor += 1
+            if is_zone_end or node_type == 131072:
                 node_obj["zone_end"] = true
-            if node_type == 131072:
-                node_obj["zone_end"] = true
+            if base_content and base_content not in ("BATTLE", "BOSS"):
+                node_obj["_content_kind"] = base_content
             nodes[node_id] = node_obj
 
         return {
@@ -3716,27 +4151,57 @@ class Rlv2Theme4BasicManager(Rlv2BasicManager):
     def get_node_content_kind(self):
         cursor = self.player_data["rlv2"]["current"]["player"]["cursor"]
         zone_idx = cursor["zone"]
-        node_idx = self.get_node_idx(cursor["position"]["x"], cursor["position"]["y"])
+        pos_raw = cursor["position"]
+        pos_plain = pos_raw.copy() if hasattr(pos_raw, "copy") else pos_raw
+        node_idx = self.get_node_idx(pos_plain["x"], pos_plain["y"])
         is_studio_custom, studio_kind = _resolve_studio_custom_node_kind(
             self.player_data, zone_idx, node_idx
         )
         if is_studio_custom:
             return studio_kind
+        _, persisted_node = _find_persisted_zone_and_node(
+            self.player_data, zone_idx, node_idx, pos_plain
+        )
+        if isinstance(persisted_node, dict):
+            if persisted_node.get("stage"):
+                return None
+            saved_kind, _ = _split_template_content(persisted_node.get("_content_kind"))
+            if saved_kind and saved_kind not in ("BATTLE", "BOSS"):
+                return saved_kind
+            node_type = persisted_node.get("type")
+            if node_type in (1, 2, 4):
+                return None
+            if node_type == 131072:
+                return "FINAL"
+            if node_type in (8, 4096):
+                return "SHOP"
+            if node_type == 64:
+                return "TREASURE"
+            if node_type == 8192:
+                return "PORTAL"
+            if node_type in (32, 512, 1024, 2048, 256, 32768, 65536):
+                return "SCENE"
+            if persisted_node.get("zone_end"):
+                return "FINAL"
+            return None
         zone_num = zone_idx - 1000
         template = self.get_template_for_zone(zone_num)
         for node_id, _, node_type, _, content in template:
             if node_id != node_idx:
                 continue
-            if content is not None:
-                return content
-            if node_type == 32:  # INCIDENT
-                return "SCENE"
-            if node_type == 4096:  # BATTLE_SHOP
+            base_content, _ = _split_template_content(content)
+            if base_content in ("BATTLE", "BOSS") or node_type in (1, 2, 4):
+                return None
+            if base_content is not None:
+                return base_content
+            if node_type == 131072:
+                return "FINAL"
+            if node_type in (8, 4096):
                 return "SHOP"
-            if node_type in (1024, 2048):  # SACRIFICE / EXPEDITION
+            if node_type == 64:
+                return "TREASURE"
+            if node_type in (32, 512, 1024, 2048, 256, 32768):
                 return "SCENE"
-            if content == "SHOP_EXIT":
-                return "SHOP"
         return None
 
     def push_scene_by_id(self, scene_id):
@@ -4241,12 +4706,20 @@ class Rlv2Theme5BasicManager(Rlv2BasicManager):
         template = self.get_template_for_zone(zone_num)
         pos_of_id = {nid: pos for nid, pos, *_ in template}
         stage_id_lst = self.get_template_stage_ids(zone_num)
+        fallback_stages = list(stage_id_lst) or [
+            sid
+            for sid, _ in const_json_loader[ROGUELIKE_TOPIC_TABLE]["details"][
+                self.theme_id
+            ]["stages"]
+        ]
+        fb_cursor = 0
         official = self.OFFICIAL_STAGES.get(zone_num, {})
 
         nodes = {}
         for entry in template:
             node_id, pos, node_type = entry[0], entry[1], entry[2]
             next_ids, content = entry[3], entry[4]
+            base_content, is_zone_end = _split_template_content(content)
             node_obj = {
                 "index": node_id,
                 "pos": {"x": pos[0], "y": pos[1]},
@@ -4256,17 +4729,26 @@ class Rlv2Theme5BasicManager(Rlv2BasicManager):
                 ],
                 "type": node_type,
             }
-            if content == "BATTLE":
+            if base_content == "BOSS" or node_type == 4:
+                node_obj["stage"] = official.get(
+                    node_id,
+                    stage_id_lst.pop()
+                    if stage_id_lst
+                    else (fallback_stages[fb_cursor % len(fallback_stages)] if fallback_stages else null),
+                )
+                fb_cursor += 1
+            elif base_content == "BATTLE" or node_type in (1, 2):
                 if node_id in official:
                     node_obj["stage"] = official[node_id]
                 elif stage_id_lst:
                     node_obj["stage"] = stage_id_lst.pop(0)
-            elif content == "BOSS_EXIT":
-                node_obj["stage"] = official.get(
-                    node_id, stage_id_lst.pop() if stage_id_lst else null
-                )
-            if content in ("EXIT", "SHOP_EXIT", "SCENE_EXIT", "BOSS_EXIT", "SKY_EXIT", "PORTAL"):
+                elif fallback_stages:
+                    node_obj["stage"] = fallback_stages[fb_cursor % len(fallback_stages)]
+                    fb_cursor += 1
+            if is_zone_end:
                 node_obj["zone_end"] = true
+            if base_content and base_content not in ("BATTLE", "BOSS"):
+                node_obj["_content_kind"] = base_content
             nodes[node_id] = node_obj
 
         return {
@@ -4279,43 +4761,42 @@ class Rlv2Theme5BasicManager(Rlv2BasicManager):
     def get_node_content_kind(self):
         cursor = self.player_data["rlv2"]["current"]["player"]["cursor"]
         zone_idx = cursor["zone"]
-        node_idx = self.get_node_idx(cursor["position"]["x"], cursor["position"]["y"])
+        pos_raw = cursor["position"]
+        pos_plain = pos_raw.copy() if hasattr(pos_raw, "copy") else pos_raw
+        node_idx = self.get_node_idx(pos_plain["x"], pos_plain["y"])
         is_studio_custom, studio_kind = _resolve_studio_custom_node_kind(
             self.player_data, zone_idx, node_idx
         )
         if is_studio_custom:
             return studio_kind
-        zone_num = zone_idx - 1000
-        template = self.get_template_for_zone(zone_num)
-        for entry in template:
-            if entry[0] != node_idx:
-                continue
-            content = entry[4]
-            node_type = entry[2]
-            if content in (None, "BOSS_EXIT"):
-                if zone_num == 1:
-                    return "SCENE"  # 天空层节点触发 sky 事件
-                if node_type in (32, 512, 1024):
-                    return "SCENE"
-                if node_type == 4096:
-                    return "SHOP"
+        # 严格从已持久化地图节点解析，禁止在移动请求时重新生成天空层模板
+        zone_plain, persisted_node = _find_persisted_zone_and_node(
+            self.player_data, zone_idx, node_idx, pos_plain
+        )
+        if isinstance(persisted_node, dict):
+            if persisted_node.get("stage"):
                 return None
-            if content == "SCENE_EXIT":
-                return "SCENE"
-            if content == "SHOP":
+            saved_kind, _ = _split_template_content(persisted_node.get("_content_kind"))
+            if saved_kind and saved_kind not in ("BATTLE", "BOSS"):
+                return saved_kind
+            node_type = persisted_node.get("type")
+            is_end = bool(persisted_node.get("zone_end"))
+            zone_id = str((zone_plain or {}).get("id") or "")
+            if node_type in (1, 2, 4):
+                return None
+            if node_type in (8, 4096):
                 return "SHOP"
-            if content == "PORTAL":
+            if node_type == 64:
+                return "TREASURE"
+            if node_type == 8192:
                 return "PORTAL"
-            if content in ("SKY_EXIT", "EXIT"):
+            if zone_id == "zone_sky_1" or (zone_idx - 1000 == 1 and node_type == 0):
+                return "FINAL" if is_end else "SCENE"
+            if node_type in (32, 512, 1024, 16, 128, 2048, 16384, 32768, 65536, 524288):
+                return "SCENE"
+            if is_end:
                 return "FINAL"
-            if content is not None:
-                return content
-            if node_type in (32, 512, 1024):  # INCIDENT/WISH/SACRIFICE
-                return "SCENE"
-            if node_type == 4096:  # BATTLE_SHOP
-                return "SHOP"
-            if node_type == 524288:  # SPECIAL_ZONE
-                return "SCENE"
+            return None
         return None
 
     def push_scene_by_id(self, scene_id):
@@ -4702,11 +5183,15 @@ class Rlv2Theme5BasicManager(Rlv2BasicManager):
         # 官方网格图：光标停在已清节点；FINAL 节点推进下一层
         player = self.player_data["rlv2"]["current"]["player"]
         zone_idx = player["cursor"]["zone"]
-        node_idx = self.get_node_idx(
-            player["cursor"]["position"]["x"], player["cursor"]["position"]["y"]
-        )
+        pos_raw = player["cursor"]["position"]
+        pos_plain = pos_raw.copy() if hasattr(pos_raw, "copy") else pos_raw
+        node_idx = self.get_node_idx(pos_plain["x"], pos_plain["y"])
         zones = self.player_data["rlv2"]["current"]["map"]["zones"]
-        node_obj = zones[str(zone_idx)]["nodes"][node_idx]
+        _, node_obj = _find_persisted_zone_and_node(
+            self.player_data, zone_idx, node_idx, pos_plain
+        )
+        if node_obj is None:
+            return
 
         if self._handle_studio_clear_run_on_win(zone_idx, node_obj):
             return
@@ -4820,8 +5305,10 @@ class Rlv2Theme5BasicManager(Rlv2BasicManager):
             player["state"] = "WAIT_MOVE"
 
     def rlv2_stashRecruitTicket(self):
-        # 留存券：从招募库存移除，进 stashRecruit 数组
-        ticket_id = self.request_json["index"]
+        # 留存券：从招募库存移除，进 stashRecruit 数组（必须显式删除 OverlayJson 原键，防复制券）
+        ticket_id = self.request_json.get("index")
+        if not isinstance(ticket_id, str) or not ticket_id:
+            return
         cur = self.player_data["rlv2"]["current"]
         inv = cur["inventory"].copy()
         recruit = dict(inv.get("recruit") or {})
@@ -4837,9 +5324,10 @@ class Rlv2Theme5BasicManager(Rlv2BasicManager):
         stashed.append(ticket_item_id)
         recruit.pop(ticket_id)
 
-        inv["recruit"] = recruit
-        inv["stashRecruit"] = stashed
-        cur["inventory"] = inv
+        from ..admin.snapshots import replace_overlay_dict
+
+        replace_overlay_dict(cur["inventory"], "recruit", recruit)
+        cur["inventory"]["stashRecruit"] = stashed
 
     def rlv2_useStashedTicket(self):
         # 使用留存券：生成一张新招募券并弹 RECRUIT 待办
@@ -4938,6 +5426,8 @@ class Rlv2Theme5BasicManager(Rlv2BasicManager):
 
     def rlv2_moveTo(self):
         super().rlv2_moveTo()
+        if getattr(self, "_advanced_on_move_to", False):
+            return
         # 代理人分队：非战斗节点资源收益（希望50%/锭80%/生命上限30%/留存券5%）
         if not self._is_agent_squad():
             return
@@ -5041,9 +5531,9 @@ class Rlv2Theme6BasicManager(Rlv2BasicManager):
         ("202", (2, 2), 256, 2, ["102", "201", "302"], "BATTLE", None),
         ("300", (3, 0), 256, 2, ["200", "400", "301"], "BATTLE", None),
         ("301", (3, 1), 256, 1, ["201", "302", "300"], None, "SHOP"),
-        ("302", (3, 2), 256, 1, ["202", "301", "402"], None, "FINAL"),
-        ("400", (4, 0), 8388608, 0, ["300"], None, None),
-        ("402", (4, 2), 8388608, 0, ["302"], None, None),
+        ("302", (3, 2), 256, 1, ["202", "301", "402"], None, "SCENE"),
+        ("400", (4, 0), 8388608, 0, ["300"], None, "FINAL"),
+        ("402", (4, 2), 8388608, 0, ["302"], None, "FINAL"),
     ]
     GRID_ZONE_STEPS_LST = [5, 5, 6, 7, 8]  # 官服通关抓包实证（capture_new 2026-10-05，5 层）
     GRID_ZONE_STEPS = 5
@@ -5101,6 +5591,13 @@ class Rlv2Theme6BasicManager(Rlv2BasicManager):
         template = self.get_template_for_zone(zone_num)
         pos_of_id = {nid: pos for nid, pos, *_ in template}
         stage_id_lst = self.get_template_stage_ids(zone_num)
+        fallback_stages = list(stage_id_lst) or [
+            sid
+            for sid, _ in const_json_loader[ROGUELIKE_TOPIC_TABLE]["details"][
+                self.theme_id
+            ]["stages"]
+        ]
+        fb_cursor = 0
 
         nodes = {}
         for node_id, pos, node_type, visibility, next_ids, content, extra in template:
@@ -5117,11 +5614,20 @@ class Rlv2Theme6BasicManager(Rlv2BasicManager):
                 "type": node_type,
                 "visibility": visibility,
             }
-            if content == "BATTLE":
+            if content == "BATTLE" or node_type in (1, 2, 4):
                 if stage_id_lst:
                     node_obj["stage"] = stage_id_lst.pop(0)
+                elif fallback_stages:
+                    node_obj["stage"] = fallback_stages[fb_cursor % len(fallback_stages)]
+                    fb_cursor += 1
             if node_type == 8388608:
                 node_obj["zone_end"] = true
+            if extra is not None:
+                base_extra, extra_end = _split_template_content(extra)
+                if base_extra:
+                    node_obj["_content_kind"] = base_extra
+                if extra_end:
+                    node_obj["zone_end"] = true
             nodes[node_id] = node_obj
 
         return {
@@ -5169,7 +5675,7 @@ class Rlv2Theme6BasicManager(Rlv2BasicManager):
         for i, n in enumerate(cons["nodes"]):
             col = col_of[round(n["cx"])]
             row = row_of[round(n["cy"])]
-            node_id = f"{col}{row}" if col else str(row)
+            node_id = self.get_node_idx(col, row)
             node_type = 268435456 if n["t"] == "S" else 256
             visibility = 0
             if n["t"] == "D":
@@ -5199,8 +5705,8 @@ class Rlv2Theme6BasicManager(Rlv2BasicManager):
             na, nb = cons_nodes[a], cons_nodes[b]
             ca, ra = col_of[round(na["cx"])], row_of[round(na["cy"])]
             cb, rb = col_of[round(nb["cx"])], row_of[round(nb["cy"])]
-            ida = f"{ca}{ra}" if ca else str(ra)
-            idb = f"{cb}{rb}" if cb else str(rb)
+            ida = self.get_node_idx(ca, ra)
+            idb = self.get_node_idx(cb, rb)
             if ida in nodes and idb in nodes:
                 pos_b = {"x": cb, "y": rb}
                 if pos_b not in nodes[ida]["next"]:
@@ -5284,8 +5790,17 @@ class Rlv2Theme6BasicManager(Rlv2BasicManager):
         ]
 
     def get_zone_entrance_pos(self, zone_num):
-        # 官服拓扑：入口 = type 2^28（map-gen 入口标记）节点中 x 最小者
+        # 优先从已持久化的目标层 nodes 推导入口（支持导演台热改/构造层/官方层）
         zone_idx = self.get_zone_idx(zone_num)
+        try:
+            zones_ov = self.player_data["rlv2"]["current"]["map"]["zones"]
+            if str(zone_idx) in zones_ov:
+                pos = self.get_zone_entrance_pos_from_zone(zones_ov[str(zone_idx)])
+                if pos is not None:
+                    return pos
+        except Exception:
+            pass
+        # 回退：官服拓扑 / 构造缓存 / 模板
         official = R6_OFFICIAL_ZONES.get(str(zone_idx))
         if official is None and zone_num >= 5:
             cons = (getattr(self, "_construction_cache", None) or {}).get(zone_num)
@@ -5432,40 +5947,71 @@ class Rlv2Theme6BasicManager(Rlv2BasicManager):
         }
         player["pending"] = pending_plain
 
-    def mark_grid_node_cleared(self):
+    def mark_grid_node_cleared(self, zone_idx=None, node_idx=None):
         cur = self.player_data["rlv2"]["current"]
         module = cur["module"].copy()
         if "gridZone" not in module:
             return
         gz = dict(module["gridZone"])
         cursor = self.player_data["rlv2"]["current"]["player"]["cursor"]
+        target_zone = cursor["zone"] if zone_idx is None else zone_idx
         zone_id = None
         for zid, zobj in cur["map"]["zones"]:
-            if zobj["index"] == cursor["zone"]:
+            if zobj["index"] == target_zone:
                 zone_id = zobj["id"]
                 break
         if zone_id is None or zone_id not in gz["zones"]:
             return
-        node_idx = self.get_node_idx(cursor["position"]["x"], cursor["position"]["y"])
+        target_node = (
+            self.get_node_idx(cursor["position"]["x"], cursor["position"]["y"])
+            if node_idx is None
+            else str(node_idx)
+        )
         zone_nodes = gz["zones"][zone_id]["nodes"]
-        if node_idx in zone_nodes:
-            zone_nodes[node_idx]["state"] = 2
+        if target_node in zone_nodes:
+            zone_nodes[target_node]["state"] = 2
         module["gridZone"] = gz
         cur["module"] = module
 
     def get_node_content_kind(self):
-        # 网格图迷雾节点的到达效果由节点 id 决定（模板静态内容）
+        # 严格基于已持久化节点与 zone_end 分发，避免模板与运行时坐标错位
         cursor = self.player_data["rlv2"]["current"]["player"]["cursor"]
         zone_idx = cursor["zone"]
-        node_idx = self.get_node_idx(cursor["position"]["x"], cursor["position"]["y"])
+        pos_raw = cursor["position"]
+        pos_plain = pos_raw.copy() if hasattr(pos_raw, "copy") else pos_raw
+        node_idx = self.get_node_idx(pos_plain["x"], pos_plain["y"])
         is_studio_custom, studio_kind = _resolve_studio_custom_node_kind(
             self.player_data, zone_idx, node_idx
         )
         if is_studio_custom:
             return studio_kind
-        for node_id, _, _, _, _, _, content in self.GRID_ZONE_TEMPLATE:
-            if node_id == node_idx and content is not None:
-                return content
+        _, persisted_node = _find_persisted_zone_and_node(
+            self.player_data, zone_idx, node_idx, pos_plain
+        )
+        if isinstance(persisted_node, dict):
+            if persisted_node.get("stage"):
+                return None
+            saved_kind, _ = _split_template_content(persisted_node.get("_content_kind"))
+            if saved_kind and saved_kind not in ("BATTLE", "BOSS"):
+                return saved_kind
+            node_type = persisted_node.get("type")
+            if node_type in (1, 2, 4):
+                return None
+            if node_type in (8, 4096):
+                return "SHOP"
+            if node_type == 64:
+                return "TREASURE"
+            if node_type == 8192:
+                return "PORTAL"
+            if node_type == 8388608 or persisted_node.get("zone_end"):
+                if node_type in (32, 512, 1024, 2048, 128, 16384, 32768, 65536):
+                    return "SCENE"
+                return "FINAL"
+            if node_type in (32, 512, 1024, 2048, 128, 16384, 32768, 65536, 16):
+                return "SCENE"
+            if node_type == 256:
+                return "SCENE"
+            return None
         return None
 
     def push_scene_by_id(self, scene_id):
@@ -5567,22 +6113,28 @@ class Rlv2Theme6BasicManager(Rlv2BasicManager):
         ] = self.get_zone_entrance_pos(0)
 
     def leave_node(self):
-        # 官方网格图：光标停在已清节点；出口节点推进下一层
+        # 官方网格图：先标记原层原节点为已清除，再在出口推进下一层
         player = self.player_data["rlv2"]["current"]["player"]
-        zone_idx = player["cursor"]["zone"]
-        node_idx = self.get_node_idx(
-            player["cursor"]["position"]["x"], player["cursor"]["position"]["y"]
-        )
+        orig_zone_idx = player["cursor"]["zone"]
+        pos_raw = player["cursor"]["position"]
+        pos_plain = pos_raw.copy() if hasattr(pos_raw, "copy") else pos_raw
+        orig_node_idx = self.get_node_idx(pos_plain["x"], pos_plain["y"])
         zones = self.player_data["rlv2"]["current"]["map"]["zones"]
-        node_obj = zones[str(zone_idx)]["nodes"][node_idx]
+        _, node_obj = _find_persisted_zone_and_node(
+            self.player_data, orig_zone_idx, orig_node_idx, pos_plain
+        )
+        if node_obj is None:
+            return
+        resolved_node_id = str(node_obj.get("index") or orig_node_idx)
+        self.mark_grid_node_cleared(orig_zone_idx, resolved_node_id)
 
-        if self._handle_studio_clear_run_on_win(zone_idx, node_obj):
+        if self._handle_studio_clear_run_on_win(orig_zone_idx, node_obj):
             return
 
         if "zone_end" in node_obj and node_obj["zone_end"]:
-            if self._should_defer_to_studio_endless(zone_idx, node_obj):
+            if self._should_defer_to_studio_endless(orig_zone_idx, node_obj):
                 return
-            zone_num = zone_idx - 1000 + 1
+            zone_num = orig_zone_idx - 1000 + 1
             new_zone_idx = self.get_zone_idx(zone_num)
             if str(new_zone_idx) not in zones:
                 new_zone_obj = self.create_grid_template_zone(zone_num)
@@ -5616,7 +6168,6 @@ class Rlv2Theme6BasicManager(Rlv2BasicManager):
 
     def rlv2_finishBattleReward(self):
         super().rlv2_finishBattleReward()
-        self.mark_grid_node_cleared()
 
     def get_stage_buff_lst(self, floor_difficulty):
         stage_id = self.request_json["stageId"]
@@ -5676,8 +6227,9 @@ class Rlv2Theme6BasicManager(Rlv2BasicManager):
 
 
 
-def get_rlv2_manager(player_data, request_json, response):
-    theme_id = player_data["rlv2"]["current"]["game"]["theme"]
+def get_rlv2_manager(player_data, request_json, response, theme_id=None):
+    if theme_id is None:
+        theme_id = player_data["rlv2"]["current"]["game"]["theme"]
     if theme_id == "rogue_1":
         return Rlv2Theme1BasicManager(player_data, theme_id, request_json, response)
     if theme_id == "rogue_2":
@@ -5699,9 +6251,16 @@ async def rlv2_createGame(player_data, request: Request):
     request_json = await request.json()
     response = {}
 
-    mode = request_json["mode"]
-    mode_grade = request_json["modeGrade"]
-    theme_id = request_json["theme"]
+    mode = request_json.get("mode")
+    raw_mode_grade = request_json.get("modeGrade")
+    theme_id = request_json.get("theme")
+
+    if not isinstance(mode, str) or not isinstance(theme_id, str):
+        return Response(status_code=400)
+    try:
+        mode_grade = _parse_strict_int(raw_mode_grade, "modeGrade")
+    except ValueError:
+        return Response(status_code=400)
 
     # 只放行数据表里有初始配置的模式（月度小队/挑战模式在部分主题可用）
     roguelike_topic_table = const_json_loader[ROGUELIKE_TOPIC_TABLE]
@@ -5717,9 +6276,7 @@ async def rlv2_createGame(player_data, request: Request):
     if not has_init:
         return Response(status_code=404)
 
-    player_data["rlv2"]["current"]["game"] = {"theme": theme_id}
-
-    rlv2_manager = get_rlv2_manager(player_data, request_json, response)
+    rlv2_manager = get_rlv2_manager(player_data, request_json, response, theme_id=theme_id)
 
     rlv2_manager.rlv2_createGame()
     _invoke_studio_hook("on_rlv2_create_game", player_data, theme_id)
@@ -5733,8 +6290,8 @@ async def rlv2_giveUpGame(player_data, request: Request):
     request_json = await request.json()
     response = {"result": "ok"}
 
-    # 已经处于放弃状态时直接返回，避免空引用
-    if player_data["rlv2"]["current"]["game"] is None:
+    # 已经处于非活跃/放弃状态时直接返回，避免空引用
+    if not _is_active_rlv2_run(player_data):
         return response
 
     # Studio D3: 放弃对局前自动归档当前地图与战报
@@ -5881,32 +6438,42 @@ def _resolve_studio_custom_node_kind(player_data, zone_idx, node_idx):
             return True, "TREASURE"
         if node_type == 8192:
             return True, "PORTAL"
+        if node_type == 8388608:
+            return True, "FINAL"
+        if node_obj.get("zone_end") and node_type not in (1, 2, 4):
+            return True, "FINAL"
         return True, None
     except Exception:
         return False, None
 
 
 def _infer_battle_is_win(player_data, request_json) -> bool:
+    """Require an explicit win indicator; empty/missing/undecodable payloads do NOT win."""
     try:
-        raw_data = request_json.get("data")
+        raw_data = request_json.get("data") if isinstance(request_json, dict) else None
+        payload = None
         if isinstance(raw_data, dict):
-            if raw_data.get("isFail"):
-                return False
-            if "completeState" in raw_data:
-                return int(raw_data["completeState"]) >= 2
-            return True
-        if isinstance(raw_data, str) and raw_data:
+            payload = raw_data
+        elif isinstance(raw_data, str) and raw_data.strip():
             from ..util.helper import decode_battle_log
 
             decoded = decode_battle_log(player_data, raw_data)
             if isinstance(decoded, dict):
-                if decoded.get("isFail"):
-                    return False
-                if "completeState" in decoded:
-                    return int(decoded["completeState"]) >= 2
+                payload = decoded
+        if not isinstance(payload, dict) or not payload:
+            return False
+        if payload.get("isFail"):
+            return False
+        if "completeState" in payload:
+            cs = payload["completeState"]
+            if isinstance(cs, bool):
+                return False
+            return int(cs) >= 2
+        if payload.get("isWin") is True or payload.get("victory") is True:
+            return True
     except Exception:
-        pass
-    return True
+        return False
+    return False
 
 
 def build_special_rlv2_char_obj(player_data, char_id: str, inst_id: str, free: bool = True) -> dict:
@@ -5941,16 +6508,17 @@ async def rlv2_moveTo(player_data, request: Request):
     rlv2_manager = get_rlv2_manager(player_data, request_json, response)
 
     rlv2_manager.rlv2_moveTo()
-    try:
-        from ..admin import studio_director
+    if not getattr(rlv2_manager, "_advanced_on_move_to", False):
+        try:
+            from ..admin import studio_director
 
-        studio_director.apply_node_custom_rewards_on_move_to(
-            player_data, rlv2_manager.theme_id
-        )
-    except Exception:
-        pass
-    _invoke_studio_hook("on_rlv2_move_to", player_data)
-    _invoke_story_hook("on_rlv2_move_to_story", player_data)
+            studio_director.apply_node_custom_rewards_on_move_to(
+                player_data, rlv2_manager.theme_id
+            )
+        except Exception:
+            pass
+        _invoke_studio_hook("on_rlv2_move_to", player_data)
+        _invoke_story_hook("on_rlv2_move_to_story", player_data)
 
     return response
 
@@ -6112,17 +6680,34 @@ async def rlv2_gameSettle(player_data, request: Request):
     response = {}
 
     cur = player_data["rlv2"]["current"]
-    game = cur["game"].copy() if cur and cur["game"] else {}
+    cur_plain = cur.copy() if cur is not None and hasattr(cur, "copy") else (cur or {})
+    if not _is_active_rlv2_run(player_data):
+        # 幂等重放：若本局已结算，直接返回上次定稿 brief
+        saved_brief = None
+        try:
+            extra_save = getattr(player_data, "extra_save", None)
+            if extra_save is not None and isinstance(extra_save.save_obj, dict):
+                saved_brief = deepcopy(extra_save.save_obj.get("_rlv2_last_settled_brief"))
+        except Exception:
+            saved_brief = None
+        if not isinstance(saved_brief, dict):
+            rec = cur_plain.get("record") if isinstance(cur_plain, dict) else None
+            if isinstance(rec, dict) and isinstance(rec.get("brief"), dict):
+                saved_brief = deepcopy(rec["brief"])
+        if isinstance(saved_brief, dict):
+            response["game"] = {"brief": saved_brief}
+            return response
+
+    game = cur_plain.get("game") if isinstance(cur_plain, dict) and isinstance(cur_plain.get("game"), dict) else {}
+    rec_plain = cur_plain.get("record") if isinstance(cur_plain, dict) and isinstance(cur_plain.get("record"), dict) else {}
+    existing_brief = rec_plain.get("brief") if isinstance(rec_plain.get("brief"), dict) else None
 
     brief = None
     try:
         from ..admin import studio_director
 
         is_victory = bool(game.get("_studio_victory")) or (
-            cur["record"] is not None
-            and "brief" in cur["record"]
-            and cur["record"]["brief"] is not None
-            and cur["record"]["brief"].get("success") == 1
+            isinstance(existing_brief, dict) and existing_brief.get("success") == 1
         )
         studio_director.auto_archive_if_active(
             player_data,
@@ -6132,22 +6717,22 @@ async def rlv2_gameSettle(player_data, request: Request):
     except Exception:
         brief = None
 
-    if brief is not None:
-        response["game"] = {"brief": brief}
-        return response
+    if brief is None:
+        player_plain = cur_plain.get("player") if isinstance(cur_plain, dict) and isinstance(cur_plain.get("player"), dict) else {}
+        prop = player_plain.get("property") if isinstance(player_plain.get("property"), dict) else {}
+        inv_plain = cur_plain.get("inventory") if isinstance(cur_plain, dict) and isinstance(cur_plain.get("inventory"), dict) else {}
+        relics_plain = inv_plain.get("relic") if isinstance(inv_plain.get("relic"), dict) else {}
+        band_id = null
+        for relic_obj in relics_plain.values():
+            if isinstance(relic_obj, dict):
+                rid = str(relic_obj.get("id") or "")
+                if "_band_" in rid:
+                    band_id = rid
+                    break
 
-    prop = cur["player"]["property"].copy() if cur and cur["player"]["property"] else {}
-    band_id = null
-    for relic_id, relic_obj in cur["inventory"]["relic"]:
-        rid = relic_obj["id"]
-        if "_band_" in rid:
-            band_id = rid
-            break
-
-    ts_now = int(time.time())
-    response["game"] = {
-        "brief": {
-            "level": max(1, game.get("modeGrade", 0) + 1),
+        ts_now = int(time.time())
+        brief = {
+            "level": max(1, int(game.get("modeGrade", 0) or 0) + 1),
             "over": true,
             "success": 0,
             "ending": "",
@@ -6159,20 +6744,42 @@ async def rlv2_gameSettle(player_data, request: Request):
             "endTs": ts_now,
             "endZoneId": "zone_1",
             "endProperty": {
-                "hp": prop["hp"]["current"] if prop else 0,
-                "gold": prop["gold"] if prop else 0,
-                "populationCost": prop["population"]["cost"] if prop else 0,
-                "populationMax": prop["population"]["max"] if prop else 0,
+                "hp": (prop.get("hp") or {}).get("current", 0) if prop else 0,
+                "gold": prop.get("gold", 0) if prop else 0,
+                "populationCost": (prop.get("population") or {}).get("cost", 0) if prop else 0,
+                "populationMax": (prop.get("population") or {}).get("max", 0) if prop else 0,
             },
             "innerMission": false,
             "innerMissionProcess": null,
             "innerMissionProcessAddition": null,
-            "modeGrade": game.get("modeGrade", 0),
+            "modeGrade": int(game.get("modeGrade", 0) or 0),
             "outerMission": false,
             "troop": [],
         }
-    }
 
+    # 显式收尾本局：释放临时覆盖、清空 current 并保存定稿 brief 以保证重复调用幂等
+    _cleanup_transient_run_overrides(player_data)
+    try:
+        extra_save = getattr(player_data, "extra_save", None)
+        if extra_save is not None and isinstance(extra_save.save_obj, dict):
+            extra_save.save_obj["_rlv2_last_settled_brief"] = deepcopy(brief)
+    except Exception:
+        pass
+    _replace_rlv2_current(
+        player_data,
+        {
+            "player": null,
+            "map": null,
+            "troop": null,
+            "inventory": null,
+            "game": null,
+            "buff": null,
+            "module": null,
+            "record": {"brief": deepcopy(brief)},
+        },
+    )
+
+    response["game"] = {"brief": brief}
     return response
 
 
@@ -6238,18 +6845,16 @@ async def rlv2_noop_setSeed(player_data, request: Request):
     request_json = await request.json()
     response = {}
 
-    cur_game = player_data["rlv2"]["current"]["game"]
-    if cur_game is None:
-        seed = str(
-            request_json.get("seed") or request_json.get("seedStr") or ""
-        ).strip()
-        if seed:
-            try:
-                from ..admin import studio_roguelike
-
-                studio_roguelike.update_studio_rules({"custom_seed": seed})
-            except Exception:
-                pass
+    if not _is_active_rlv2_run(player_data):
+        present, seed = _extract_request_seed(request_json)
+        if not present:
+            seed = ""
+        try:
+            extra_save = getattr(player_data, "extra_save", None)
+            if extra_save is not None and isinstance(extra_save.save_obj, dict):
+                extra_save.save_obj["_rlv2_player_seed"] = seed
+        except Exception:
+            pass
         response["seed"] = seed
         return response
 
@@ -6449,16 +7054,18 @@ async def rlv2_battleFinish(player_data, request: Request):
     request_json = await request.json()
     response = {}
 
-    log_battle_log_if_necessary(player_data, request_json["data"])
+    if "data" in request_json and isinstance(request_json["data"], str) and request_json["data"]:
+        log_battle_log_if_necessary(player_data, request_json["data"])
 
     rlv2_manager = get_rlv2_manager(player_data, request_json, response)
 
     rlv2_manager.rlv2_battleFinish()
-    _invoke_studio_hook(
-        "on_rlv2_battle_finish",
-        player_data,
-        _infer_battle_is_win(player_data, request_json),
-    )
+    if getattr(rlv2_manager, "_battle_processed", False):
+        _invoke_studio_hook(
+            "on_rlv2_battle_finish",
+            player_data,
+            bool(getattr(rlv2_manager, "_battle_won", False)),
+        )
 
     return response
 
@@ -6472,7 +7079,8 @@ async def rlv2_finishBattleReward(player_data, request: Request):
     rlv2_manager = get_rlv2_manager(player_data, request_json, response)
 
     rlv2_manager.rlv2_finishBattleReward()
-    _invoke_studio_hook("on_rlv2_finish_battle_reward", player_data, rlv2_manager)
+    if getattr(rlv2_manager, "_reward_finished", False):
+        _invoke_studio_hook("on_rlv2_finish_battle_reward", player_data, rlv2_manager)
 
     return response
 

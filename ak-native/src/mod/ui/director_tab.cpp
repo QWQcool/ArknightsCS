@@ -157,21 +157,25 @@ void DrawDirectorTab()
         g_lastPlayer    = activePlayer;
         g_lastPlayerGen = curGen;
         g_lastAdminUrl  = curAdminUrl;
+        g_seedBuf[0]    = '\0';
+        g_lastSyncedSeed.clear();
+        g_lastSyncedEnding.clear();
         g_seedSynced    = false;
         g_endingSynced  = false;
+        ak::director_store::ResetForPlayerSwitch();
         ak::director_store::RefreshLive(activePlayer);
     }
 
     const ak::director_store::LiveRunSnapshot snap = ak::director_store::GetSnapshot();
 
-    // Sync seed & ending editors when fresh server data arrives
-    if (snap.fetched && (!g_seedSynced || snap.seed != g_lastSyncedSeed))
+    // Sync seed & ending editors when fresh server data arrives for the current player generation
+    if (snap.fetched && snap.player_gen == curGen && (!g_seedSynced || snap.seed != g_lastSyncedSeed))
     {
         CopyToBuf(g_seedBuf, sizeof(g_seedBuf), snap.seed);
         g_lastSyncedSeed = snap.seed;
         g_seedSynced     = true;
     }
-    if (snap.fetched && (!g_endingSynced || snap.to_ending != g_lastSyncedEnding))
+    if (snap.fetched && snap.player_gen == curGen && (!g_endingSynced || snap.to_ending != g_lastSyncedEnding))
     {
         int idx = FindEndingIndex(snap.endings, snap.to_ending);
         g_zoneEndingIdx    = idx;
@@ -292,6 +296,8 @@ void DrawDirectorTab()
     if (ui::Secondary("恢复随机##dir_seed_clear"))
     {
         g_seedBuf[0] = '\0';
+        g_lastSyncedSeed.clear();
+        g_seedSynced = false;
         ak::director_store::SetSeed(activePlayer, "", g_applySeedToRules);
     }
     ImGui::EndDisabled();
@@ -389,7 +395,7 @@ void DrawDirectorTab()
         if (ui::Primary("● 临时插藏品商店##splice_shop", ImVec2(-1.0f, 32.0f)))
         {
             ak::director_store::SpliceShortcut(activePlayer, snap.cursor_zone, "relic_shop",
-                                               false, zoneEndingId,
+                                               false, "",
                                                g_spliceGold, g_spliceHope);
         }
 
@@ -397,7 +403,7 @@ void DrawDirectorTab()
         if (ui::Primary("★ 临时插免费招募补给##splice_recruit", ImVec2(-1.0f, 32.0f)))
         {
             ak::director_store::SpliceShortcut(activePlayer, snap.cursor_zone, "recruit_supply",
-                                               false, zoneEndingId,
+                                               false, "",
                                                g_spliceGold, g_spliceHope);
         }
 

@@ -49,6 +49,8 @@ interface GraftedSkillItem {
 }
 
 interface CustomCharStats {
+  enabled: boolean;
+  note: string;
   hp_mult: number;
   atk_mult: number;
   def_mult: number;
@@ -60,6 +62,8 @@ interface CustomCharStats {
   sp_cost_mult: number;
   init_sp_add: number;
 }
+
+type NumericStatKey = Exclude<keyof CustomCharStats, "enabled" | "note">;
 
 interface CustomCharDraft {
   schema: string;
@@ -100,7 +104,7 @@ interface SkillSearchItem {
 }
 
 interface StatFieldConfig {
-  key: keyof CustomCharStats;
+  key: NumericStatKey;
   label: string;
   def: number;
   sliderMin: number;
@@ -127,6 +131,8 @@ const STAT_FIELDS: StatFieldConfig[] = [
 ];
 
 const DEFAULT_STATS: CustomCharStats = {
+  enabled: true,
+  note: "",
   hp_mult: 1,
   atk_mult: 1,
   def_mult: 1,
@@ -192,7 +198,11 @@ function buildAvatarTransformStyle(t?: PortraitTransform): React.CSSProperties |
 function cloneChar(raw: unknown, opts: { strictSkills?: boolean } = {}): CustomCharDraft {
   const src = raw && typeof raw === "object" ? (raw as Record<string, any>) : {};
   const statsSrc = src.stats || src.stat_overrides || src.mods || {};
-  const stats: CustomCharStats = { ...DEFAULT_STATS };
+  const stats: CustomCharStats = {
+    ...DEFAULT_STATS,
+    enabled: statsSrc.enabled !== undefined ? Boolean(statsSrc.enabled) : true,
+    note: typeof statsSrc.note === "string" ? statsSrc.note : "",
+  };
   STAT_FIELDS.forEach((f) => {
     stats[f.key] = safeNum(statsSrc[f.key] ?? src[f.key], f.def);
   });
@@ -270,7 +280,11 @@ function buildCharPayload(c: CustomCharDraft) {
     description: c.desc.trim(),
     base_char_id: c.base_char_id.trim(),
     illust_png: c.illust_png || "",
-    stats: { ...c.stats },
+    stats: {
+      ...c.stats,
+      enabled: Boolean(c.stats.enabled),
+      note: String(c.stats.note ?? ""),
+    },
     grafted_skills: c.grafted_skills
       .slice(0, 3)
       .map((s) => s.skill_id)
@@ -326,10 +340,22 @@ export default function StudioCharView() {
   const dirtyRef = useRef<boolean>(false);
   const originalIdRef = useRef<string>("");
   const draftIdRef = useRef<string>("");
+  const draftRevRef = useRef<number>(0);
 
   dirtyRef.current = dirty;
   originalIdRef.current = originalId;
   draftIdRef.current = draft.id;
+
+  const invalidateCombo = useCallback((clearResult = false) => {
+    comboSeqRef.current += 1;
+    setComboValidating(false);
+    if (clearResult) {
+      setComboResult(null);
+      setComboStale(false);
+    } else {
+      setComboStale(true);
+    }
+  }, []);
 
   useEffect(() => {
     setViewDirty("studio-char", dirty);
@@ -408,7 +434,7 @@ export default function StudioCharView() {
   );
 
   const loadChars = useCallback(
-    async (silent = false, selectId = "", forceReload = false) => {
+    async (silent = false, selectId = "", forceReload = false, expectedRev?: number) => {
       setLoadingList(true);
       try {
         const data = await api<any>("/api/admin/studio/chars");
@@ -416,6 +442,10 @@ export default function StudioCharView() {
           ? data
           : data.chars || data.items || [];
         setChars(list);
+
+        if (expectedRev !== undefined && draftRevRef.current !== expectedRev) {
+          return;
+        }
 
         if (!selectId && dirtyRef.current) {
           if (!forceReload) return;
@@ -435,12 +465,15 @@ export default function StudioCharView() {
               // Fallback
             }
           }
+          if (expectedRev !== undefined && draftRevRef.current !== expectedRev) {
+            return;
+          }
+          draftRevRef.current += 1;
+          invalidateCombo(true);
           const cloned = cloneChar(chosen);
           setDraft(cloned);
           setOriginalId(cloned.id);
           setDirty(false);
-          setComboResult(null);
-          setComboStale(false);
         }
       } catch (e: any) {
         if (!silent) toast(`加载干员原型失败: ${e.message}`, "err");
@@ -448,7 +481,7 @@ export default function StudioCharView() {
         setLoadingList(false);
       }
     },
-    [toast],
+    [invalidateCombo, toast],
   );
 
   useEffect(() => {
@@ -463,6 +496,7 @@ export default function StudioCharView() {
         if (!silent) toast("请先填写载体干员 ID (base_char_id)", "warn");
         return;
       }
+      const reqDraftRev = draftRevRef.current;
       const reqSeq = ++comboSeqRef.current;
       setComboValidating(true);
       try {
@@ -472,7 +506,7 @@ export default function StudioCharView() {
           skills: targetDraft.grafted_skills.map((s) => s.skill_id).filter(Boolean),
           stats: { ...targetDraft.stats },
         });
-        if (reqSeq !== comboSeqRef.current) return;
+        if (reqSeq !== comboSeqRef.current || draftRevRef.current !== reqDraftRev) return;
         setComboResult(res);
         setComboStale(false);
         const effProf = res.effective_stats?.profession;
@@ -488,7 +522,7 @@ export default function StudioCharView() {
           );
         }
       } catch (e: any) {
-        if (reqSeq !== comboSeqRef.current) return;
+        if (reqSeq !== comboSeqRef.current || draftRevRef.current !== reqDraftRev) return;
         if (!silent) toast(`强度评估失败: ${e.message}`, "err");
       } finally {
         if (reqSeq === comboSeqRef.current) setComboValidating(false);
@@ -523,23 +557,23 @@ export default function StudioCharView() {
         return;
       }
     }
+    draftRevRef.current += 1;
+    invalidateCombo(true);
     const cloned = cloneChar(found);
     setDraft(cloned);
     setOriginalId(cloned.id);
     setDirty(false);
     setApplyBanner(null);
-    setComboResult(null);
-    setComboStale(false);
   };
 
   const handleNewChar = () => {
     if (dirty && !window.confirm("当前原型有未保存修改，新建将覆盖草稿，是否继续？")) return;
+    draftRevRef.current += 1;
+    invalidateCombo(true);
     setDraft(createStarterChar());
     setOriginalId("");
     setDirty(true);
     setApplyBanner(null);
-    setComboResult(null);
-    setComboStale(false);
     toast("已新建自制干员原型草稿", "ok");
   };
 
@@ -553,14 +587,19 @@ export default function StudioCharView() {
       toast("请填写或选择载体干员 ID (base_char_id)", "err");
       return;
     }
+    const savedRev = draftRevRef.current;
     setSaving(true);
     try {
       const res = await api<any>("/api/admin/studio/chars", { method: "POST", body: payload });
       const savedId = String((res.char && res.char.id) || res.id || payload.id);
       setOriginalId(savedId);
-      setDirty(false);
       toast(`已保存干员原型: ${savedId}`, "ok");
-      await loadChars(true, savedId, true);
+      if (draftRevRef.current === savedRev) {
+        setDirty(false);
+        await loadChars(true, savedId, true, savedRev);
+      } else {
+        await loadChars(true, "", false, savedRev);
+      }
     } catch (e: any) {
       toast(`保存干员原型失败: ${e.message}`, "err");
     } finally {
@@ -585,6 +624,8 @@ export default function StudioCharView() {
     try {
       await api(`/api/admin/studio/chars/${encodeURIComponent(originalId)}`, { method: "DELETE" });
       toast(`已删除干员原型: ${originalId}`, "ok");
+      draftRevRef.current += 1;
+      invalidateCombo(true);
       setOriginalId("");
       setDirty(false);
       await loadChars(true, "", true);
@@ -608,11 +649,11 @@ export default function StudioCharView() {
       const cloned = cloneChar(parsed, { strictSkills: true });
       cloned.builtin = false;
       if (!cloned.id) cloned.id = `char_imp_${Date.now().toString(36).slice(-4)}`;
+      draftRevRef.current += 1;
+      invalidateCombo(true);
       setDraft(cloned);
       setOriginalId("");
       setDirty(true);
-      setComboResult(null);
-      setComboStale(false);
       toast(`已导入干员原型 ${cloned.custom_name || cloned.id}，记得点击「保存」`, "ok");
     } catch (e: any) {
       toast(`导入干员原型失败: ${e.message}`, "err");
@@ -670,6 +711,8 @@ export default function StudioCharView() {
       toast("最多嫁接 3 个技能，请先移除一个", "err");
       return;
     }
+    draftRevRef.current += 1;
+    invalidateCombo(false);
     setDraft((prev) => ({
       ...prev,
       grafted_skills: [
@@ -683,7 +726,6 @@ export default function StudioCharView() {
       ],
     }));
     setDirty(true);
-    setComboStale(true);
     toast(`已添加嫁接技能: ${sk.name || sk.skill_id}`, "ok");
   };
 
@@ -732,17 +774,21 @@ export default function StudioCharView() {
   };
 
   const updateField = <K extends keyof CustomCharDraft>(key: K, val: CustomCharDraft[K]) => {
+    draftRevRef.current += 1;
+    if (key === "base_char_id" || key === "custom_name" || key === "id") {
+      invalidateCombo(false);
+    }
     setDraft((prev) => ({ ...prev, [key]: val }));
     setDirty(true);
-    if (key === "base_char_id") setComboStale(true);
   };
 
-  const updateStat = (key: keyof CustomCharStats, rawVal: number, cfg: StatFieldConfig) => {
+  const updateStat = (key: NumericStatKey, rawVal: number, cfg: StatFieldConfig) => {
     const clamped = Math.max(cfg.hardMin, Math.min(cfg.hardMax, rawVal));
     const val = cfg.isInt ? Math.round(clamped) : Number(clamped.toFixed(2));
+    draftRevRef.current += 1;
+    invalidateCombo(false);
     setDraft((prev) => ({ ...prev, stats: { ...prev.stats, [key]: val } }));
     setDirty(true);
-    setComboStale(true);
   };
 
   const illustNotInList = Boolean(draft.illust_png && !illustList.includes(draft.illust_png));
@@ -1047,19 +1093,43 @@ export default function StudioCharView() {
           title="属性覆盖参数"
           code="STATS OVERRIDE"
           actions={
-            <Button
-              variant="ghost"
-              size="xs"
-              onClick={() => {
-                setDraft((prev) => ({ ...prev, stats: { ...DEFAULT_STATS } }));
-                setDirty(true);
-                setComboStale(true);
-                toast("已恢复默认属性参数", "ok");
-              }}
-            >
-              <RotateCcw size={11} />
-              恢复默认
-            </Button>
+            <div className="flex items-center gap-2.5 flex-wrap">
+              <label className="inline-flex items-center gap-1.5 text-[11px] text-[var(--text-secondary)] cursor-pointer">
+                <ToggleSwitch
+                  checked={draft.stats.enabled}
+                  accent="cyan"
+                  ariaLabel="启用数值覆盖"
+                  onChange={(next) => {
+                    draftRevRef.current += 1;
+                    invalidateCombo(false);
+                    setDraft((prev) => ({ ...prev, stats: { ...prev.stats, enabled: next } }));
+                    setDirty(true);
+                  }}
+                />
+                <span>{draft.stats.enabled ? "已启用覆盖" : "覆盖已暂停"}</span>
+              </label>
+              <Button
+                variant="ghost"
+                size="xs"
+                onClick={() => {
+                  draftRevRef.current += 1;
+                  invalidateCombo(false);
+                  setDraft((prev) => ({
+                    ...prev,
+                    stats: {
+                      ...DEFAULT_STATS,
+                      enabled: prev.stats.enabled,
+                      note: prev.stats.note,
+                    },
+                  }));
+                  setDirty(true);
+                  toast("已恢复默认属性参数", "ok");
+                }}
+              >
+                <RotateCcw size={11} />
+                恢复默认
+              </Button>
+            </div>
           }
           bodyClassName="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-3"
         >
@@ -1151,12 +1221,13 @@ export default function StudioCharView() {
                 <button
                   type="button"
                   onClick={() => {
+                    draftRevRef.current += 1;
+                    invalidateCombo(false);
                     setDraft((prev) => ({
                       ...prev,
                       grafted_skills: prev.grafted_skills.filter((_, idx) => idx !== slotIdx),
                     }));
                     setDirty(true);
-                    setComboStale(true);
                   }}
                   title="移除此技能"
                   className="p-1 text-[var(--text-dim)] hover:text-[var(--accent-crimson)] cursor-pointer shrink-0"

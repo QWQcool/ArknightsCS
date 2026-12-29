@@ -32,7 +32,12 @@ from ..const.json_const import false, null, true
 from ..util import faketime as faketime_mod
 from ..util.const_json_loader import const_json_loader
 from ..util.db_manager import IS_DB_READY
-from ..util.helper import get_char_num_id, get_username_by_token, is_char_id
+from ..util.helper import (
+    get_char_num_id,
+    get_username_by_token,
+    is_char_id,
+    resolve_player_subdir,
+)
 from ..util.player_data import PlayerData
 from ..util.save_lock import async_player_save_lock
 from .save_importer import (
@@ -117,19 +122,30 @@ def resolve_player_id(player_id: str | None) -> str:
 
 def resolve_player_token_and_id(player_id: str | None) -> tuple[str, str]:
     """Resolve (raw_token, canonical_player_id) without reading player save JSON."""
+    if player_id is not None and not isinstance(player_id, str):
+        raise ValueError("Invalid player_id")
+    if isinstance(player_id, str):
+        raw_stripped = player_id.strip()
+        if raw_stripped in (".", "..") or (raw_stripped and all(ch == "." for ch in raw_stripped)):
+            raise ValueError(f"Invalid player_id: {player_id!r}")
     pid = resolve_player_id(player_id)
     cfg = const_json_loader[CONFIG_JSON].copy()
     if not cfg.get("multi_user", True):
         return PlayerData.DEFAULT_TOKEN, "default"
 
     token = pid
-    folder = Path(MULTI_USER_SAV_DIRPATH) / pid
-    if folder.is_dir() and get_username_by_token(pid) != pid:
-        unquoted = urllib.parse.unquote(pid)
-        if get_username_by_token(unquoted) == pid:
-            token = unquoted
+    if "/" not in pid and "\\" not in pid and pid not in (".", ".."):
+        try:
+            folder = resolve_player_subdir(MULTI_USER_SAV_DIRPATH, pid)
+            if folder.is_dir() and get_username_by_token(pid) != pid:
+                unquoted = urllib.parse.unquote(pid)
+                if get_username_by_token(unquoted) == pid:
+                    token = unquoted
+        except ValueError:
+            pass
 
     actual_pid = get_username_by_token(token)
+    resolve_player_subdir(MULTI_USER_SAV_DIRPATH, actual_pid)
     return token, actual_pid
 
 
@@ -148,11 +164,13 @@ def get_player_save_filepaths(
     if cfg.get("multi_user", True):
         if IS_DB_READY:
             return None
+        sav_dir = resolve_player_subdir(MULTI_USER_SAV_DIRPATH, actual_pid)
+        extra_dir = resolve_player_subdir(MULTI_EXTRA_SAVE_DIRPATH, actual_pid)
         return (
             actual_pid,
-            Path(MULTI_USER_SAV_DIRPATH) / actual_pid / "delta.json",
-            Path(MULTI_USER_SAV_DIRPATH) / actual_pid / "pending_delta.json",
-            Path(MULTI_EXTRA_SAVE_DIRPATH) / actual_pid / "extra.json",
+            sav_dir / "delta.json",
+            sav_dir / "pending_delta.json",
+            extra_dir / "extra.json",
         )
     return (
         "default",

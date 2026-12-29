@@ -2,12 +2,21 @@ use std::borrow::Cow;
 use std::env;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
+use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread;
 
+use serde_json::Value;
+use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 use wry::http::{header, Method, Request, Response, StatusCode};
+use wry::RequestAsyncResponder;
 
 const MAX_OPEN_RANGE_BYTES: u64 = 4 * 1024 * 1024; // 4 MiB chunk for open-ended video ranges
-const MAX_EXPLICIT_RANGE_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB cap for explicit ranges
+const MAX_EXPLICIT_RANGE_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB cap for explicit & suffix ranges
+const MAX_FULL_RESPONSE_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB cap for non-Range full GET responses
+const PROTOCOL_WORKERS: usize = 4;
+const PROTOCOL_QUEUE_CAPACITY: usize = 64;
 
 fn looks_like_repo_root(dir: &Path) -> bool {
     let has_scripts = dir.join("scripts").is_dir();
@@ -185,8 +194,38 @@ fn is_safe_segment(seg: &str) -> bool {
         && !seg.contains(':')
 }
 
+fn is_reparse_or_symlink(path: &Path) -> bool {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            meta.file_type().is_symlink()
+                || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        }
+        Err(_) => false,
+    }
+}
+
+fn has_valid_manifest_v1(dir: &Path) -> bool {
+    if is_reparse_or_symlink(dir) {
+        return false;
+    }
+    let manifest_path = dir.join("manifest.json");
+    if is_reparse_or_symlink(&manifest_path) {
+        return false;
+    }
+    let Ok(raw) = fs::read_to_string(&manifest_path) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        return false;
+    };
+    val.get("schema_version").and_then(|v| v.as_u64()) == Some(1)
+}
+
 fn resolve_contained_file(base_dir: &Path, rel_segments: &[&str]) -> Result<Option<PathBuf>, ()> {
     if rel_segments.is_empty() || !rel_segments.iter().all(|s| is_safe_segment(s)) {
+        return Err(());
+    }
+    if is_reparse_or_symlink(base_dir) {
         return Err(());
     }
     let canon_base = match fs::canonicalize(base_dir) {
@@ -196,6 +235,9 @@ fn resolve_contained_file(base_dir: &Path, rel_segments: &[&str]) -> Result<Opti
     let mut candidate = base_dir.to_path_buf();
     for seg in rel_segments {
         candidate.push(seg);
+        if is_reparse_or_symlink(&candidate) {
+            return Err(());
+        }
     }
     if !candidate.exists() {
         return Ok(None);
@@ -235,7 +277,10 @@ fn mime_for_path(path: &Path) -> &'static str {
         "mp4" => "video/mp4",
         "webm" => "video/webm",
         "wav" => "audio/wav",
-        "ogg" => "audio/ogg",
+        "ogg" | "oga" => "audio/ogg",
+        "m4a" | "mp4a" => "audio/mp4",
+        "aac" => "audio/aac",
+        "flac" => "audio/flac",
         "mp3" => "audio/mpeg",
         "woff2" => "font/woff2",
         "woff" => "font/woff",
@@ -262,12 +307,13 @@ fn parse_byte_range(range_header: &str, file_len: u64) -> Option<(u64, u64)> {
         return None;
     }
     if start_str.is_empty() {
-        // Suffix byte-range: bytes=-N
+        // Suffix byte-range: bytes=-N (capped to MAX_EXPLICIT_RANGE_BYTES)
         let suffix_len: u64 = end_str.trim().parse().ok()?;
         if suffix_len == 0 {
             return None;
         }
-        let start = file_len.saturating_sub(suffix_len);
+        let capped_suffix = suffix_len.min(file_len).min(MAX_EXPLICIT_RANGE_BYTES);
+        let start = file_len - capped_suffix;
         let end = file_len - 1;
         return Some((start, end));
     }
@@ -290,6 +336,14 @@ fn parse_byte_range(range_header: &str, file_len: u64) -> Option<(u64, u64)> {
 }
 
 fn serve_file(path: &Path, req: &Request<Vec<u8>>) -> Response<Cow<'static, [u8]>> {
+    serve_file_with_limit(path, req, MAX_FULL_RESPONSE_BYTES)
+}
+
+fn serve_file_with_limit(
+    path: &Path,
+    req: &Request<Vec<u8>>,
+    max_full_bytes: u64,
+) -> Response<Cow<'static, [u8]>> {
     let mime = mime_for_path(path);
     let mut file = match File::open(path) {
         Ok(f) => f,
@@ -354,9 +408,33 @@ fn serve_file(path: &Path, req: &Request<Vec<u8>>) -> Response<Cow<'static, [u8]
         }
     }
 
-    let mut data = Vec::with_capacity(file_len.min(64 * 1024 * 1024) as usize);
-    if file.read_to_end(&mut data).is_err() {
+    if file_len > max_full_bytes {
+        return Response::builder()
+            .status(StatusCode::PAYLOAD_TOO_LARGE)
+            .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+            .header(header::ACCEPT_RANGES, "bytes")
+            .header(header::CACHE_CONTROL, "no-cache")
+            .body(Cow::Borrowed(
+                &b"File exceeds maximum buffered GET size; use Range requests"[..],
+            ))
+            .unwrap();
+    }
+
+    let mut data = Vec::with_capacity(file_len.min(max_full_bytes) as usize);
+    let mut limited = file.take(max_full_bytes.saturating_add(1));
+    if limited.read_to_end(&mut data).is_err() {
         return text_response(StatusCode::INTERNAL_SERVER_ERROR, "Failed to read file");
+    }
+    if (data.len() as u64) > max_full_bytes {
+        return Response::builder()
+            .status(StatusCode::PAYLOAD_TOO_LARGE)
+            .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+            .header(header::ACCEPT_RANGES, "bytes")
+            .header(header::CACHE_CONTROL, "no-cache")
+            .body(Cow::Borrowed(
+                &b"File exceeds maximum buffered GET size; use Range requests"[..],
+            ))
+            .unwrap();
     }
 
     Response::builder()
@@ -367,6 +445,69 @@ fn serve_file(path: &Path, req: &Request<Vec<u8>>) -> Response<Cow<'static, [u8]
         .header(header::CACHE_CONTROL, "no-cache")
         .body(Cow::Owned(data))
         .unwrap()
+}
+
+struct ProtocolTask {
+    repo_root: PathBuf,
+    req: Request<Vec<u8>>,
+    responder: RequestAsyncResponder,
+}
+
+/// Bounded worker pool for asynchronous custom protocol disk I/O so WebView2 UI
+/// callbacks never block on large media reads.
+#[derive(Clone)]
+pub struct ProtocolWorkerPool {
+    tx: mpsc::SyncSender<ProtocolTask>,
+}
+
+impl ProtocolWorkerPool {
+    pub fn new() -> Self {
+        let (tx, rx) = mpsc::sync_channel::<ProtocolTask>(PROTOCOL_QUEUE_CAPACITY);
+        let shared_rx = Arc::new(Mutex::new(rx));
+        for idx in 0..PROTOCOL_WORKERS {
+            let rx_clone = Arc::clone(&shared_rx);
+            let _ = thread::Builder::new()
+                .name(format!("ak-proto-{idx}"))
+                .spawn(move || loop {
+                    let task = {
+                        let Ok(guard) = rx_clone.lock() else {
+                            break;
+                        };
+                        guard.recv()
+                    };
+                    match task {
+                        Ok(t) => {
+                            let resp = handle_aklauncher_request(&t.repo_root, t.req);
+                            t.responder.respond(resp);
+                        }
+                        Err(_) => break,
+                    }
+                });
+        }
+        Self { tx }
+    }
+
+    pub fn dispatch(
+        &self,
+        repo_root: PathBuf,
+        req: Request<Vec<u8>>,
+        responder: RequestAsyncResponder,
+    ) {
+        let task = ProtocolTask {
+            repo_root,
+            req,
+            responder,
+        };
+        if let Err(err) = self.tx.try_send(task) {
+            let returned = match err {
+                mpsc::TrySendError::Full(t) | mpsc::TrySendError::Disconnected(t) => t,
+            };
+            returned.responder.respond(text_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Protocol worker queue busy",
+            ));
+        }
+    }
 }
 
 /// Custom protocol handler for `aklauncher` (`http://aklauncher.localhost/...`).
@@ -427,14 +568,42 @@ pub fn handle_aklauncher_request_with_cache(
             found
         }
         ["illusts", ..] => Err(()),
+        ["bundled-cache", rest @ ..] => {
+            if rest.is_empty() {
+                Err(())
+            } else {
+                resolve_contained_file(&bundled_cache_dir(repo_root), rest)
+            }
+        }
         ["cache", rest @ ..] => {
             if rest.is_empty() {
                 Err(())
             } else {
-                match resolve_contained_file(cache_dir, rest) {
-                    Ok(Some(p)) => Ok(Some(p)),
-                    Ok(None) => resolve_contained_file(&bundled_cache_dir(repo_root), rest),
-                    Err(()) => Err(()),
+                let bundled_dir = bundled_cache_dir(repo_root);
+                if rest.len() >= 3 {
+                    let user_item_dir = cache_dir.join(rest[0]).join(rest[1]);
+                    let bundled_item_dir = bundled_dir.join(rest[0]).join(rest[1]);
+                    let user_manifest_ok = has_valid_manifest_v1(&user_item_dir);
+                    let bundled_manifest_ok = has_valid_manifest_v1(&bundled_item_dir);
+                    if user_manifest_ok {
+                        // Complete user asset: resolve strictly from user cache so files never mix across roots.
+                        resolve_contained_file(cache_dir, rest)
+                    } else if bundled_manifest_ok {
+                        // Incomplete/unmanifested user dir must not shadow a valid bundled asset.
+                        resolve_contained_file(&bundled_dir, rest)
+                    } else {
+                        match resolve_contained_file(cache_dir, rest) {
+                            Ok(Some(p)) => Ok(Some(p)),
+                            Ok(None) => resolve_contained_file(&bundled_dir, rest),
+                            Err(()) => Err(()),
+                        }
+                    }
+                } else {
+                    match resolve_contained_file(cache_dir, rest) {
+                        Ok(Some(p)) => Ok(Some(p)),
+                        Ok(None) => resolve_contained_file(&bundled_dir, rest),
+                        Err(()) => Err(()),
+                    }
                 }
             }
         }
@@ -740,6 +909,98 @@ mod tests {
         assert_eq!(find_repo_root_from(&unrelated), None);
 
         let _ = fs::remove_dir_all(&unrelated);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn caps_suffix_ranges_and_full_get_response_size() {
+        let huge_len = 100 * 1024 * 1024;
+        // Suffix range exceeding 16 MiB must be capped to MAX_EXPLICIT_RANGE_BYTES
+        let (start, end) = parse_byte_range("bytes=-999999999", huge_len).unwrap();
+        assert_eq!(end, huge_len - 1);
+        assert_eq!(end - start + 1, MAX_EXPLICIT_RANGE_BYTES);
+
+        // Zero suffix is unsatisfiable
+        assert_eq!(parse_byte_range("bytes=-0", huge_len), None);
+
+        // Full GET exceeding buffer limit returns 413 Payload Too Large
+        let root = make_temp_repo();
+        let big_file = root.join("ak-companion").join("custom_backgrounds").join("big.mp4");
+        fs::write(&big_file, vec![0xABu8; 2048]).unwrap();
+        let req = Request::builder()
+            .uri("aklauncher://localhost/custom/big.mp4")
+            .body(Vec::new())
+            .unwrap();
+        let res = serve_file_with_limit(&big_file, &req, 1024);
+        assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(res.headers()[header::ACCEPT_RANGES], "bytes");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn registers_ogg_and_m4a_audio_mimes() {
+        assert_eq!(mime_for_path(Path::new("voice.ogg")), "audio/ogg");
+        assert_eq!(mime_for_path(Path::new("voice.m4a")), "audio/mp4");
+        assert_eq!(mime_for_path(Path::new("voice.wav")), "audio/wav");
+        assert_eq!(mime_for_path(Path::new("voice.mp3")), "audio/mpeg");
+    }
+
+    #[test]
+    fn isolates_bundled_cache_from_incomplete_user_cache() {
+        let root = make_temp_repo();
+        let user_cache = root.join("_test_user_cache");
+        let bundled_dyn = bundled_cache_dir(&root)
+            .join("dynchars")
+            .join("char_1037_amiya3_sale__13");
+        let user_dyn = user_cache
+            .join("dynchars")
+            .join("char_1037_amiya3_sale__13");
+        fs::create_dir_all(&bundled_dyn).unwrap();
+        fs::create_dir_all(&user_dyn).unwrap();
+
+        fs::write(bundled_dyn.join("manifest.json"), r#"{"schema_version":1}"#).unwrap();
+        fs::write(bundled_dyn.join("page_0.png"), b"BUNDLED_PAGE").unwrap();
+        fs::write(bundled_dyn.join("model.skel"), b"BUNDLED_SKEL").unwrap();
+
+        // Simulate interrupted user extraction: partial page_0.png without manifest.json
+        fs::write(user_dyn.join("page_0.png"), b"PARTIAL_USER_PAGE").unwrap();
+
+        // /bundled-cache/ always serves bundled directly
+        let req_b = Request::builder()
+            .uri("aklauncher://localhost/bundled-cache/dynchars/char_1037_amiya3_sale__13/page_0.png")
+            .body(Vec::new())
+            .unwrap();
+        let res_b = handle_aklauncher_request_with_cache(&root, &user_cache, req_b);
+        assert_eq!(res_b.status(), StatusCode::OK);
+        assert_eq!(&res_b.body()[..], b"BUNDLED_PAGE");
+
+        // /cache/ must NOT let partial unmanifested user file shadow valid bundled asset
+        let req_c = Request::builder()
+            .uri("aklauncher://localhost/cache/dynchars/char_1037_amiya3_sale__13/page_0.png")
+            .body(Vec::new())
+            .unwrap();
+        let res_c = handle_aklauncher_request_with_cache(&root, &user_cache, req_c);
+        assert_eq!(res_c.status(), StatusCode::OK);
+        assert_eq!(&res_c.body()[..], b"BUNDLED_PAGE");
+
+        // Once user extraction completes with manifest.json, /cache/ serves ONLY user cache
+        // and does NOT mix in bundled files when a file is absent from user cache.
+        fs::write(user_dyn.join("manifest.json"), r#"{"schema_version":1}"#).unwrap();
+        let req_u = Request::builder()
+            .uri("aklauncher://localhost/cache/dynchars/char_1037_amiya3_sale__13/page_0.png")
+            .body(Vec::new())
+            .unwrap();
+        let res_u = handle_aklauncher_request_with_cache(&root, &user_cache, req_u);
+        assert_eq!(res_u.status(), StatusCode::OK);
+        assert_eq!(&res_u.body()[..], b"PARTIAL_USER_PAGE");
+
+        let req_u_missing = Request::builder()
+            .uri("aklauncher://localhost/cache/dynchars/char_1037_amiya3_sale__13/model.skel")
+            .body(Vec::new())
+            .unwrap();
+        let res_u_missing = handle_aklauncher_request_with_cache(&root, &user_cache, req_u_missing);
+        assert_eq!(res_u_missing.status(), StatusCode::NOT_FOUND);
+
         let _ = fs::remove_dir_all(&root);
     }
 }

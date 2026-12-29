@@ -40,11 +40,27 @@ interface SlotItem {
   slot_id?: string;
   id?: string;
   name?: string;
+  kind?: string;
   note?: string;
   preset?: string;
-  active?: boolean;
   char_count?: number;
   created_at?: number;
+  updated_at?: number;
+}
+
+function getSlotPresetBadge(slot: SlotItem): { label: string; tone: "amber" | "cyan" } | null {
+  const raw = String(slot.kind || slot.preset || "").trim().toLowerCase();
+  if (!raw || raw === "snapshot") return null;
+  if (raw === "preset_all_max" || raw === "all_max") {
+    return { label: "预设 · 全图鉴满练", tone: "amber" };
+  }
+  if (raw === "preset_starter_rlv2" || raw === "starter_rlv2") {
+    return { label: "预设 · 肉鸽开荒", tone: "cyan" };
+  }
+  if (raw.startsWith("preset_")) {
+    return { label: `预设 · ${raw.slice("preset_".length)}`, tone: "amber" };
+  }
+  return { label: raw, tone: "amber" };
 }
 
 interface IllustFileItem {
@@ -80,8 +96,11 @@ interface IllustStateResp {
     | Array<{ target_id?: string; id?: string; filename?: string; file?: string }>;
 }
 
-const clampOffset = (v: number) => Math.max(-300, Math.min(300, Math.round(v)));
-const clampScale = (v: number) => Number(Math.max(0.4, Math.min(2.2, v)).toFixed(2));
+const clampOffset = (v: number) =>
+  Math.round(Math.max(-500, Math.min(500, v)) * 10000) / 10000;
+const clampOffsetInt = (v: number) => Math.max(-500, Math.min(500, Math.round(v)));
+const clampScale = (v: number) =>
+  Math.round(Math.max(0.25, Math.min(3.0, v)) * 10000) / 10000;
 
 export default function SlotsIllustsView() {
   const {
@@ -281,8 +300,8 @@ export default function SlotsIllustsView() {
     if (!origin) return;
     const dx = e.clientX - origin.startX;
     const dy = e.clientY - origin.startY;
-    setCalibOffsetX(clampOffset(origin.origOffsetX + dx));
-    setCalibOffsetY(clampOffset(origin.origOffsetY + dy));
+    setCalibOffsetX(clampOffsetInt(origin.origOffsetX + dx));
+    setCalibOffsetY(clampOffsetInt(origin.origOffsetY + dy));
   };
 
   const finishStageDrag = () => {
@@ -595,6 +614,7 @@ export default function SlotsIllustsView() {
             <div className="space-y-2">
               {slots.map((s) => {
                 const sid = s.slot_id || s.id || "";
+                const presetBadge = getSlotPresetBadge(s);
                 return (
                   <div
                     key={sid}
@@ -602,7 +622,11 @@ export default function SlotsIllustsView() {
                   >
                     <span
                       className={`absolute left-0 top-0 bottom-0 w-[3px] ${
-                        s.active ? "bg-[var(--accent-emerald)]" : "bg-[var(--border-strong)]"
+                        presetBadge
+                          ? presetBadge.tone === "cyan"
+                            ? "bg-[var(--accent-cyan)]"
+                            : "bg-[var(--accent-amber)]"
+                          : "bg-[var(--border-strong)]"
                       }`}
                     />
                     <div className="min-w-0 flex-1 space-y-0.5">
@@ -610,8 +634,7 @@ export default function SlotsIllustsView() {
                         <span className="text-[13px] font-semibold text-[var(--text-primary)]">
                           {s.name || sid}
                         </span>
-                        {s.active && <Badge tone="emerald">ACTIVE</Badge>}
-                        {s.preset && <Badge tone="amber">{s.preset}</Badge>}
+                        {presetBadge && <Badge tone={presetBadge.tone}>{presetBadge.label}</Badge>}
                         <span className="ak-mono text-[10.5px] text-[var(--text-dim)]">{sid}</span>
                       </div>
                       <div className="flex items-center gap-3 flex-wrap text-[11px] text-[var(--text-muted)]">
@@ -1013,9 +1036,9 @@ export default function SlotsIllustsView() {
                       type="number"
                       compact
                       mono
-                      min={-300}
-                      max={300}
-                      step={1}
+                      min={-500}
+                      max={500}
+                      step="any"
                       value={calibOffsetX}
                       onChange={(e) => setCalibOffsetX(clampOffset(safeNum(e.target.value, 0)))}
                       className="!w-[78px] !h-[24px] text-right !text-[11.5px]"
@@ -1023,11 +1046,11 @@ export default function SlotsIllustsView() {
                   </div>
                   <RangeSlider
                     value={calibOffsetX}
-                    min={-300}
-                    max={300}
+                    min={-500}
+                    max={500}
                     step={1}
-                    presets={[-120, -60, 0, 60, 120]}
-                    onChange={(v) => setCalibOffsetX(clampOffset(v))}
+                    presets={[-250, -100, 0, 100, 250]}
+                    onChange={(v) => setCalibOffsetX(clampOffsetInt(v))}
                   />
                 </div>
 
@@ -1041,9 +1064,9 @@ export default function SlotsIllustsView() {
                       type="number"
                       compact
                       mono
-                      min={-300}
-                      max={300}
-                      step={1}
+                      min={-500}
+                      max={500}
+                      step="any"
                       value={calibOffsetY}
                       onChange={(e) => setCalibOffsetY(clampOffset(safeNum(e.target.value, 0)))}
                       className="!w-[78px] !h-[24px] text-right !text-[11.5px]"
@@ -1051,11 +1074,11 @@ export default function SlotsIllustsView() {
                   </div>
                   <RangeSlider
                     value={calibOffsetY}
-                    min={-300}
-                    max={300}
+                    min={-500}
+                    max={500}
                     step={1}
-                    presets={[-100, -40, 0, 40, 100]}
-                    onChange={(v) => setCalibOffsetY(clampOffset(v))}
+                    presets={[-250, -100, 0, 100, 250]}
+                    onChange={(v) => setCalibOffsetY(clampOffsetInt(v))}
                   />
                 </div>
 
@@ -1069,9 +1092,9 @@ export default function SlotsIllustsView() {
                       type="number"
                       compact
                       mono
-                      min={0.4}
-                      max={2.2}
-                      step={0.05}
+                      min={0.25}
+                      max={3.0}
+                      step="any"
                       value={calibScale}
                       onChange={(e) => setCalibScale(clampScale(safeNum(e.target.value, 1)))}
                       className="!w-[78px] !h-[24px] text-right !text-[11.5px]"
@@ -1079,11 +1102,11 @@ export default function SlotsIllustsView() {
                   </div>
                   <RangeSlider
                     value={calibScale}
-                    min={0.4}
-                    max={2.2}
+                    min={0.25}
+                    max={3.0}
                     step={0.05}
                     unit="×"
-                    presets={[0.75, 1, 1.25, 1.5]}
+                    presets={[0.5, 1, 1.5, 2, 3]}
                     onChange={(v) => setCalibScale(clampScale(v))}
                   />
                 </div>

@@ -96,14 +96,21 @@
   padding: 0;
 }
 
-html, body {
+html {
+  width: 100%;
+  height: 100%;
+  background: transparent;
+  overflow: hidden;
+}
+
+body {
   width: 100%;
   height: 100%;
   font-family: "Microsoft YaHei UI", "Segoe UI", -apple-system, BlinkMacSystemFont, sans-serif;
   font-size: 13px;
   line-height: 1.45;
   color: var(--text);
-  background: var(--bg);
+  background: transparent;
   -webkit-font-smoothing: antialiased;
   overflow: hidden;
 }
@@ -768,6 +775,18 @@ body[data-view="rail"] {
   padding: 8px 10px;
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.52);
   backdrop-filter: blur(12px);
+}
+.hud-card.is-offline {
+  border-color: rgba(239, 68, 68, 0.45);
+}
+.offline-banner {
+  font-size: 11px;
+  color: var(--warn);
+  background: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(245, 158, 11, 0.28);
+  border-radius: var(--radius-sm);
+  padding: 5px 8px;
+  margin-bottom: 6px;
 }
 .hud-header {
   display: flex;

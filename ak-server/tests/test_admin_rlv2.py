@@ -29,7 +29,7 @@ def test_player_id():
     sav_dir = Path(MULTI_USER_SAV_DIRPATH) / pid
     if sav_dir.exists():
         shutil.rmtree(sav_dir, ignore_errors=True)
-    snap_dir = snap_mod.SNAPSHOTS_ROOT / pid
+    snap_dir = snap_mod._player_snap_dir(pid)
     if snap_dir.exists():
         shutil.rmtree(snap_dir, ignore_errors=True)
 

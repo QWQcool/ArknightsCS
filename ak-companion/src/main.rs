@@ -6,6 +6,8 @@ mod protocol;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -14,7 +16,9 @@ use tao::event::{Event, StartCause, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy, EventLoopWindowTarget};
 use tao::platform::windows::{IconExtWindows, WindowBuilderExtWindows, WindowExtWindows};
 use tao::window::{Icon, Window, WindowBuilder};
-use wry::{DragDropEvent, WebContext, WebView, WebViewBuilder};
+use wry::{
+    DragDropEvent, NewWindowResponse, PageLoadEvent, WebContext, WebView, WebViewBuilder,
+};
 
 use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT};
 use windows_sys::Win32::Graphics::Dwm::{
@@ -34,14 +38,27 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use launcher::{
-    discover_bridge_url, dispatch_launcher_ipc, find_arknights_pids, local_app_data_dir,
-    read_configured_ports, shell_open_target, CompanionSnapshot, LauncherContext, LauncherEffect,
+    discover_bridge_status, dispatch_launcher_ipc, find_arknights_pids,
+    is_allowed_companion_external_url, is_trusted_companion_uri, is_trusted_launcher_uri,
+    local_app_data_dir, normalize_loopback_origin, resolve_active_ports, shell_open_target,
+    CompanionSnapshot, LauncherContext, LauncherEffect,
 };
+use protocol::ProtocolWorkerPool;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CompanionPaneKind {
+    Console,
+    Rail,
+    Hud,
+}
 
 #[derive(Debug, Clone)]
 enum UserEvent {
-    CompanionIpc(String),
-    LauncherIpc(String),
+    CompanionIpc { uri: String, body: String },
+    LauncherIpc { uri: String, body: String },
+    InternalCompanionAction(Value),
+    BridgePolled { url: String, ready: bool },
+    CompanionPageLoaded { pane: CompanionPaneKind, url: String },
     LauncherEffect(LauncherEffect),
     FileDropped(Vec<PathBuf>),
     DragHover(bool),
@@ -57,6 +74,7 @@ struct ManagedPane {
     window: Window,
     webview: WebView,
     visible: bool,
+    needs_reload: bool,
 }
 
 struct EnumCtx {
@@ -151,15 +169,49 @@ fn primary_monitor_work_area() -> RECT {
     }
 }
 
+const LAUNCHER_BASE_W: f64 = 1120.0;
+const LAUNCHER_BASE_H: f64 = 640.0;
+
+/// Compute DPI-aware launcher logical size and WebView zoom so the frameless
+/// 1120x640 layout fits cleanly within smaller or high-DPI monitor work areas.
+fn compute_launcher_geometry(work_w_px: i32, work_h_px: i32, scale_factor: f64) -> (f64, f64, f64) {
+    let sf = if scale_factor.is_finite() && scale_factor > 0.25 {
+        scale_factor
+    } else {
+        1.0
+    };
+    let max_logical_w = (work_w_px.max(320) as f64 / sf).floor();
+    let max_logical_h = (work_h_px.max(240) as f64 / sf).floor();
+    if LAUNCHER_BASE_W <= max_logical_w && LAUNCHER_BASE_H <= max_logical_h {
+        return (LAUNCHER_BASE_W, LAUNCHER_BASE_H, 1.0);
+    }
+    let fit_w = (max_logical_w - 16.0)
+        .max(max_logical_w * 0.96)
+        .min(max_logical_w)
+        .max(320.0);
+    let fit_h = (max_logical_h - 16.0)
+        .max(max_logical_h * 0.96)
+        .min(max_logical_h)
+        .max(240.0);
+    let zoom = (fit_w / LAUNCHER_BASE_W)
+        .min(fit_h / LAUNCHER_BASE_H)
+        .clamp(0.4, 1.0);
+    let logical_w = (LAUNCHER_BASE_W * zoom).floor().max(320.0).min(max_logical_w);
+    let logical_h = (LAUNCHER_BASE_H * zoom).floor().max(240.0).min(max_logical_h);
+    (logical_w, logical_h, zoom)
+}
+
 fn center_window_on_primary_work_area(window: &Window) {
     let work = primary_monitor_work_area();
     let outer = window.outer_size();
     let work_w = (work.right - work.left).max(1);
     let work_h = (work.bottom - work.top).max(1);
-    let win_w = outer.width as i32;
-    let win_h = outer.height as i32;
-    let x = work.left + ((work_w - win_w) / 2).max(0);
-    let y = work.top + ((work_h - win_h) / 2).max(0);
+    let win_w = (outer.width as i32).min(work_w);
+    let win_h = (outer.height as i32).min(work_h);
+    let max_x = (work.right - win_w).max(work.left);
+    let max_y = (work.bottom - win_h).max(work.top);
+    let x = (work.left + (work_w - win_w) / 2).clamp(work.left, max_x);
+    let y = (work.top + (work_h - win_h) / 2).clamp(work.top, max_y);
     window.set_outer_position(PhysicalPosition::new(x, y));
 }
 
@@ -208,28 +260,35 @@ fn apply_win11_rounded_corners(window: &Window) {
     }
 }
 
-fn dock_rail_to_game(rail: &Window, side: RailSide) -> bool {
-    let Some((_game_hwnd, grc, work)) = find_arknights_window_rect() else {
-        return false;
-    };
-    let rail_w: i32 = 344;
+fn compute_rail_dock_rect(
+    grc: (i32, i32, i32, i32),
+    work: (i32, i32, i32, i32),
+    side: RailSide,
+) -> (i32, i32, i32, i32) {
+    let (g_left, g_top, g_right, g_bottom) = grc;
+    let (w_left, w_top, w_right, w_bottom) = work;
+    let work_w = (w_right - w_left).max(1);
+    let work_h = (w_bottom - w_top).max(1);
+    let rail_w = 344.min(work_w);
     let gap: i32 = 6;
-    let rail_h = (grc.bottom - grc.top).clamp(420, work.bottom - work.top);
-    let y = grc.top.clamp(work.top, (work.bottom - rail_h).max(work.top));
+    let min_h = 420.min(work_h);
+    let rail_h = (g_bottom - g_top).clamp(min_h, work_h);
+    let max_y = (w_bottom - rail_h).max(w_top);
+    let y = g_top.clamp(w_top, max_y);
 
-    let right_x = grc.right + gap;
-    let left_x = grc.left - gap - rail_w;
-    let can_right = right_x + rail_w <= work.right;
-    let can_left = left_x >= work.left;
+    let right_x = g_right.saturating_add(gap);
+    let left_x = g_left.saturating_sub(gap).saturating_sub(rail_w);
+    let can_right = right_x.saturating_add(rail_w) <= w_right;
+    let can_left = left_x >= w_left;
 
-    let x = match side {
+    let raw_x = match side {
         RailSide::Right => {
             if can_right {
                 right_x
             } else if can_left {
                 left_x
             } else {
-                work.right - rail_w
+                w_right - rail_w
             }
         }
         RailSide::Left => {
@@ -238,10 +297,24 @@ fn dock_rail_to_game(rail: &Window, side: RailSide) -> bool {
             } else if can_right {
                 right_x
             } else {
-                work.left
+                w_left
             }
         }
     };
+    let max_x = (w_right - rail_w).max(w_left);
+    let x = raw_x.clamp(w_left, max_x);
+    (x, y, rail_w, rail_h)
+}
+
+fn dock_rail_to_game(rail: &Window, side: RailSide) -> bool {
+    let Some((_game_hwnd, grc, work)) = find_arknights_window_rect() else {
+        return false;
+    };
+    let (x, y, rail_w, rail_h) = compute_rail_dock_rect(
+        (grc.left, grc.top, grc.right, grc.bottom),
+        (work.left, work.top, work.right, work.bottom),
+        side,
+    );
 
     unsafe {
         let hwnd = rail.hwnd() as HWND;
@@ -261,16 +334,41 @@ fn dock_rail_to_game(rail: &Window, side: RailSide) -> bool {
 fn make_companion_webview(
     window: &Window,
     web_ctx: &mut WebContext,
+    pane_kind: CompanionPaneKind,
     url: &str,
+    active_bridge_origin: Arc<RwLock<String>>,
     transparent: bool,
     proxy: EventLoopProxy<UserEvent>,
 ) -> WebView {
+    let nav_origin = Arc::clone(&active_bridge_origin);
+    let ipc_proxy = proxy.clone();
+    let load_proxy = proxy;
+
     let mut builder = WebViewBuilder::new_with_web_context(web_ctx)
         .with_url(url)
         .with_transparent(transparent)
         .with_devtools(cfg!(debug_assertions))
+        .with_navigation_handler(move |nav_url| {
+            let allowed_base = nav_origin
+                .read()
+                .map(|g| g.clone())
+                .unwrap_or_else(|_| "http://127.0.0.1:18445".to_string());
+            is_trusted_companion_uri(&nav_url, &allowed_base)
+        })
+        .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
+        .with_on_page_load_handler(move |event, loaded_url| {
+            if matches!(event, PageLoadEvent::Finished) {
+                let _ = load_proxy.send_event(UserEvent::CompanionPageLoaded {
+                    pane: pane_kind,
+                    url: loaded_url,
+                });
+            }
+        })
         .with_ipc_handler(move |req| {
-            let _ = proxy.send_event(UserEvent::CompanionIpc(req.body().to_string()));
+            let _ = ipc_proxy.send_event(UserEvent::CompanionIpc {
+                uri: req.uri().to_string(),
+                body: req.body().to_string(),
+            });
         });
     if transparent {
         builder = builder.with_background_color((0, 0, 0, 0));
@@ -284,6 +382,7 @@ fn create_launcher(
     elwt: &EventLoopWindowTarget<UserEvent>,
     web_ctx: &mut WebContext,
     repo_root: &Path,
+    proto_pool: ProtocolWorkerPool,
     proxy: EventLoopProxy<UserEvent>,
 ) -> ManagedPane {
     let window = WindowBuilder::new()
@@ -292,11 +391,21 @@ fn create_launcher(
         .with_taskbar_icon(load_taskbar_icon())
         .with_decorations(false)
         .with_transparent(false)
-        .with_inner_size(LogicalSize::new(1120.0, 640.0))
+        .with_inner_size(LogicalSize::new(LAUNCHER_BASE_W, LAUNCHER_BASE_H))
         .with_resizable(false)
         .with_visible(false)
         .build(elwt)
         .expect("Failed to create frameless launcher window");
+
+    let work = primary_monitor_work_area();
+    let work_w = (work.right - work.left).max(1);
+    let work_h = (work.bottom - work.top).max(1);
+    let scale_factor = window.scale_factor();
+    let (logical_w, logical_h, content_zoom) =
+        compute_launcher_geometry(work_w, work_h, scale_factor);
+    if content_zoom < 1.0 {
+        window.set_inner_size(LogicalSize::new(logical_w, logical_h));
+    }
 
     apply_win11_rounded_corners(&window);
     center_window_on_primary_work_area(&window);
@@ -309,12 +418,17 @@ fn create_launcher(
         .with_transparent(false)
         .with_background_color((15, 23, 42, 255))
         .with_devtools(cfg!(debug_assertions))
-        .with_custom_protocol("aklauncher".to_string(), move |_id, req| {
-            protocol::handle_aklauncher_request(&proto_root, req)
+        .with_asynchronous_custom_protocol("aklauncher".to_string(), move |_id, req, responder| {
+            proto_pool.dispatch(proto_root.clone(), req, responder);
         })
+        .with_navigation_handler(|nav_url| is_trusted_launcher_uri(&nav_url))
+        .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
         .with_url("http://aklauncher.localhost/index.html")
         .with_ipc_handler(move |req| {
-            let _ = ipc_proxy.send_event(UserEvent::LauncherIpc(req.body().to_string()));
+            let _ = ipc_proxy.send_event(UserEvent::LauncherIpc {
+                uri: req.uri().to_string(),
+                body: req.body().to_string(),
+            });
         })
         .with_drag_drop_handler(move |event| match event {
             DragDropEvent::Enter { .. } => {
@@ -337,12 +451,17 @@ fn create_launcher(
         .build(&window)
         .expect("Failed to create launcher WebView2 instance");
 
+    if content_zoom < 1.0 {
+        let _ = webview.zoom(content_zoom);
+    }
+
     window.set_visible(true);
 
     ManagedPane {
         window,
         webview,
         visible: true,
+        needs_reload: false,
     }
 }
 
@@ -350,6 +469,8 @@ fn create_console(
     elwt: &EventLoopWindowTarget<UserEvent>,
     web_ctx: &mut WebContext,
     base_url: &str,
+    active_bridge_origin: Arc<RwLock<String>>,
+    bridge_ready: bool,
     proxy: EventLoopProxy<UserEvent>,
     visible: bool,
 ) -> ManagedPane {
@@ -363,11 +484,20 @@ fn create_console(
         .build(elwt)
         .expect("Failed to create console window");
     let url = format!("{base_url}/?view=console");
-    let webview = make_companion_webview(&window, web_ctx, &url, false, proxy);
+    let webview = make_companion_webview(
+        &window,
+        web_ctx,
+        CompanionPaneKind::Console,
+        &url,
+        active_bridge_origin,
+        false,
+        proxy,
+    );
     ManagedPane {
         window,
         webview,
         visible,
+        needs_reload: !bridge_ready,
     }
 }
 
@@ -375,27 +505,43 @@ fn create_rail(
     elwt: &EventLoopWindowTarget<UserEvent>,
     web_ctx: &mut WebContext,
     base_url: &str,
+    active_bridge_origin: Arc<RwLock<String>>,
+    bridge_ready: bool,
     proxy: EventLoopProxy<UserEvent>,
     side: RailSide,
 ) -> ManagedPane {
+    let work = primary_monitor_work_area();
+    let work_w = (work.right - work.left).max(1);
+    let work_h = (work.bottom - work.top).max(1);
+    let init_w = 344u32.min(work_w as u32);
+    let init_h = 720u32.min(work_h as u32);
     let window = WindowBuilder::new()
         .with_title("ArknightsCS 侧栏")
         .with_window_icon(load_window_icon())
         .with_decorations(false)
         .with_always_on_top(true)
-        .with_inner_size(PhysicalSize::new(344u32, 720u32))
-        .with_position(PhysicalPosition::new(40i32, 80i32))
+        .with_inner_size(PhysicalSize::new(init_w, init_h))
+        .with_position(PhysicalPosition::new(work.left + 40.min(work_w / 4), work.top + 40.min(work_h / 4)))
         .with_visible(true)
         .build(elwt)
         .expect("Failed to create SideRail window");
     apply_ex_style(&window, (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) as isize);
     let _ = dock_rail_to_game(&window, side);
     let url = format!("{base_url}/?view=rail");
-    let webview = make_companion_webview(&window, web_ctx, &url, false, proxy);
+    let webview = make_companion_webview(
+        &window,
+        web_ctx,
+        CompanionPaneKind::Rail,
+        &url,
+        active_bridge_origin,
+        false,
+        proxy,
+    );
     ManagedPane {
         window,
         webview,
         visible: true,
+        needs_reload: !bridge_ready,
     }
 }
 
@@ -403,6 +549,9 @@ fn create_hud(
     elwt: &EventLoopWindowTarget<UserEvent>,
     web_ctx: &mut WebContext,
     base_url: &str,
+    active_bridge_origin: Arc<RwLock<String>>,
+    bridge_ready: bool,
+    hud_locked: bool,
     proxy: EventLoopProxy<UserEvent>,
 ) -> ManagedPane {
     let window = WindowBuilder::new()
@@ -417,12 +566,22 @@ fn create_hud(
         .build(elwt)
         .expect("Failed to create transparent HUD window");
     apply_ex_style(&window, WS_EX_TOOLWINDOW as isize);
+    let _ = window.set_ignore_cursor_events(hud_locked);
     let url = format!("{base_url}/?view=hud");
-    let webview = make_companion_webview(&window, web_ctx, &url, true, proxy);
+    let webview = make_companion_webview(
+        &window,
+        web_ctx,
+        CompanionPaneKind::Hud,
+        &url,
+        active_bridge_origin,
+        true,
+        proxy,
+    );
     ManagedPane {
         window,
         webview,
         visible: true,
+        needs_reload: !bridge_ready,
     }
 }
 
@@ -510,6 +669,221 @@ fn is_supported_drop_media(path: &Path) -> bool {
     )
 }
 
+fn is_companion_allowlisted_action(kind: &str) -> bool {
+    matches!(
+        kind,
+        "toggle_rail"
+            | "toggle_hud"
+            | "toggle_hud_lock"
+            | "set_hud_lock"
+            | "drag_hud"
+            | "start_drag"
+            | "set_rail_side"
+            | "snap_rail"
+            | "show_console"
+            | "open_console"
+            | "show_launcher"
+            | "open_launcher"
+            | "set_theme"
+            | "set_hud_opacity"
+            | "open_external_url"
+    )
+}
+
+fn is_safe_theme_name(theme: &str) -> bool {
+    !theme.is_empty()
+        && theme.len() <= 40
+        && theme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_companion_window_action(
+    v: &Value,
+    req_id: Option<&str>,
+    elwt: &EventLoopWindowTarget<UserEvent>,
+    web_ctx: &mut WebContext,
+    repo_root: &Path,
+    proto_pool: &ProtocolWorkerPool,
+    launcher_ctx: &LauncherContext,
+    base_url: &str,
+    active_bridge_origin: &Arc<RwLock<String>>,
+    bridge_ready: bool,
+    proxy: &EventLoopProxy<UserEvent>,
+    launcher_pane: &mut Option<ManagedPane>,
+    console_pane: &mut Option<ManagedPane>,
+    rail_pane: &mut Option<ManagedPane>,
+    hud_pane: &mut Option<ManagedPane>,
+    rail_side: &mut RailSide,
+    hud_locked: &mut bool,
+) -> bool {
+    let kind = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
+    if !is_companion_allowlisted_action(kind) {
+        return false;
+    }
+
+    match kind {
+        "show_launcher" | "open_launcher" => {
+            if let Some(l) = launcher_pane.as_mut() {
+                l.visible = true;
+                l.window.set_visible(true);
+                l.window.set_minimized(false);
+                l.window.set_focus();
+            } else {
+                *launcher_pane = Some(create_launcher(
+                    elwt,
+                    web_ctx,
+                    repo_root,
+                    proto_pool.clone(),
+                    proxy.clone(),
+                ));
+            }
+        }
+        "toggle_rail" => {
+            if let Some(rail) = rail_pane.as_mut() {
+                rail.visible = !rail.visible;
+                rail.window.set_visible(rail.visible);
+                if rail.visible {
+                    let _ = dock_rail_to_game(&rail.window, *rail_side);
+                    if rail.needs_reload && bridge_ready {
+                        let _ = rail.webview.load_url(&format!("{base_url}/?view=rail"));
+                        rail.needs_reload = false;
+                    }
+                }
+            } else {
+                *rail_pane = Some(create_rail(
+                    elwt,
+                    web_ctx,
+                    base_url,
+                    Arc::clone(active_bridge_origin),
+                    bridge_ready,
+                    proxy.clone(),
+                    *rail_side,
+                ));
+            }
+            let snap = make_companion_snapshot(console_pane, rail_pane, hud_pane, *hud_locked);
+            push_companion_state_to_launcher(launcher_pane.as_ref(), snap, req_id);
+        }
+        "toggle_hud" => {
+            if let Some(hud) = hud_pane.as_mut() {
+                hud.visible = !hud.visible;
+                hud.window.set_visible(hud.visible);
+                if hud.visible {
+                    let _ = hud.window.set_ignore_cursor_events(*hud_locked);
+                    if hud.needs_reload && bridge_ready {
+                        let _ = hud.webview.load_url(&format!("{base_url}/?view=hud"));
+                        hud.needs_reload = false;
+                    }
+                    let msg = json!({ "type": "hud_lock_state", "locked": *hud_locked });
+                    broadcast_companion_js(&[Some(hud)], &msg);
+                }
+            } else {
+                *hud_pane = Some(create_hud(
+                    elwt,
+                    web_ctx,
+                    base_url,
+                    Arc::clone(active_bridge_origin),
+                    bridge_ready,
+                    *hud_locked,
+                    proxy.clone(),
+                ));
+            }
+            let snap = make_companion_snapshot(console_pane, rail_pane, hud_pane, *hud_locked);
+            push_companion_state_to_launcher(launcher_pane.as_ref(), snap, req_id);
+        }
+        "show_console" | "open_console" => {
+            if let Some(console) = console_pane.as_mut() {
+                console.visible = true;
+                console.window.set_visible(true);
+                console.window.set_focus();
+                if console.needs_reload && bridge_ready {
+                    let _ = console
+                        .webview
+                        .load_url(&format!("{base_url}/?view=console"));
+                    console.needs_reload = false;
+                }
+            } else {
+                *console_pane = Some(create_console(
+                    elwt,
+                    web_ctx,
+                    base_url,
+                    Arc::clone(active_bridge_origin),
+                    bridge_ready,
+                    proxy.clone(),
+                    true,
+                ));
+            }
+            let snap = make_companion_snapshot(console_pane, rail_pane, hud_pane, *hud_locked);
+            push_companion_state_to_launcher(launcher_pane.as_ref(), snap, req_id);
+        }
+        "toggle_hud_lock" | "set_hud_lock" => {
+            *hud_locked = v
+                .get("locked")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(!*hud_locked);
+            if let Some(hud) = hud_pane.as_ref() {
+                let _ = hud.window.set_ignore_cursor_events(*hud_locked);
+            }
+            let msg = json!({ "type": "hud_lock_state", "locked": *hud_locked });
+            broadcast_companion_js(
+                &[console_pane.as_ref(), rail_pane.as_ref(), hud_pane.as_ref()],
+                &msg,
+            );
+            let snap = make_companion_snapshot(console_pane, rail_pane, hud_pane, *hud_locked);
+            push_companion_state_to_launcher(launcher_pane.as_ref(), snap, req_id);
+        }
+        "drag_hud" | "start_drag" => {
+            if !*hud_locked {
+                if let Some(hud) = hud_pane.as_ref() {
+                    let _ = hud.window.drag_window();
+                }
+            }
+        }
+        "set_rail_side" | "snap_rail" => {
+            let s = v.get("side").and_then(|x| x.as_str()).unwrap_or("right");
+            *rail_side = if s.eq_ignore_ascii_case("left") {
+                RailSide::Left
+            } else {
+                RailSide::Right
+            };
+            if let Some(rail) = rail_pane.as_ref() {
+                if rail.visible {
+                    let _ = dock_rail_to_game(&rail.window, *rail_side);
+                }
+            }
+        }
+        "set_theme" => {
+            if let Some(theme) = v.get("theme").and_then(|x| x.as_str()) {
+                if is_safe_theme_name(theme) {
+                    let msg = json!({ "type": "theme_sync", "theme": theme });
+                    broadcast_companion_js(
+                        &[console_pane.as_ref(), rail_pane.as_ref(), hud_pane.as_ref()],
+                        &msg,
+                    );
+                }
+            }
+        }
+        "set_hud_opacity" => {
+            if let Some(op) = v.get("opacity").and_then(|x| x.as_u64()) {
+                let clamped = op.clamp(20, 100);
+                let msg = json!({ "type": "hud_opacity", "opacity": clamped });
+                broadcast_companion_js(&[hud_pane.as_ref()], &msg);
+            }
+        }
+        "open_external_url" => {
+            if let Some(url) = v.get("url").and_then(|x| x.as_str()) {
+                let (server_port, admin_port) = resolve_active_ports(launcher_ctx);
+                if is_allowed_companion_external_url(url, server_port, admin_port) {
+                    let _ = shell_open_target(url);
+                }
+            }
+        }
+        _ => {}
+    }
+    true
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     let mut cli_url: Option<String> = None;
@@ -519,7 +893,7 @@ fn main() {
     while i < args.len() {
         match args[i].as_str() {
             "--url" if i + 1 < args.len() => {
-                cli_url = Some(args[i + 1].clone());
+                cli_url = normalize_loopback_origin(&args[i + 1]);
                 i += 2;
             }
             "--mode" if i + 1 < args.len() => {
@@ -532,14 +906,35 @@ fn main() {
 
     let repo_root = protocol::resolve_repo_root();
     let launcher_ctx = LauncherContext::new(repo_root.clone(), cli_url.clone());
+    let proto_pool = ProtocolWorkerPool::new();
 
-    let mut base_url = discover_bridge_url(&cli_url);
+    let (mut base_url, mut bridge_ready) = discover_bridge_status(&cli_url);
+    let active_bridge_origin = Arc::new(RwLock::new(base_url.clone()));
+
     let data_dir = local_app_data_dir().join("webview2_data");
     let _ = fs::create_dir_all(&data_dir);
     let mut web_ctx = WebContext::new(Some(data_dir));
 
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
+
+    // Background bridge readiness & port rediscovery poller (never blocks the UI event loop).
+    {
+        let poll_cli = cli_url.clone();
+        let poll_proxy = proxy.clone();
+        let _ = thread::Builder::new()
+            .name("ak-bridge-poller".to_string())
+            .spawn(move || loop {
+                thread::sleep(Duration::from_millis(1500));
+                let (url, ready) = discover_bridge_status(&poll_cli);
+                if poll_proxy
+                    .send_event(UserEvent::BridgePolled { url, ready })
+                    .is_err()
+                {
+                    break;
+                }
+            });
+    }
 
     let mut rail_side = RailSide::Right;
     let mut hud_locked = false;
@@ -549,6 +944,7 @@ fn main() {
             &event_loop,
             &mut web_ctx,
             &repo_root,
+            proto_pool.clone(),
             proxy.clone(),
         ))
     } else {
@@ -560,6 +956,8 @@ fn main() {
             &event_loop,
             &mut web_ctx,
             &base_url,
+            Arc::clone(&active_bridge_origin),
+            bridge_ready,
             proxy.clone(),
             true,
         ))
@@ -572,6 +970,8 @@ fn main() {
             &event_loop,
             &mut web_ctx,
             &base_url,
+            Arc::clone(&active_bridge_origin),
+            bridge_ready,
             proxy.clone(),
             rail_side,
         ))
@@ -584,6 +984,9 @@ fn main() {
             &event_loop,
             &mut web_ctx,
             &base_url,
+            Arc::clone(&active_bridge_origin),
+            bridge_ready,
+            hud_locked,
             proxy.clone(),
         ))
     } else {
@@ -596,12 +999,12 @@ fn main() {
             &event_loop,
             &mut web_ctx,
             &repo_root,
+            proto_pool.clone(),
             proxy.clone(),
         ));
     }
 
     let mut last_dock_check = Instant::now();
-    let mut last_bridge_check = Instant::now();
     let mut prev_hk_lock = false;
     let mut prev_hk_hud = false;
     let mut prev_hk_rail = false;
@@ -636,14 +1039,14 @@ fn main() {
                     }
                 }
                 if hk_hud && !prev_hk_hud {
-                    let _ = proxy.send_event(UserEvent::CompanionIpc(
-                        r#"{"type":"toggle_hud"}"#.into(),
-                    ));
+                    let _ = proxy.send_event(UserEvent::InternalCompanionAction(json!({
+                        "type": "toggle_hud"
+                    })));
                 }
                 if hk_rail && !prev_hk_rail {
-                    let _ = proxy.send_event(UserEvent::CompanionIpc(
-                        r#"{"type":"toggle_rail"}"#.into(),
-                    ));
+                    let _ = proxy.send_event(UserEvent::InternalCompanionAction(json!({
+                        "type": "toggle_rail"
+                    })));
                 }
                 prev_hk_lock = hk_lock;
                 prev_hk_hud = hk_hud;
@@ -658,24 +1061,57 @@ fn main() {
                         }
                     }
                 }
+            }
+            Event::UserEvent(UserEvent::BridgePolled {
+                url: next_url,
+                ready: next_ready,
+            }) => {
+                let url_changed = next_url != base_url;
+                let became_ready = next_ready && !bridge_ready;
+                if url_changed {
+                    base_url = next_url;
+                    if let Ok(mut guard) = active_bridge_origin.write() {
+                        *guard = base_url.clone();
+                    }
+                }
+                bridge_ready = next_ready;
 
-                // Auto-rediscover bridge port if Arknights restarted on a new port
-                if last_bridge_check.elapsed() >= Duration::from_secs(2) {
-                    last_bridge_check = Instant::now();
-                    let next_url = discover_bridge_url(&cli_url);
-                    if next_url != base_url {
-                        base_url = next_url;
-                        if let Some(console) = console_pane.as_ref() {
-                            let _ = console
-                                .webview
-                                .load_url(&format!("{base_url}/?view=console"));
+                if let Some(console) = console_pane.as_mut() {
+                    if url_changed || (next_ready && (became_ready || console.needs_reload)) {
+                        let _ = console
+                            .webview
+                            .load_url(&format!("{base_url}/?view=console"));
+                        console.needs_reload = !next_ready;
+                    }
+                }
+                if let Some(rail) = rail_pane.as_mut() {
+                    if url_changed || (next_ready && (became_ready || rail.needs_reload)) {
+                        let _ = rail.webview.load_url(&format!("{base_url}/?view=rail"));
+                        rail.needs_reload = !next_ready;
+                    }
+                }
+                if let Some(hud) = hud_pane.as_mut() {
+                    if url_changed || (next_ready && (became_ready || hud.needs_reload)) {
+                        let _ = hud.webview.load_url(&format!("{base_url}/?view=hud"));
+                        hud.needs_reload = !next_ready;
+                    }
+                }
+            }
+            Event::UserEvent(UserEvent::CompanionPageLoaded { pane, url }) => {
+                let trusted_loaded = bridge_ready && is_trusted_companion_uri(&url, &base_url);
+                let target_pane = match pane {
+                    CompanionPaneKind::Console => console_pane.as_mut(),
+                    CompanionPaneKind::Rail => rail_pane.as_mut(),
+                    CompanionPaneKind::Hud => hud_pane.as_mut(),
+                };
+                if let Some(p) = target_pane {
+                    p.needs_reload = !trusted_loaded;
+                    if trusted_loaded {
+                        if matches!(pane, CompanionPaneKind::Hud) {
+                            let _ = p.window.set_ignore_cursor_events(hud_locked);
                         }
-                        if let Some(rail) = rail_pane.as_ref() {
-                            let _ = rail.webview.load_url(&format!("{base_url}/?view=rail"));
-                        }
-                        if let Some(hud) = hud_pane.as_ref() {
-                            let _ = hud.webview.load_url(&format!("{base_url}/?view=hud"));
-                        }
+                        let msg = json!({ "type": "hud_lock_state", "locked": hud_locked });
+                        broadcast_companion_js(&[Some(&*p)], &msg);
                     }
                 }
             }
@@ -689,21 +1125,39 @@ fn main() {
                 );
             }
             Event::UserEvent(UserEvent::FileDropped(paths)) => {
-                if let Some(first) = paths.iter().find(|p| is_supported_drop_media(p)) {
-                    let path_str = first.to_string_lossy().to_string();
-                    let all_strs: Vec<String> = paths
-                        .iter()
-                        .filter(|p| is_supported_drop_media(p))
-                        .map(|p| p.to_string_lossy().to_string())
-                        .collect();
-                    push_launcher_js(
-                        launcher_pane.as_ref(),
-                        &json!({
-                            "type": "file_dropped",
-                            "path": path_str,
-                            "paths": all_strs,
-                        }),
-                    );
+                let supported: Vec<PathBuf> = paths
+                    .iter()
+                    .filter(|p| is_supported_drop_media(p))
+                    .cloned()
+                    .collect();
+                if !supported.is_empty() {
+                    if let Some((drop_token, canon_paths)) =
+                        launcher_ctx.mint_drop_token(&supported)
+                    {
+                        let first_str = canon_paths[0].to_string_lossy().to_string();
+                        let all_strs: Vec<String> = canon_paths
+                            .iter()
+                            .map(|p| p.to_string_lossy().to_string())
+                            .collect();
+                        push_launcher_js(
+                            launcher_pane.as_ref(),
+                            &json!({
+                                "type": "file_dropped",
+                                "drop_token": drop_token,
+                                "path": first_str,
+                                "paths": all_strs,
+                            }),
+                        );
+                    } else {
+                        push_launcher_js(
+                            launcher_pane.as_ref(),
+                            &json!({
+                                "type": "media_imported",
+                                "ok": false,
+                                "error": "拒绝导入符号链接、重解析点或无效媒体文件",
+                            }),
+                        );
+                    }
                 } else if let Some(first) = paths.first() {
                     push_launcher_js(
                         launcher_pane.as_ref(),
@@ -729,11 +1183,23 @@ fn main() {
                             if !h.visible {
                                 h.visible = true;
                                 h.window.set_visible(true);
+                                let _ = h.window.set_ignore_cursor_events(hud_locked);
+                                if h.needs_reload && bridge_ready {
+                                    let _ = h.webview.load_url(&format!("{base_url}/?view=hud"));
+                                    h.needs_reload = false;
+                                }
                                 changed = true;
                             }
                         } else {
-                            hud_pane =
-                                Some(create_hud(elwt, &mut web_ctx, &base_url, proxy.clone()));
+                            hud_pane = Some(create_hud(
+                                elwt,
+                                &mut web_ctx,
+                                &base_url,
+                                Arc::clone(&active_bridge_origin),
+                                bridge_ready,
+                                hud_locked,
+                                proxy.clone(),
+                            ));
                             changed = true;
                         }
                     }
@@ -743,6 +1209,10 @@ fn main() {
                                 r.visible = true;
                                 r.window.set_visible(true);
                                 let _ = dock_rail_to_game(&r.window, rail_side);
+                                if r.needs_reload && bridge_ready {
+                                    let _ = r.webview.load_url(&format!("{base_url}/?view=rail"));
+                                    r.needs_reload = false;
+                                }
                                 changed = true;
                             }
                         } else {
@@ -750,6 +1220,8 @@ fn main() {
                                 elwt,
                                 &mut web_ctx,
                                 &base_url,
+                                Arc::clone(&active_bridge_origin),
+                                bridge_ready,
                                 proxy.clone(),
                                 rail_side,
                             ));
@@ -757,8 +1229,10 @@ fn main() {
                         }
                     }
                     if web_gm {
-                        let (_, admin_port) = read_configured_ports(&repo_root);
-                        let _ = shell_open_target(&format!("http://127.0.0.1:{admin_port}"));
+                        let (_, admin_port) = resolve_active_ports(&launcher_ctx);
+                        if admin_port != 0 {
+                            let _ = shell_open_target(&format!("http://127.0.0.1:{admin_port}"));
+                        }
                     }
                     if changed {
                         let snap = make_companion_snapshot(
@@ -790,9 +1264,62 @@ fn main() {
                     }
                 }
             },
-            Event::UserEvent(UserEvent::CompanionIpc(raw))
-            | Event::UserEvent(UserEvent::LauncherIpc(raw)) => {
-                if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+            Event::UserEvent(UserEvent::InternalCompanionAction(v)) => {
+                let _ = apply_companion_window_action(
+                    &v,
+                    None,
+                    elwt,
+                    &mut web_ctx,
+                    &repo_root,
+                    &proto_pool,
+                    &launcher_ctx,
+                    &base_url,
+                    &active_bridge_origin,
+                    bridge_ready,
+                    &proxy,
+                    &mut launcher_pane,
+                    &mut console_pane,
+                    &mut rail_pane,
+                    &mut hud_pane,
+                    &mut rail_side,
+                    &mut hud_locked,
+                );
+            }
+            Event::UserEvent(UserEvent::CompanionIpc { uri, body }) => {
+                // Strictly validate sender origin against the active loopback bridge origin
+                // and restrict companion panes to the explicit window-management allowlist.
+                if !is_trusted_companion_uri(&uri, &base_url) {
+                    return;
+                }
+                if let Ok(v) = serde_json::from_str::<Value>(&body) {
+                    let req_id = v.get("reqId").and_then(|x| x.as_str());
+                    let _ = apply_companion_window_action(
+                        &v,
+                        req_id,
+                        elwt,
+                        &mut web_ctx,
+                        &repo_root,
+                        &proto_pool,
+                        &launcher_ctx,
+                        &base_url,
+                        &active_bridge_origin,
+                        bridge_ready,
+                        &proxy,
+                        &mut launcher_pane,
+                        &mut console_pane,
+                        &mut rail_pane,
+                        &mut hud_pane,
+                        &mut rail_side,
+                        &mut hud_locked,
+                    );
+                }
+            }
+            Event::UserEvent(UserEvent::LauncherIpc { uri, body }) => {
+                // Privileged launcher commands are accepted ONLY from the trusted custom-protocol document.
+                if !is_trusted_launcher_uri(&uri) {
+                    return;
+                }
+                if let Ok(v) = serde_json::from_str::<Value>(&body) {
                     let kind = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
                     let req_id = v.get("reqId").and_then(|x| x.as_str());
                     match kind {
@@ -822,151 +1349,42 @@ fn main() {
                                     l.window.set_visible(false);
                                 }
                             } else {
+                                launcher_ctx.shutdown_children();
                                 *control_flow = ControlFlow::Exit;
                             }
                         }
-                        "show_launcher" => {
-                            if let Some(l) = launcher_pane.as_mut() {
-                                l.visible = true;
-                                l.window.set_visible(true);
-                                l.window.set_minimized(false);
-                                l.window.set_focus();
-                            } else {
-                                launcher_pane = Some(create_launcher(
-                                    elwt,
-                                    &mut web_ctx,
-                                    &repo_root,
-                                    proxy.clone(),
-                                ));
-                            }
+
+                        // --- Shared Companion Panes ---
+                        k if is_companion_allowlisted_action(k) => {
+                            let _ = apply_companion_window_action(
+                                &v,
+                                req_id,
+                                elwt,
+                                &mut web_ctx,
+                                &repo_root,
+                                &proto_pool,
+                                &launcher_ctx,
+                                &base_url,
+                                &active_bridge_origin,
+                                bridge_ready,
+                                &proxy,
+                                &mut launcher_pane,
+                                &mut console_pane,
+                                &mut rail_pane,
+                                &mut hud_pane,
+                                &mut rail_side,
+                                &mut hud_locked,
+                            );
                         }
 
-                        // --- Shared Companion Panes (preserved 100% + synced to launcher) ---
-                        "toggle_rail" => {
-                            if let Some(rail) = rail_pane.as_mut() {
-                                rail.visible = !rail.visible;
-                                rail.window.set_visible(rail.visible);
-                                if rail.visible {
-                                    let _ = dock_rail_to_game(&rail.window, rail_side);
-                                }
-                            } else {
-                                rail_pane = Some(create_rail(
-                                    elwt,
-                                    &mut web_ctx,
-                                    &base_url,
-                                    proxy.clone(),
-                                    rail_side,
-                                ));
-                            }
-                            let snap = make_companion_snapshot(
-                                &console_pane,
-                                &rail_pane,
-                                &hud_pane,
-                                hud_locked,
-                            );
-                            push_companion_state_to_launcher(launcher_pane.as_ref(), snap, req_id);
-                        }
-                        "toggle_hud" => {
-                            if let Some(hud) = hud_pane.as_mut() {
-                                hud.visible = !hud.visible;
-                                hud.window.set_visible(hud.visible);
-                            } else {
-                                hud_pane =
-                                    Some(create_hud(elwt, &mut web_ctx, &base_url, proxy.clone()));
-                            }
-                            let snap = make_companion_snapshot(
-                                &console_pane,
-                                &rail_pane,
-                                &hud_pane,
-                                hud_locked,
-                            );
-                            push_companion_state_to_launcher(launcher_pane.as_ref(), snap, req_id);
-                        }
-                        "show_console" => {
-                            if let Some(console) = console_pane.as_mut() {
-                                console.visible = true;
-                                console.window.set_visible(true);
-                                console.window.set_focus();
-                            } else {
-                                console_pane = Some(create_console(
-                                    elwt,
-                                    &mut web_ctx,
-                                    &base_url,
-                                    proxy.clone(),
-                                    true,
-                                ));
-                            }
-                            let snap = make_companion_snapshot(
-                                &console_pane,
-                                &rail_pane,
-                                &hud_pane,
-                                hud_locked,
-                            );
-                            push_companion_state_to_launcher(launcher_pane.as_ref(), snap, req_id);
-                        }
-                        "toggle_hud_lock" => {
-                            hud_locked = v
-                                .get("locked")
-                                .and_then(|x| x.as_bool())
-                                .unwrap_or(!hud_locked);
-                            if let Some(hud) = hud_pane.as_ref() {
-                                let _ = hud.window.set_ignore_cursor_events(hud_locked);
-                            }
-                            let msg = json!({ "type": "hud_lock_state", "locked": hud_locked });
-                            broadcast_companion_js(
-                                &[console_pane.as_ref(), rail_pane.as_ref(), hud_pane.as_ref()],
-                                &msg,
-                            );
-                            let snap = make_companion_snapshot(
-                                &console_pane,
-                                &rail_pane,
-                                &hud_pane,
-                                hud_locked,
-                            );
-                            push_companion_state_to_launcher(launcher_pane.as_ref(), snap, req_id);
-                        }
-                        "drag_hud" => {
-                            if !hud_locked {
-                                if let Some(hud) = hud_pane.as_ref() {
-                                    let _ = hud.window.drag_window();
-                                }
-                            }
-                        }
-                        "set_rail_side" => {
-                            let s = v.get("side").and_then(|x| x.as_str()).unwrap_or("right");
-                            rail_side = if s == "left" {
-                                RailSide::Left
-                            } else {
-                                RailSide::Right
-                            };
-                            if let Some(rail) = rail_pane.as_ref() {
-                                if rail.visible {
-                                    let _ = dock_rail_to_game(&rail.window, rail_side);
-                                }
-                            }
-                        }
-                        "set_theme" => {
-                            if let Some(theme) = v.get("theme").and_then(|x| x.as_str()) {
-                                let msg = json!({ "type": "theme_sync", "theme": theme });
-                                broadcast_companion_js(
-                                    &[console_pane.as_ref(), rail_pane.as_ref(), hud_pane.as_ref()],
-                                    &msg,
-                                );
-                            }
-                        }
-                        "set_hud_opacity" => {
-                            if let Some(op) = v.get("opacity").and_then(|x| x.as_u64()) {
-                                let msg = json!({ "type": "hud_opacity", "opacity": op });
-                                broadcast_companion_js(&[hud_pane.as_ref()], &msg);
-                            }
-                        }
-
-                        // --- Async Launcher IPC Commands ---
+                        // --- Async Privileged Launcher IPC Commands ---
                         "get_state"
                         | "save_settings"
+                        | "ak_set_client_exe"
                         | "pick_exe_file"
                         | "pick_media_file"
                         | "import_dropped_file"
+                        | "ak_import_dropped_media"
                         | "delete_custom_media"
                         | "list_slots"
                         | "activate_slot"
@@ -1021,6 +1439,7 @@ fn main() {
                     .unwrap_or(false);
 
                 if is_launcher {
+                    launcher_ctx.shutdown_children();
                     *control_flow = ControlFlow::Exit;
                 } else if is_console {
                     if launcher_pane.as_ref().map(|p| p.visible).unwrap_or(false) {
@@ -1036,6 +1455,7 @@ fn main() {
                         );
                         push_companion_state_to_launcher(launcher_pane.as_ref(), snap, None);
                     } else {
+                        launcher_ctx.shutdown_children();
                         *control_flow = ControlFlow::Exit;
                     }
                 } else if is_rail {
@@ -1051,6 +1471,7 @@ fn main() {
                     );
                     push_companion_state_to_launcher(launcher_pane.as_ref(), snap, None);
                     if !any_pane_visible(&launcher_pane, &console_pane, &rail_pane, &hud_pane) {
+                        launcher_ctx.shutdown_children();
                         *control_flow = ControlFlow::Exit;
                     }
                 } else if is_hud {
@@ -1066,9 +1487,13 @@ fn main() {
                     );
                     push_companion_state_to_launcher(launcher_pane.as_ref(), snap, None);
                     if !any_pane_visible(&launcher_pane, &console_pane, &rail_pane, &hud_pane) {
+                        launcher_ctx.shutdown_children();
                         *control_flow = ControlFlow::Exit;
                     }
                 }
+            }
+            Event::LoopDestroyed => {
+                launcher_ctx.shutdown_children();
             }
             _ => {}
         }
@@ -1083,5 +1508,66 @@ mod icon_tests {
     fn fallback_rgba_icon_has_exact_64x64_dimensions() {
         assert_eq!(FALLBACK_ICON_64_RGBA.len(), 64 * 64 * 4);
         assert!(load_fallback_rgba_icon().is_some());
+    }
+
+    #[test]
+    fn constrains_launcher_geometry_on_small_or_high_dpi_displays() {
+        // 1920x1080 @ 100% fits full 1120x640 at 1.0 zoom
+        assert_eq!(compute_launcher_geometry(1920, 1040, 1.0), (1120.0, 640.0, 1.0));
+
+        // 1366x768 @ 125% scaling (work area ~1366x728 px = 1092x582 logical) must shrink & zoom
+        let (lw, lh, zoom) = compute_launcher_geometry(1366, 728, 1.25);
+        assert!(zoom < 1.0 && zoom >= 0.4);
+        assert!(lw * 1.25 <= 1366.0);
+        assert!(lh * 1.25 <= 728.0);
+    }
+
+    #[test]
+    fn rail_docking_never_panics_on_short_or_narrow_work_areas() {
+        // Short work area (< 420px) previously panicked in clamp(420, work_h)
+        let (x, y, w, h) = compute_rail_dock_rect((100, 20, 900, 300), (0, 0, 1280, 360), RailSide::Right);
+        assert!(h <= 360 && h > 0);
+        assert!(w <= 1280 && w > 0);
+        assert!(x >= 0 && x + w <= 1280);
+        assert!(y >= 0 && y + h <= 360);
+
+        // Degenerate tiny work area still produces bounded geometry without panicking
+        let (x2, y2, w2, h2) = compute_rail_dock_rect((0, 0, 100, 100), (0, 0, 200, 150), RailSide::Left);
+        assert_eq!(w2, 200);
+        assert_eq!(h2, 150);
+        assert_eq!(x2, 0);
+        assert_eq!(y2, 0);
+    }
+
+    #[test]
+    fn companion_ipc_allowlist_blocks_privileged_launcher_commands() {
+        for allowed in [
+            "toggle_rail",
+            "toggle_hud",
+            "toggle_hud_lock",
+            "set_hud_lock",
+            "snap_rail",
+            "start_drag",
+            "open_console",
+            "open_launcher",
+            "open_external_url",
+        ] {
+            assert!(is_companion_allowlisted_action(allowed), "{allowed} should be allowlisted");
+        }
+        for forbidden in [
+            "launch_game",
+            "run_action",
+            "save_settings",
+            "pick_exe_file",
+            "ak_set_client_exe",
+            "import_dropped_file",
+            "ak_import_dropped_media",
+            "delete_custom_media",
+            "ak_clear_cache",
+            "activate_slot",
+            "window_close",
+        ] {
+            assert!(!is_companion_allowlisted_action(forbidden), "{forbidden} must NOT be allowlisted");
+        }
     }
 }

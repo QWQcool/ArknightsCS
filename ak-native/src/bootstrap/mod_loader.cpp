@@ -12,6 +12,9 @@ namespace
 {
 
 SRWLOCK           g_rwLock = SRWLOCK_INIT;
+CRITICAL_SECTION  g_lifecycleLock;
+volatile LONG     g_lifecycleLockState = 0; // 0=uninit, 1=initing, 2=ready
+volatile LONG     g_loaderStopping = 0;
 AkBootApi         g_api = {};
 HMODULE           g_hMod = nullptr;
 volatile LONG     g_modActive = 0;
@@ -29,13 +32,39 @@ char              g_sourcePathA[512] = { 0 };
 char              g_shadowPathA[512] = { 0 };
 char              g_lastError[256] = { 0 };
 
+CRITICAL_SECTION *EnsureLifecycleLock()
+{
+    if (InterlockedCompareExchange(&g_lifecycleLockState, 1, 0) == 0)
+    {
+        InitializeCriticalSection(&g_lifecycleLock);
+        InterlockedExchange(&g_lifecycleLockState, 2);
+    }
+    while (InterlockedCompareExchange(&g_lifecycleLockState, 2, 2) != 2)
+        Sleep(0);
+    return &g_lifecycleLock;
+}
+
+void ClearLastError()
+{
+    AcquireSRWLockExclusive(&g_rwLock);
+    g_lastError[0] = 0;
+    ReleaseSRWLockExclusive(&g_rwLock);
+}
+
 void SetErr(const char *fmt, ...)
 {
+    char buf[256] = { 0 };
     va_list ap;
     va_start(ap, fmt);
-    _vsnprintf_s(g_lastError, sizeof(g_lastError), _TRUNCATE, fmt, ap);
+    _vsnprintf_s(buf, sizeof(buf), _TRUNCATE, fmt, ap);
     va_end(ap);
-    LogRaw("[loader] ERROR: %s", g_lastError);
+
+    AcquireSRWLockExclusive(&g_rwLock);
+    strncpy(g_lastError, buf, sizeof(g_lastError) - 1);
+    g_lastError[sizeof(g_lastError) - 1] = 0;
+    ReleaseSRWLockExclusive(&g_rwLock);
+
+    LogRaw("[loader] ERROR: %s", buf);
 }
 
 bool IsAbsPathW(const wchar_t *p)
@@ -169,29 +198,50 @@ bool UnloadCurrentInternal()
 
 void ModLoader_Init(const AkBootApi *apiTemplate)
 {
+    CRITICAL_SECTION *lk = EnsureLifecycleLock();
+    EnterCriticalSection(lk);
+    InterlockedExchange(&g_loaderStopping, 0);
     if (apiTemplate)
         g_api = *apiTemplate;
-    g_lastError[0] = 0;
+    ClearLastError();
+    LeaveCriticalSection(lk);
 }
 
 bool ModLoader_LoadOrReload(const AkConfig *cfg)
 {
+    CRITICAL_SECTION *lk = EnsureLifecycleLock();
+    EnterCriticalSection(lk);
+
+    if (InterlockedCompareExchange(&g_loaderStopping, 0, 0) != 0)
+    {
+        LeaveCriticalSection(lk);
+        LogRaw("[loader] Skipping reload because loader is shutting down");
+        return false;
+    }
+
     if (!UnloadCurrentInternal())
     {
+        LeaveCriticalSection(lk);
         LogRaw("[loader] ERROR: Previous ak_mod.dll did not shut down cleanly; aborting reload to prevent UAF");
         return false;
     }
-    g_lastError[0] = 0;
+    ClearLastError();
 
     wchar_t srcW[MAX_PATH] = { 0 };
     if (!ResolveModSourceW(cfg, srcW, MAX_PATH))
     {
         SetErr("ak_mod.dll not found (configured: %s, base: %s)",
                cfg ? cfg->mod_dll_path : "?", cfg ? cfg->base_dir : "?");
+        LeaveCriticalSection(lk);
         return false;
     }
 
-    WideCharToMultiByte(CP_UTF8, 0, srcW, -1, g_sourcePathA, sizeof(g_sourcePathA), nullptr, nullptr);
+    char srcPathA[512] = { 0 };
+    WideCharToMultiByte(CP_UTF8, 0, srcW, -1, srcPathA, sizeof(srcPathA), nullptr, nullptr);
+    AcquireSRWLockExclusive(&g_rwLock);
+    strncpy(g_sourcePathA, srcPathA, sizeof(g_sourcePathA) - 1);
+    g_sourcePathA[sizeof(g_sourcePathA) - 1] = 0;
+    ReleaseSRWLockExclusive(&g_rwLock);
 
     LONG gen = InterlockedIncrement(&g_generation);
     wchar_t tempDir[MAX_PATH] = { 0 };
@@ -205,7 +255,8 @@ bool ModLoader_LoadOrReload(const AkConfig *cfg)
     if (!CopyFileW(srcW, dstW, FALSE))
     {
         SetErr("Shadow copy failed (%s -> %ls, err=%lu)",
-               g_sourcePathA, dstW, (unsigned long)GetLastError());
+               srcPathA, dstW, (unsigned long)GetLastError());
+        LeaveCriticalSection(lk);
         return false;
     }
 
@@ -217,6 +268,7 @@ bool ModLoader_LoadOrReload(const AkConfig *cfg)
         SetErr("LoadLibraryW(%ls) failed err=%lu%s", dstW, (unsigned long)err,
                err == 126 ? " (missing dependency)" :
                err == 193 ? " (wrong architecture)" : "");
+        LeaveCriticalSection(lk);
         return false;
     }
 
@@ -233,6 +285,16 @@ bool ModLoader_LoadOrReload(const AkConfig *cfg)
                (void *)fnInit, (void *)fnTick, (void *)fnDrawTabs, (void *)fnShutdown);
         FreeLibrary(hMod);
         DeleteFileW(dstW);
+        LeaveCriticalSection(lk);
+        return false;
+    }
+
+    if (InterlockedCompareExchange(&g_loaderStopping, 0, 0) != 0)
+    {
+        FreeLibrary(hMod);
+        DeleteFileW(dstW);
+        LeaveCriticalSection(lk);
+        LogRaw("[loader] Aborting load before AkMod_Init (shutdown in progress)");
         return false;
     }
 
@@ -244,18 +306,23 @@ bool ModLoader_LoadOrReload(const AkConfig *cfg)
     LogRaw("[loader] Loaded gen=%ld @ %p from shadow %ls", (long)gen, (void *)hMod, dstW);
 
     int ok = fnInit(&initApi);
-    if (!ok)
+    if (!ok || InterlockedCompareExchange(&g_loaderStopping, 0, 0) != 0)
     {
-        SetErr("AkMod_Init returned 0 (ABI mismatch or init failure)");
+        if (!ok)
+            SetErr("AkMod_Init returned 0 (ABI mismatch or init failure)");
+        else
+            LogRaw("[loader] Shutdown requested during AkMod_Init; unwinding newly loaded mod");
         fnShutdown();
         auto fnIsShutdownClean = (AkModIsShutdownCleanFn)GetProcAddress(hMod, "AkMod_IsShutdownClean");
         if (fnIsShutdownClean && fnIsShutdownClean() == 0)
         {
-            SetErr("AkMod_Shutdown unclean after init failure for %p; keeping mapped to prevent UAF", (void *)hMod);
+            SetErr("AkMod_Shutdown unclean after init unwind for %p; keeping mapped to prevent UAF", (void *)hMod);
+            LeaveCriticalSection(lk);
             return false;
         }
         FreeLibrary(hMod);
         DeleteFileW(dstW);
+        LeaveCriticalSection(lk);
         return false;
     }
 
@@ -271,6 +338,8 @@ bool ModLoader_LoadOrReload(const AkConfig *cfg)
     WideCharToMultiByte(CP_UTF8, 0, dstW, -1, g_shadowPathA, sizeof(g_shadowPathA), nullptr, nullptr);
     InterlockedExchange(&g_modActive, 1);
     ReleaseSRWLockExclusive(&g_rwLock);
+
+    LeaveCriticalSection(lk);
 
     LogRaw("[loader] ak_mod.dll gen=%ld initialized OK (OnGameThread=%p OnFrame=%p)",
            (long)gen, (void *)fnOnGameThread, (void *)fnOnFrame);
@@ -304,9 +373,14 @@ void ModLoader_DrawTabs()
     ReleaseSRWLockShared(&g_rwLock);
 }
 
-void ModLoader_Shutdown()
+bool ModLoader_Shutdown()
 {
-    UnloadCurrentInternal();
+    InterlockedExchange(&g_loaderStopping, 1);
+    CRITICAL_SECTION *lk = EnsureLifecycleLock();
+    EnterCriticalSection(lk);
+    bool clean = UnloadCurrentInternal();
+    LeaveCriticalSection(lk);
+    return clean;
 }
 
 uint32_t ModLoader_Generation()

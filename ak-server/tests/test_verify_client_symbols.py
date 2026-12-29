@@ -528,3 +528,87 @@ def test_studio_optional_vs_required_missing(tmp_path: Path, monkeypatch):
     txt = sentinel.format_text(report, quiet=True)
     assert "[OPT-MISS] studio_s4_preview: Torappu.UI.Roguelike.RoguelikeChoiceView::Render(2)" in txt
     assert "[OPT-MISS] studio_s4_preview: Torappu.UI.Roguelike.RoguelikeChoiceItemView::Setup(4)" in txt
+
+
+def test_method_stride_36_disambiguated_when_288_bytes_divisible_by_32():
+    """T3-P2-14: 8 methods x 36 bytes = 288 bytes (also divisible by 32) must pick stride 36."""
+    string_buf = bytearray(b"\x00")
+    string_cache: dict[str, int] = {"": 0}
+
+    def add_str(s: str) -> int:
+        if s in string_cache:
+            return string_cache[s]
+        idx = len(string_buf)
+        string_buf.extend(s.encode("utf-8") + b"\x00")
+        string_cache[s] = idx
+        return idx
+
+    classes = [
+        {
+            "name": "Alpha",
+            "namespace": "Torappu.Test",
+            "byval": 100,
+            "methods": [("M0", 0), ("M1", 1), ("M2", 2), ("M3", 0)],
+        },
+        {
+            "name": "Beta",
+            "namespace": "Torappu.Test",
+            "byval": 101,
+            "methods": [("N0", 1), ("N1", 2), ("N2", 3), ("N3", 0)],
+        },
+    ]
+    methods_buf = bytearray()
+    typedefs_buf = bytearray()
+    method_idx = 0
+    for td_i, cls in enumerate(classes):
+        name_i = add_str(cls["name"])
+        ns_i = add_str(cls["namespace"])
+        m_start = method_idx
+        for m_name, argc in cls["methods"]:
+            m_ni = add_str(m_name)
+            # Real IL2CPP 36-byte method layout: <IiiiiiIHHHH (customAttributeIndex before token)
+            methods_buf.extend(
+                struct.pack(
+                    "<IiiiiiIHHHH",
+                    m_ni,
+                    td_i,
+                    0,
+                    -1,
+                    -1,
+                    -1,
+                    0x06000001 + method_idx,
+                    0x0086,
+                    0,
+                    0xFFFF,
+                    argc,
+                )
+            )
+            method_idx += 1
+        ints = [
+            name_i, ns_i, cls["byval"], -1, -1, cls["byval"],
+            -1, 0, -1, m_start, -1, -1, -1, -1, -1, -1,
+        ]
+        typedefs_buf.extend(struct.pack("<16i", *ints))
+        typedefs_buf.extend(struct.pack("<8H", len(cls["methods"]), 0, 0, 0, 0, 0, 0, 0))
+        typedefs_buf.extend(struct.pack("<II", 0, 0x02000001 + td_i))
+
+    assert len(methods_buf) == 8 * 36 == 288  # divisible by BOTH 32 and 36!
+    header_size = 64 * 4
+    cursor = header_size
+    s_off, s_sz = cursor, len(string_buf)
+    cursor += s_sz
+    m_off, m_sz = cursor, len(methods_buf)
+    cursor += m_sz
+    t_off, t_sz = cursor, len(typedefs_buf)
+    header = [0] * 64
+    header[0] = sentinel.METADATA_SANITY
+    header[1] = 29
+    header[6], header[7] = s_off, s_sz
+    header[12], header[13] = m_off, m_sz
+    header[40], header[41] = t_off, t_sz
+    raw = struct.pack("<64I", *header) + bytes(string_buf) + bytes(methods_buf) + bytes(typedefs_buf)
+
+    meta = sentinel.parse_il2cpp_metadata(raw)
+    assert meta.method_stride == 36
+    assert meta.find_method("Torappu.Test.Alpha", "M2", 2)[0] is True
+    assert meta.find_method("Torappu.Test.Beta", "N2", 3)[0] is True

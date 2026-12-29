@@ -23,7 +23,7 @@ bool ModLoader_LoadOrReload(const AkConfig *cfg);
 void ModLoader_Tick();
 void ModLoader_OnFrame();
 void ModLoader_DrawTabs();
-void ModLoader_Shutdown();
+bool ModLoader_Shutdown();
 
 uint32_t ModLoader_Generation();
 int      ModLoader_IsLoaded();

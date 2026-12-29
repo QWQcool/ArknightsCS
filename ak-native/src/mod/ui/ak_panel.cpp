@@ -107,10 +107,26 @@ const char *const kProfLabels[] = {
 };
 constexpr int kProfCount = (int)(sizeof(kProfs) / sizeof(kProfs[0]));
 
+bool IsOfficialStandalone()
+{
+    const AkConfig *cfg = ak::mod::GetConfig();
+    return cfg && cfg->standalone_mode != 0;
+}
+
 bool IsStandaloneOffline()
 {
     const AkConfig *cfg = ak::mod::GetConfig();
     return cfg && (cfg->standalone_mode != 0 || cfg->enable_admin_sync == 0);
+}
+
+std::wstring WideFromUtf8(const std::string &s)
+{
+    if (s.empty()) return {};
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
+    if (n <= 0) return {};
+    std::wstring out((size_t)n, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), out.data(), n);
+    return out;
 }
 
 void CopyToBuf(char *dst, size_t cap, const std::string &src)
@@ -1497,16 +1513,36 @@ void DrawIllustTab()
 void DrawTrainerSyncSubTab()
 {
     auto st = ak::battle_trainer::GetState();
+    const bool officialStandalone = IsOfficialStandalone();
     const bool offline = IsStandaloneOffline();
+    const bool trainerAllowed = (!officialStandalone && ak::battle_trainer::IsTrainerAllowed());
     if (!offline)
         DrawToastBar();
 
-    if (offline)
+    if (officialStandalone)
     {
         ui::Dot(st.hooks_installed ? ui::kOk : ui::kWarn);
         ImGui::SameLine(0, 6);
         ImGui::TextColored(ui::kOk,
-                           "本地独立战斗修改器（官服/离线模式，无 :8444 通信 | IL2CPP 钩子=%d/%d | 战斗中=%s | 已执行=%llu）",
+                           "官服独立安全模式（已禁用战斗修改器写钩子与 F7–F10 热键，仅保留只读 DPS 统计与战况桥 | 遥测钩子=%d/%d | 战斗中=%s）",
+                           st.active_hooks, st.total_hooks,
+                           st.in_battle ? "是" : "否");
+    }
+    else if (!trainerAllowed)
+    {
+        ui::Dot(st.hooks_installed ? ui::kOk : ui::kWarn);
+        ImGui::SameLine(0, 6);
+        ImGui::TextColored(ui::kWarn,
+                           "战斗修改器写钩子已在配置中禁用（仅保留只读 DPS 遥测 | 遥测钩子=%d/%d | 战斗中=%s）",
+                           st.active_hooks, st.total_hooks,
+                           st.in_battle ? "是" : "否");
+    }
+    else if (offline)
+    {
+        ui::Dot(st.hooks_installed ? ui::kOk : ui::kWarn);
+        ImGui::SameLine(0, 6);
+        ImGui::TextColored(ui::kOk,
+                           "本地独立战斗修改器（离线模式，无 :8444 通信 | IL2CPP 钩子=%d/%d | 战斗中=%s | 已执行=%llu）",
                            st.active_hooks, st.total_hooks,
                            st.in_battle ? "是" : "否",
                            (unsigned long long)st.commands_executed);
@@ -1526,54 +1562,57 @@ void DrawTrainerSyncSubTab()
     if (!st.last_error.empty())
         ImGui::TextColored(ui::kWarn, "提示: %s", st.last_error.c_str());
 
-    if (!offline)
+    if (trainerAllowed)
     {
-        if (ui::Secondary("从 :8444 拉取"))
-            ak::gm_store::SyncTrainerState(false);
-        ImGui::SameLine();
-        if (ui::Primary("推送当前状态到 :8444"))
-            ak::gm_store::PushTrainerState(ak::battle_trainer::ToAdminJsonValue());
-        ImGui::SameLine();
-    }
-    if (ui::Danger("清场秒杀全敌"))
-    {
-        if (offline)
-        {
-            ak::battle_trainer::TriggerKillAllEnemies();
-        }
-        else
-        {
-            ak::json::Value p = ak::json::Value::MakeObject();
-            p["command"] = "kill_all_enemies";
-            ak::gm_store::PushTrainerState(p);
-        }
-    }
-    ImGui::SameLine();
-    if (ui::Primary("直接战斗胜利"))
-    {
-        if (offline)
-        {
-            ak::battle_trainer::TriggerWinBattle();
-        }
-        else
-        {
-            ak::json::Value p = ak::json::Value::MakeObject();
-            p["command"] = "win_battle";
-            ak::gm_store::PushTrainerState(p);
-        }
-    }
-    ImGui::SameLine();
-    if (ui::Secondary("全部重置"))
-    {
-        ak::battle_trainer::ResetLocalDefaults();
         if (!offline)
         {
-            ak::json::Value p = ak::json::Value::MakeObject();
-            p["reset"] = true;
-            ak::gm_store::PushTrainerState(p);
+            if (ui::Secondary("从 :8444 拉取"))
+                ak::gm_store::SyncTrainerState(false);
+            ImGui::SameLine();
+            if (ui::Primary("推送当前状态到 :8444"))
+                ak::gm_store::PushTrainerState(ak::battle_trainer::ToAdminJsonValue());
+            ImGui::SameLine();
         }
+        if (ui::Danger("清场秒杀全敌"))
+        {
+            if (offline)
+            {
+                ak::battle_trainer::TriggerKillAllEnemies();
+            }
+            else
+            {
+                ak::json::Value p = ak::json::Value::MakeObject();
+                p["command"] = "kill_all_enemies";
+                ak::gm_store::PushTrainerState(p);
+            }
+        }
+        ImGui::SameLine();
+        if (ui::Primary("直接战斗胜利"))
+        {
+            if (offline)
+            {
+                ak::battle_trainer::TriggerWinBattle();
+            }
+            else
+            {
+                ak::json::Value p = ak::json::Value::MakeObject();
+                p["command"] = "win_battle";
+                ak::gm_store::PushTrainerState(p);
+            }
+        }
+        ImGui::SameLine();
+        if (ui::Secondary("全部重置"))
+        {
+            ak::battle_trainer::ResetLocalDefaults();
+            if (!offline)
+            {
+                ak::json::Value p = ak::json::Value::MakeObject();
+                p["reset"] = true;
+                ak::gm_store::PushTrainerState(p);
+            }
+        }
+        ImGui::SameLine();
     }
-    ImGui::SameLine();
     if (ui::Secondary("重载立绘"))
     {
         if (offline)
@@ -1588,89 +1627,92 @@ void DrawTrainerSyncSubTab()
         }
     }
 
-    ImGui::Separator();
+    if (trainerAllowed)
+    {
+        ImGui::Separator();
 
-    auto pushBoolField = [offline](const char *key, bool val) {
-        if (offline) return;
-        ak::json::Value p = ak::json::Value::MakeObject();
-        p[key] = val;
-        ak::gm_store::PushTrainerState(p);
-    };
+        auto pushBoolField = [offline](const char *key, bool val) {
+            if (offline) return;
+            ak::json::Value p = ak::json::Value::MakeObject();
+            p[key] = val;
+            ak::gm_store::PushTrainerState(p);
+        };
 
-    bool localChanged = false;
-    auto flagBox = [&](const char *label, const char *key, bool &field) {
-        if (ImGui::Checkbox(label, &field))
+        bool localChanged = false;
+        auto flagBox = [&](const char *label, const char *key, bool &field) {
+            if (ImGui::Checkbox(label, &field))
+            {
+                localChanged = true;
+                pushBoolField(key, field);
+            }
+        };
+
+        if (ImGui::BeginTable("##trainer_flags", 3, ImGuiTableFlags_SizingStretchSame))
         {
-            localChanged = true;
-            pushBoolField(key, field);
+            ImGui::TableNextRow();
+            ImGui::TableSetColumnIndex(0);
+            flagBox("零费用 (zero_cost)",                 "zero_cost",           st.zero_cost);
+            flagBox("零部署位 (zero_deploy_cnt)",          "zero_deploy_cnt",     st.zero_deploy_cnt);
+            flagBox("任意地形部署 (deploy_everywhere)",     "deploy_everywhere",   st.deploy_everywhere);
+            flagBox("零再部署冷却 (zero_cooldown)",         "zero_cooldown",       st.zero_cooldown);
+            flagBox("无限召唤物 (unlimited_token)",         "unlimited_token",     st.unlimited_token);
+            flagBox("无限技力 (no_sp)",                    "no_sp",               st.no_sp);
+            flagBox("随时撤退 (withdraw_everything)",       "withdraw_everything", st.withdraw_everything);
+
+            ImGui::TableSetColumnIndex(1);
+            flagBox("全员治疗 (heal_everyone)",            "heal_everyone",       st.heal_everyone);
+            flagBox("无限弹药 (unlimited_ammo)",           "unlimited_ammo",      st.unlimited_ammo);
+            flagBox("一击必杀 (instant_kill)",             "instant_kill",        st.instant_kill);
+            flagBox("我方无敌 (god_mode)",                 "god_mode",            st.god_mode);
+            flagBox("暂停部署 (pause_deploy)",             "pause_deploy",        st.pause_deploy);
+            flagBox("全图射程 (global_range)",             "global_range",        st.global_range);
+
+            ImGui::TableSetColumnIndex(2);
+            flagBox("全员对空 (anti_air)",                 "anti_air",            st.anti_air);
+            flagBox("真群攻 (true_aoe)",                   "true_aoe",            st.true_aoe);
+            flagBox("无禁用卡位 (no_ban_card)",            "no_ban_card",         st.no_ban_card);
+            flagBox("允许重复干员 (allow_dup_char)",        "allow_dup_char",      st.allow_dup_char);
+            flagBox("自动开技能 (auto_skill)",             "auto_skill",          st.auto_skill);
+            flagBox("全图视野 (vision)",                   "vision",              st.vision);
+            ImGui::EndTable();
         }
-    };
 
-    if (ImGui::BeginTable("##trainer_flags", 3, ImGuiTableFlags_SizingStretchSame))
-    {
-        ImGui::TableNextRow();
-        ImGui::TableSetColumnIndex(0);
-        flagBox("零费用 (zero_cost)",                 "zero_cost",           st.zero_cost);
-        flagBox("零部署位 (zero_deploy_cnt)",          "zero_deploy_cnt",     st.zero_deploy_cnt);
-        flagBox("任意地形部署 (deploy_everywhere)",     "deploy_everywhere",   st.deploy_everywhere);
-        flagBox("零再部署冷却 (zero_cooldown)",         "zero_cooldown",       st.zero_cooldown);
-        flagBox("无限召唤物 (unlimited_token)",         "unlimited_token",     st.unlimited_token);
-        flagBox("无限技力 (no_sp)",                    "no_sp",               st.no_sp);
-        flagBox("随时撤退 (withdraw_everything)",       "withdraw_everything", st.withdraw_everything);
+        ImGui::Separator();
+        ImGui::SetNextItemWidth(220.0f);
+        if (ImGui::SliderFloat("伤害倍率 (damage_mult)", &st.damage_mult, 0.1f, 100.0f, "%.2fx"))
+            localChanged = true;
+        if (ImGui::IsItemDeactivatedAfterEdit() && !offline)
+        {
+            ak::json::Value p = ak::json::Value::MakeObject();
+            p["damage_mult"] = (double)st.damage_mult;
+            ak::gm_store::PushTrainerState(p);
+        }
+        ImGui::SameLine(0, 20);
+        ImGui::SetNextItemWidth(220.0f);
+        if (ImGui::SliderFloat("倍速倍率 (speed_mult)", &st.speed_mult, 0.25f, 8.0f, "%.2fx"))
+            localChanged = true;
+        if (ImGui::IsItemDeactivatedAfterEdit() && !offline)
+        {
+            ak::json::Value p = ak::json::Value::MakeObject();
+            p["speed_mult"] = (double)st.speed_mult;
+            ak::gm_store::PushTrainerState(p);
+        }
 
-        ImGui::TableSetColumnIndex(1);
-        flagBox("全员治疗 (heal_everyone)",            "heal_everyone",       st.heal_everyone);
-        flagBox("无限弹药 (unlimited_ammo)",           "unlimited_ammo",      st.unlimited_ammo);
-        flagBox("一击必杀 (instant_kill)",             "instant_kill",        st.instant_kill);
-        flagBox("我方无敌 (god_mode)",                 "god_mode",            st.god_mode);
-        flagBox("暂停部署 (pause_deploy)",             "pause_deploy",        st.pause_deploy);
-        flagBox("全图射程 (global_range)",             "global_range",        st.global_range);
+        if (localChanged)
+            ak::battle_trainer::UpdateControls(st);
 
-        ImGui::TableSetColumnIndex(2);
-        flagBox("全员对空 (anti_air)",                 "anti_air",            st.anti_air);
-        flagBox("真群攻 (true_aoe)",                   "true_aoe",            st.true_aoe);
-        flagBox("无禁用卡位 (no_ban_card)",            "no_ban_card",         st.no_ban_card);
-        flagBox("允许重复干员 (allow_dup_char)",        "allow_dup_char",      st.allow_dup_char);
-        flagBox("自动开技能 (auto_skill)",             "auto_skill",          st.auto_skill);
-        flagBox("全图视野 (vision)",                   "vision",              st.vision);
-        ImGui::EndTable();
+        ImGui::Separator();
+        bool enableHotkeys = st.enable_hotkeys;
+        if (ImGui::Checkbox("局内快捷热键 (F7 开关 / F8 倍速 / F9 清场 / F10 胜利)", &enableHotkeys))
+        {
+            st.enable_hotkeys = enableHotkeys;
+            ak::battle_trainer::UpdateControls(st);
+        }
+        ImGui::SameLine(0, 12);
+        ImGui::TextColored(st.enabled ? ui::kOk : ui::kWarn,
+                           "[%s | %.2fx]", st.enabled ? "已启用" : "已暂停", st.speed_mult);
+        ImGui::TextDisabled("  F7 开关修改器 | F8 倍速循环 (1x->2x->4x->1x) | F9 秒杀全敌 | F10 直接胜利 (仅战斗中且 ImGui 未捕获键盘时生效)");
     }
-
-    ImGui::Separator();
-    ImGui::SetNextItemWidth(220.0f);
-    if (ImGui::SliderFloat("伤害倍率 (damage_mult)", &st.damage_mult, 0.1f, 100.0f, "%.2fx"))
-        localChanged = true;
-    if (ImGui::IsItemDeactivatedAfterEdit() && !offline)
-    {
-        ak::json::Value p = ak::json::Value::MakeObject();
-        p["damage_mult"] = (double)st.damage_mult;
-        ak::gm_store::PushTrainerState(p);
-    }
-    ImGui::SameLine(0, 20);
-    ImGui::SetNextItemWidth(220.0f);
-    if (ImGui::SliderFloat("倍速倍率 (speed_mult)", &st.speed_mult, 0.25f, 8.0f, "%.2fx"))
-        localChanged = true;
-    if (ImGui::IsItemDeactivatedAfterEdit() && !offline)
-    {
-        ak::json::Value p = ak::json::Value::MakeObject();
-        p["speed_mult"] = (double)st.speed_mult;
-        ak::gm_store::PushTrainerState(p);
-    }
-
-    if (localChanged)
-        ak::battle_trainer::UpdateControls(st);
-
-    ImGui::Separator();
-    bool enableHotkeys = st.enable_hotkeys;
-    if (ImGui::Checkbox("局内快捷热键 (F7 开关 / F8 倍速 / F9 清场 / F10 胜利)", &enableHotkeys))
-    {
-        st.enable_hotkeys = enableHotkeys;
-        ak::battle_trainer::UpdateControls(st);
-    }
-    ImGui::SameLine(0, 12);
-    ImGui::TextColored(st.enabled ? ui::kOk : ui::kWarn,
-                       "[%s | %.2fx]", st.enabled ? "已启用" : "已暂停", st.speed_mult);
-    ImGui::TextDisabled("  F7 开关修改器 | F8 倍速循环 (1x->2x->4x->1x) | F9 秒杀全敌 | F10 直接胜利 (仅战斗中且 ImGui 未捕获键盘时生效)");
 
     ImGui::Separator();
     ImGui::TextColored(ui::kAccent, offline ? "实时 DPS 浮窗 (本地)" : "实时 DPS 浮窗 & 干员魔改注入");
@@ -1699,21 +1741,25 @@ void DrawTrainerSyncSubTab()
         ImGui::TextDisabled("外置战况桥: %s (官服/私服通用)", bridgeUrl.c_str());
         ImGui::SameLine(0, 10);
         if (ui::Primary("浏览器打开"))
-            ShellExecuteA(nullptr, "open", bridgeUrl.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        {
+            std::wstring urlW = WideFromUtf8(bridgeUrl);
+            ShellExecuteW(nullptr, L"open", urlW.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        }
         std::string uiDir = ak::local_bridge::GetUiDir();
         if (!uiDir.empty())
         {
             size_t slash = uiDir.find_last_of("\\/");
             if (slash != std::string::npos)
             {
-                std::string compExe = uiDir.substr(0, slash) + "\\ak-companion\\build\\ak-companion.exe";
-                if (GetFileAttributesA(compExe.c_str()) != INVALID_FILE_ATTRIBUTES)
+                std::wstring compExeW = WideFromUtf8(uiDir.substr(0, slash) + "\\ak-companion\\build\\ak-companion.exe");
+                DWORD attr = GetFileAttributesW(compExeW.c_str());
+                if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY))
                 {
                     ImGui::SameLine(0, 6);
                     if (ui::Primary("启动伴侣壳"))
                     {
-                        std::string arg = "--url " + bridgeUrl;
-                        ShellExecuteA(nullptr, "open", compExe.c_str(), arg.c_str(), nullptr, SW_SHOWNORMAL);
+                        std::wstring argW = WideFromUtf8("--mode console --url " + bridgeUrl);
+                        ShellExecuteW(nullptr, L"open", compExeW.c_str(), argW.c_str(), nullptr, SW_SHOWNORMAL);
                     }
                 }
             }
@@ -1854,9 +1900,29 @@ void DrawToolboxAndSyncTab()
 
 void DrawTabs()
 {
+    if (IsOfficialStandalone())
+    {
+        if (ImGui::BeginTabItem("实时战况 & 桥接"))
+        {
+            DrawTrainerSyncSubTab();
+            ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem("立绘替换"))
+        {
+            DrawIllustTab();
+            ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem("IL2CPP 工具箱 (只读)"))
+        {
+            ToolboxBridge_DrawTab(true);
+            ImGui::EndTabItem();
+        }
+        return;
+    }
+
     if (IsStandaloneOffline())
     {
-        if (ImGui::BeginTabItem("战斗修改器"))
+        if (ImGui::BeginTabItem(ak::battle_trainer::IsTrainerAllowed() ? "战斗修改器" : "实时战况 & 桥接"))
         {
             DrawTrainerSyncSubTab();
             ImGui::EndTabItem();
@@ -1868,7 +1934,7 @@ void DrawTabs()
         }
         if (ImGui::BeginTabItem("IL2CPP 工具箱"))
         {
-            ToolboxBridge_DrawTab();
+            ToolboxBridge_DrawTab(false);
             ImGui::EndTabItem();
         }
         return;

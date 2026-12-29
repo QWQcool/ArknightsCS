@@ -10,6 +10,7 @@ import math
 from pathlib import Path
 import re
 import socket
+import threading
 import time
 from typing import Any
 from urllib.parse import urlsplit
@@ -21,6 +22,7 @@ from .snapshots import _atomic_write_json
 STUDIO_LEVELS_DIR = Path("save/studio/custom_levels")
 LEVEL_RUNTIME_PATH = Path("save/studio/level_runtime.json")
 SIMULATOR_CONFIG_PATH = Path("save/studio/simulator_bridge.json")
+SIMULATOR_EXPORT_ROOT = Path("save/studio/simulator_exports")
 
 _SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
 _STAGE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$")
@@ -1561,8 +1563,12 @@ def delete_level(level_id: str) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# Runtime Carrier Bindings
+# Runtime Carrier Bindings (persistent + per-player/run transient overrides)
 # ---------------------------------------------------------------------------
+
+_TRANSIENT_LEVEL_LOCK = threading.RLock()
+_TRANSIENT_LEVEL_BINDINGS: dict[str, dict[str, Any]] = {}
+_TRANSIENT_LEVEL_REVISION = 0
 
 
 def _load_runtime_state() -> dict[str, Any]:
@@ -1583,12 +1589,11 @@ def _load_runtime_state() -> dict[str, Any]:
     return {"revision": 0, "bindings": {}}
 
 
-def bind_level_to_carrier(
+def _resolve_carrier_binding(
     level_id: str,
     stage_id: str = "",
     level_key: str = "",
-) -> dict[str, Any]:
-    """Bind a custom or built-in level to a carrier stage_id / level_key."""
+) -> tuple[str, dict[str, Any]]:
     level = get_level(level_id)
     sid = str(stage_id or "").strip()
     lkey = str(level_key or "").strip()
@@ -1609,8 +1614,6 @@ def bind_level_to_carrier(
         sid = _sanitize_slug(derived, "custom_carrier")
 
     lkey = _validate_level_key(lkey)
-
-    state = _load_runtime_state()
     binding = {
         "stage_id": sid,
         "level_key": lkey,
@@ -1618,6 +1621,79 @@ def bind_level_to_carrier(
         "custom_level_name": level["name"],
         "updated_at": int(time.time()),
     }
+    return sid, binding
+
+
+def set_transient_level_binding(
+    scope_key: str,
+    level_id: str,
+    stage_id: str = "",
+    level_key: str = "",
+) -> dict[str, Any]:
+    """Register an in-memory per-player/run custom level binding without mutating level_runtime.json."""
+    global _TRANSIENT_LEVEL_REVISION
+    scope = str(scope_key or "").strip()
+    if not scope:
+        raise ValueError("scope_key is required for transient level binding")
+    sid, binding = _resolve_carrier_binding(level_id, stage_id=stage_id, level_key=level_key)
+    if "::" in scope:
+        pid, rid = scope.split("::", 1)
+    else:
+        pid, rid = scope, ""
+    with _TRANSIENT_LEVEL_LOCK:
+        _TRANSIENT_LEVEL_BINDINGS[scope] = {
+            "scope_key": scope,
+            "player_id": pid,
+            "run_id": rid,
+            "stage_id": sid,
+            "binding": binding,
+        }
+        _TRANSIENT_LEVEL_REVISION += 1
+        rev = int(_load_runtime_state()["revision"]) + _TRANSIENT_LEVEL_REVISION
+    return {"ok": True, "transient": True, "scope_key": scope, "revision": rev, "binding": deepcopy(binding)}
+
+
+def clear_transient_level_binding(
+    scope_key: str | None = None,
+    *,
+    player_id: str | None = None,
+) -> bool:
+    """Remove transient per-player/run custom level bindings."""
+    global _TRANSIENT_LEVEL_REVISION
+    removed = False
+    with _TRANSIENT_LEVEL_LOCK:
+        if scope_key is not None:
+            scope = str(scope_key or "").strip()
+            if scope and scope in _TRANSIENT_LEVEL_BINDINGS:
+                _TRANSIENT_LEVEL_BINDINGS.pop(scope, None)
+                removed = True
+        elif player_id is not None:
+            pid = str(player_id or "").strip()
+            keys = [
+                k
+                for k, v in _TRANSIENT_LEVEL_BINDINGS.items()
+                if v.get("player_id") == pid or k == pid or k.startswith(f"{pid}::")
+            ]
+            for k in keys:
+                _TRANSIENT_LEVEL_BINDINGS.pop(k, None)
+                removed = True
+        else:
+            if _TRANSIENT_LEVEL_BINDINGS:
+                _TRANSIENT_LEVEL_BINDINGS.clear()
+                removed = True
+        if removed:
+            _TRANSIENT_LEVEL_REVISION += 1
+    return removed
+
+
+def bind_level_to_carrier(
+    level_id: str,
+    stage_id: str = "",
+    level_key: str = "",
+) -> dict[str, Any]:
+    """Bind a custom or built-in level to a carrier stage_id / level_key."""
+    sid, binding = _resolve_carrier_binding(level_id, stage_id=stage_id, level_key=level_key)
+    state = _load_runtime_state()
     state["bindings"][sid] = binding
     state["revision"] += 1
     _atomic_write_json(LEVEL_RUNTIME_PATH, state)
@@ -1645,12 +1721,27 @@ def list_level_bindings() -> dict[str, Any]:
     return {"ok": True, "revision": state["revision"], "bindings": bindings}
 
 
-def get_level_runtime_payload() -> dict[str, Any]:
+def get_level_runtime_payload(
+    player_id: str | None = None,
+    run_id: str | None = None,
+) -> dict[str, Any]:
     """Return runtime payload containing compiled official level_json per bound carrier."""
     state = _load_runtime_state()
+    merged_bindings: dict[str, Any] = dict(state["bindings"])
+    with _TRANSIENT_LEVEL_LOCK:
+        extra_rev = _TRANSIENT_LEVEL_REVISION if _TRANSIENT_LEVEL_BINDINGS else 0
+        for entry in _TRANSIENT_LEVEL_BINDINGS.values():
+            if player_id and entry.get("player_id") != str(player_id):
+                continue
+            if run_id and entry.get("run_id") != str(run_id):
+                continue
+            b = entry.get("binding")
+            sid = str(entry.get("stage_id") or "")
+            if isinstance(b, dict) and sid:
+                merged_bindings[sid] = deepcopy(b)
     out_bindings: list[dict[str, Any]] = []
-    for sid in sorted(state["bindings"].keys()):
-        entry = state["bindings"][sid]
+    for sid in sorted(merged_bindings.keys()):
+        entry = merged_bindings[sid]
         if not isinstance(entry, dict):
             continue
         custom_id = str(entry.get("custom_level_id") or "").strip()
@@ -1671,7 +1762,7 @@ def get_level_runtime_payload() -> dict[str, Any]:
         )
     return {
         "ok": True,
-        "revision": int(state["revision"]),
+        "revision": int(state["revision"]) + extra_rev,
         "bindings": out_bindings,
     }
 
@@ -1715,6 +1806,97 @@ def get_simulator_bridge_config() -> dict[str, Any]:
     }
 
 
+def _forbidden_simulator_export_roots() -> tuple[Path, ...]:
+    candidates = [
+        Path("save/sav"),
+        Path("save/multi_sav"),
+        Path("save/multi_extra_save"),
+        Path("save/multi_replay"),
+        Path("save/snapshots"),
+        Path("save/slots"),
+        Path("save/import_backups"),
+        Path("save/sandbox_snapshots"),
+        Path("save/studio/custom_levels"),
+        Path("save/studio/roguelike_packs"),
+        Path("save/studio/story_packs"),
+        Path("save/studio/custom_chars"),
+        Path("save/studio/battle_reports"),
+        Path("save/studio/run_archives"),
+        Path("conf"),
+        Path("data"),
+        Path("src"),
+        Path(STUDIO_LEVELS_DIR),
+    ]
+    roots: list[Path] = []
+    for p in candidates:
+        try:
+            roots.append(p.resolve())
+        except OSError:
+            continue
+    return tuple(roots)
+
+
+def _validate_simulator_export_dir(
+    raw_dir: str,
+    *,
+    require_exists: bool = False,
+) -> Path:
+    export_dir_str = str(raw_dir or "").strip()
+    if not export_dir_str:
+        raise ValueError("Simulator export_dir is not configured")
+    if "\x00" in export_dir_str:
+        raise ValueError("Simulator export_dir contains invalid null byte")
+
+    raw_path = Path(export_dir_str)
+    if raw_path.is_symlink():
+        raise ValueError(f"Simulator export_dir cannot be a symlink: {export_dir_str}")
+
+    approved_root = Path(SIMULATOR_EXPORT_ROOT).resolve()
+    resolved_dir = raw_path.resolve()
+
+    if not resolved_dir.is_relative_to(approved_root):
+        raise ValueError(
+            f"Simulator export_dir must reside inside approved simulator root ({approved_root}): {export_dir_str}"
+        )
+
+    for forbidden in _forbidden_simulator_export_roots():
+        if forbidden == approved_root:
+            continue
+        if resolved_dir == forbidden or resolved_dir.is_relative_to(forbidden):
+            raise ValueError(
+                f"Simulator export_dir cannot target protected save/config directory: {export_dir_str}"
+            )
+    studio_parent = Path("save/studio").resolve()
+    if resolved_dir == studio_parent and approved_root != studio_parent:
+        raise ValueError(
+            f"Simulator export_dir cannot target protected studio root directory: {export_dir_str}"
+        )
+
+    if require_exists:
+        if not resolved_dir.exists() or not resolved_dir.is_dir():
+            raise ValueError(
+                f"Simulator export_dir does not exist or is not a directory: {export_dir_str}"
+            )
+    elif resolved_dir.exists() and not resolved_dir.is_dir():
+        raise ValueError(f"Simulator export_dir is not a directory: {export_dir_str}")
+
+    return resolved_dir
+
+
+def _is_existing_arksim_v2_for_level(target: Path, safe_id: str) -> bool:
+    try:
+        with open(target, "r", encoding="utf-8") as f:
+            existing = json.load(f)
+    except Exception:
+        return False
+    return (
+        isinstance(existing, dict)
+        and existing.get("v") == 2
+        and isinstance(existing.get("stage"), dict)
+        and str(existing.get("id") or "") == safe_id
+    )
+
+
 def update_simulator_bridge_config(patch: dict[str, Any]) -> dict[str, Any]:
     """Update external browser simulator bridge config, stripping URL schemes."""
     if not isinstance(patch, dict):
@@ -1729,7 +1911,12 @@ def update_simulator_bridge_config(patch: dict[str, Any]) -> dict[str, Any]:
     if "use_https" in patch and patch["use_https"] is not None:
         cfg["use_https"] = bool(patch["use_https"])
     if "export_dir" in patch and patch["export_dir"] is not None:
-        cfg["export_dir"] = str(patch["export_dir"]).strip()
+        export_dir_val = str(patch["export_dir"]).strip()
+        if export_dir_val:
+            resolved_dir = _validate_simulator_export_dir(export_dir_val, require_exists=False)
+            cfg["export_dir"] = str(resolved_dir)
+        else:
+            cfg["export_dir"] = ""
     if "notes" in patch and patch["notes"] is not None:
         cfg["notes"] = str(patch["notes"]).strip()[:500]
 
@@ -1745,14 +1932,16 @@ def update_simulator_bridge_config(patch: dict[str, Any]) -> dict[str, Any]:
 def probe_simulator_bridge(
     simulator_host: str | None = None,
     use_https: bool | None = None,
+    overall_timeout: float = 3.0,
 ) -> dict[str, Any]:
-    """Probe the external browser simulator TCP endpoint with a 1.5s timeout."""
+    """Probe the external browser simulator TCP endpoint within a bounded overall timeout."""
     cfg = _load_simulator_config()
     raw_host = cfg["simulator_host"] if simulator_host is None else str(simulator_host)
     https_flag = cfg["use_https"] if use_https is None else bool(use_https)
     host, port = _parse_host_port(raw_host, https_flag)
 
     t0 = time.perf_counter()
+    deadline = t0 + max(0.2, float(overall_timeout))
     try:
         addr_infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except socket.gaierror as exc:
@@ -1782,8 +1971,12 @@ def probe_simulator_bridge(
 
     last_exc: OSError | None = None
     for family, socktype, proto, _, sockaddr in addr_infos:
+        remaining = deadline - time.perf_counter()
+        if remaining <= 0:
+            last_exc = TimeoutError("Simulator probe exceeded overall timeout")
+            break
         sock = socket.socket(family, socktype, proto)
-        sock.settimeout(1.5)
+        sock.settimeout(min(1.5, remaining))
         try:
             sock.connect(sockaddr)
             latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -1814,28 +2007,29 @@ def probe_simulator_bridge(
 def export_level_to_simulator_dir(
     level_id: str,
     export_dir: str | None = None,
+    *,
+    overwrite: bool = False,
 ) -> dict[str, Any]:
-    """Export a level as arksim-v2 JSON into the configured or override simulator export_dir."""
+    """Export a level as arksim-v2 JSON into an approved simulator export_dir."""
     level = get_level(level_id)
     safe_id = _validate_slug(level["id"], "level id")
     cfg = _load_simulator_config()
     raw_dir = cfg.get("export_dir") if export_dir is None else export_dir
-    export_dir_str = str(raw_dir or "").strip()
-    if not export_dir_str:
-        raise ValueError("Simulator export_dir is not configured")
-    export_dir_path = Path(export_dir_str)
-    if not export_dir_path.exists() or not export_dir_path.is_dir():
-        raise ValueError(
-            f"Simulator export_dir does not exist or is not a directory: {export_dir_str}"
-        )
+    resolved_dir = _validate_simulator_export_dir(str(raw_dir or ""), require_exists=True)
 
-    resolved_dir = export_dir_path.resolve()
-    target = export_dir_path / f"{safe_id}.json"
+    target = resolved_dir / f"{safe_id}.json"
     if target.is_symlink():
         raise ValueError(f"Refusing to write to symlink target: {target}")
     resolved_target = target.resolve()
     if resolved_target.parent != resolved_dir:
         raise ValueError(f"Export target escapes export_dir: {resolved_target}")
+    if target.exists():
+        if not target.is_file():
+            raise ValueError(f"Export target exists and is not a regular file: {target.name}")
+        if not overwrite and not _is_existing_arksim_v2_for_level(target, safe_id):
+            raise ValueError(
+                f"Refusing to overwrite unrelated existing file '{target.name}' (pass overwrite=true to force)"
+            )
 
     data = export_aklevel_to_arksim_v2(level)
     _atomic_write_json(target, data)

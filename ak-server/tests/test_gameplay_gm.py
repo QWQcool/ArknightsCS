@@ -297,10 +297,31 @@ def test_gacha_pools_pull_pity_apply_to_box_and_reset(gm_app, test_player_id, mo
 
         assert asyncio.run(_read_char_pot(up_cid)) == 1
 
-        # Reset pity
-        r_reset = aclient.post("/api/admin/gacha/reset-pity", json={"player_id": test_player_id})
-        assert r_reset.status_code == 200
-        assert r_reset.json()["stats"] == {
+        # Verify GET /api/admin/gacha/pools exposes persisted player stats (T4-P2-7)
+        r_stats = aclient.get(f"/api/admin/gacha/pools?limit=5&player_id={test_player_id}")
+        assert r_stats.status_code == 200
+        assert r_stats.json()["stats"]["total_pulls"] == 100
+        assert r_stats.json()["stats"]["six_star_count"] == 2
+
+        # Reset pity only (default): clears pity_6 while preserving cumulative pull stats
+        r_reset_pity = aclient.post("/api/admin/gacha/reset-pity", json={"player_id": test_player_id})
+        assert r_reset_pity.status_code == 200
+        assert r_reset_pity.json()["reset_pity_only"] is True
+        assert r_reset_pity.json()["stats"] == {
+            "pity_6": 0,
+            "total_pulls": 100,
+            "six_star_count": 2,
+            "five_star_count": 0,
+        }
+
+        # Full reset: resets pity_6 AND cumulative stats
+        r_reset_all = aclient.post(
+            "/api/admin/gacha/reset-pity",
+            json={"player_id": test_player_id, "reset_pity_only": False},
+        )
+        assert r_reset_all.status_code == 200
+        assert r_reset_all.json()["reset_pity_only"] is False
+        assert r_reset_all.json()["stats"] == {
             "pity_6": 0,
             "total_pulls": 0,
             "six_star_count": 0,

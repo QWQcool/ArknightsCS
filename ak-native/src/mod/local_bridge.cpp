@@ -11,6 +11,10 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 
+#ifndef SO_EXCLUSIVEADDRUSE
+#define SO_EXCLUSIVEADDRUSE ((int)(~SO_REUSEADDR))
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -18,6 +22,7 @@
 #include <cstring>
 #include <fstream>
 #include <mutex>
+#include <random>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -26,36 +31,72 @@ namespace ak::local_bridge {
 
 namespace {
 
-constexpr uint16_t kDefaultPort      = 18445;
-constexpr uint16_t kPortScanCount    = 12;
-constexpr size_t   kMaxReqBytes      = 64 * 1024;
-constexpr size_t   kMaxSseClients    = 8;
-constexpr size_t   kMaxPendingConns  = 24;
+constexpr uint16_t kDefaultPort         = 18445;
+constexpr uint16_t kPortScanCount       = 12;
+constexpr size_t   kMaxReqBytes         = 64 * 1024;
+constexpr size_t   kMaxSseClients       = 8;
+constexpr size_t   kMaxPendingConns     = 24;
+constexpr size_t   kMaxSseTxBacklog     = 256 * 1024;
+constexpr uint64_t kPendingReadTimeout  = 5000;
+constexpr uint64_t kPendingWriteTimeout = 15000;
 
 struct PendingConn {
     SOCKET      sock = INVALID_SOCKET;
     std::string rx;
+    std::string tx;
+    size_t      tx_off = 0;
+    bool        sending = false;
+    bool        tx_tried = false;
     uint64_t    accepted_ms = 0;
+    uint64_t    last_activity_ms = 0;
 };
 
 struct SseClient {
-    SOCKET   sock = INVALID_SOCKET;
-    uint64_t last_ping_ms = 0;
+    SOCKET      sock = INVALID_SOCKET;
+    std::string tx;
+    size_t      tx_off = 0;
+    uint64_t    last_ping_ms = 0;
 };
 
-std::mutex        g_mu;
-HANDLE            g_thread = nullptr;
-std::atomic<bool> g_stop{false};
-std::atomic<bool> g_running{false};
-std::atomic<bool> g_shutdownClean{true};
+enum class ParseState {
+    Incomplete,
+    Complete,
+    BadRequest,
+    PayloadTooLarge,
+    NotImplemented,
+};
+
+struct ParsedHttpReq {
+    std::string method;
+    std::string target;
+    std::string path;
+    std::string origin;
+    std::string bridge_token;
+    size_t      content_length = 0;
+    std::string body;
+};
+
+struct HttpReply {
+    int         code = 200;
+    const char *status = "OK";
+    const char *content_type = "application/json; charset=utf-8";
+    std::string body;
+};
+
+std::mutex            g_mu;
+HANDLE                g_thread = nullptr;
+std::atomic<bool>     g_stop{false};
+std::atomic<bool>     g_running{false};
+std::atomic<bool>     g_shutdownClean{true};
 std::atomic<uint16_t> g_port{0};
-SOCKET            g_listenSock = INVALID_SOCKET;
 
 std::string g_modeStr   = "full";
+bool        g_standaloneMode = false;
 std::string g_adminUrl  = "http://127.0.0.1:8444";
 std::string g_uiDir;
 std::string g_repoRoot;
 std::string g_stateFilePath;
+std::string g_sessionToken;
 
 std::string Utf8FromWide(const std::wstring &w)
 {
@@ -75,6 +116,96 @@ std::wstring WideFromUtf8(const std::string &s)
     std::wstring out((size_t)n, L'\0');
     MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), out.data(), n);
     return out;
+}
+
+std::string ToLowerAscii(const std::string &s)
+{
+    std::string out = s;
+    for (char &c : out)
+        c = (char)std::tolower((unsigned char)c);
+    return out;
+}
+
+std::string TrimAsciiWs(const std::string &s)
+{
+    size_t b = 0;
+    while (b < s.size() && (s[b] == ' ' || s[b] == '\t'))
+        ++b;
+    size_t e = s.size();
+    while (e > b && (s[e - 1] == ' ' || s[e - 1] == '\t'))
+        --e;
+    return s.substr(b, e - b);
+}
+
+bool ConstantTimeEquals(const std::string &a, const std::string &b)
+{
+    if (a.empty() || a.size() != b.size())
+        return false;
+    unsigned char diff = 0;
+    for (size_t i = 0; i < a.size(); ++i)
+        diff |= (unsigned char)(a[i] ^ b[i]);
+    return diff == 0;
+}
+
+bool FillSecureRandomBytes(uint8_t *buf, size_t len)
+{
+    // Primary: bcrypt.dll BCryptGenRandom(..., BCRYPT_USE_SYSTEM_PREFERRED_RNG = 0x2)
+    using BCryptGenRandomFn = LONG(WINAPI *)(void *, unsigned char *, unsigned long, unsigned long);
+    if (HMODULE hBcrypt = LoadLibraryW(L"bcrypt.dll"))
+    {
+        auto fn = reinterpret_cast<BCryptGenRandomFn>(GetProcAddress(hBcrypt, "BCryptGenRandom"));
+        bool ok = (fn && fn(nullptr, buf, (unsigned long)len, 0x00000002UL) == 0);
+        FreeLibrary(hBcrypt);
+        if (ok)
+            return true;
+    }
+
+    // Secondary: advapi32.dll SystemFunction036 (RtlGenRandom)
+    using RtlGenRandomFn = BOOLEAN(WINAPI *)(PVOID, ULONG);
+    if (HMODULE hAdv = LoadLibraryW(L"advapi32.dll"))
+    {
+        auto fn = reinterpret_cast<RtlGenRandomFn>(GetProcAddress(hAdv, "SystemFunction036"));
+        bool ok = (fn && fn(buf, (ULONG)len) != 0);
+        FreeLibrary(hAdv);
+        if (ok)
+            return true;
+    }
+    return false;
+}
+
+std::string GenerateSessionTokenHex()
+{
+    uint8_t raw[16] = {};
+    if (!FillSecureRandomBytes(raw, sizeof(raw)))
+    {
+        // High-entropy fallback if both Win32 CSPRNG DLLs failed to load
+        LARGE_INTEGER qpc = {};
+        QueryPerformanceCounter(&qpc);
+        std::random_device rd;
+        std::seed_seq seq{
+            (uint32_t)rd(),
+            (uint32_t)rd(),
+            (uint32_t)GetCurrentProcessId(),
+            (uint32_t)GetCurrentThreadId(),
+            (uint32_t)(qpc.QuadPart & 0xFFFFFFFFu),
+            (uint32_t)((qpc.QuadPart >> 32) & 0xFFFFFFFFu),
+            (uint32_t)(GetTickCount64() & 0xFFFFFFFFu),
+        };
+        std::mt19937_64 rng(seq);
+        uint64_t r0 = rng();
+        uint64_t r1 = rng();
+        std::memcpy(raw, &r0, 8);
+        std::memcpy(raw + 8, &r1, 8);
+    }
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string hex;
+    hex.reserve(32);
+    for (uint8_t b : raw)
+    {
+        hex.push_back(kHex[(b >> 4) & 0x0F]);
+        hex.push_back(kHex[b & 0x0F]);
+    }
+    return hex;
 }
 
 bool DirExistsUtf8(const std::string &path)
@@ -154,22 +285,38 @@ void ResolveUiDirectories(const AkConfig *cfg)
     }
 }
 
-void WriteBridgeStateFile(uint16_t port)
+void WriteBridgeStateFile(uint16_t port, const std::string &token)
 {
+    std::string mode, adminUrl, uiDir;
+    bool standalone = false;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        mode       = g_modeStr;
+        standalone = g_standaloneMode;
+        adminUrl   = g_adminUrl;
+        uiDir      = g_uiDir;
+    }
+
     std::string appDir = ResolveLocalAppDataDir();
-    g_stateFilePath = appDir + "\\bridge_state.json";
+    std::string statePath = appDir + "\\bridge_state.json";
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        g_stateFilePath = statePath;
+    }
 
     ak::json::Value st = ak::json::Value::MakeObject();
-    st["pid"]       = (int64_t)GetCurrentProcessId();
-    st["port"]      = (int)port;
-    st["url"]       = "http://127.0.0.1:" + std::to_string(port);
-    st["mode"]      = g_modeStr;
-    st["admin_url"] = g_adminUrl;
-    st["ui_dir"]    = g_uiDir;
+    st["pid"]             = (int64_t)GetCurrentProcessId();
+    st["port"]            = (int)port;
+    st["url"]             = "http://127.0.0.1:" + std::to_string(port);
+    st["mode"]            = mode;
+    st["standalone_mode"] = standalone;
+    st["admin_url"]       = adminUrl;
+    st["ui_dir"]          = uiDir;
+    st["token"]           = token;
 
     std::string body = ak::json::Dump(st);
-    std::wstring tmpW = WideFromUtf8(g_stateFilePath + ".tmp");
-    std::wstring dstW = WideFromUtf8(g_stateFilePath);
+    std::wstring tmpW = WideFromUtf8(statePath + ".tmp");
+    std::wstring dstW = WideFromUtf8(statePath);
 
     HANDLE h = CreateFileW(tmpW.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
                            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -184,9 +331,14 @@ void WriteBridgeStateFile(uint16_t port)
 
 void CleanupBridgeStateFile()
 {
-    if (g_stateFilePath.empty()) return;
+    std::string statePath;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        statePath = g_stateFilePath;
+    }
+    if (statePath.empty()) return;
     // Only delete if we still own it (avoid clobbering another active instance)
-    std::wstring dstW = WideFromUtf8(g_stateFilePath);
+    std::wstring dstW = WideFromUtf8(statePath);
     std::ifstream ifs(dstW.c_str(), std::ios::binary);
     if (ifs)
     {
@@ -209,27 +361,24 @@ void SetNonBlocking(SOCKET s)
     ioctlsocket(s, FIONBIO, &mode);
 }
 
-bool SendAllNonBlocking(SOCKET s, const char *data, size_t len)
+// Non-blocking drain of per-connection tx buffer; returns false on fatal socket error.
+bool FlushTx(SOCKET s, std::string &tx, size_t &off, bool *outProgress = nullptr)
 {
-    size_t sent = 0;
-    int retries = 0;
-    while (sent < len)
+    if (outProgress) *outProgress = false;
+    while (off < tx.size())
     {
-        int n = send(s, data + sent, (int)std::min<size_t>(len - sent, 32768), 0);
+        int chunk = (int)std::min<size_t>(tx.size() - off, 32768);
+        int n = send(s, tx.data() + off, chunk, 0);
         if (n > 0)
         {
-            sent += (size_t)n;
-            retries = 0;
+            off += (size_t)n;
+            if (outProgress) *outProgress = true;
         }
         else if (n == SOCKET_ERROR)
         {
             int err = WSAGetLastError();
-            if (err == WSAEWOULDBLOCK && retries < 25)
-            {
-                ++retries;
-                Sleep(2);
-                continue;
-            }
+            if (err == WSAEWOULDBLOCK)
+                break;
             return false;
         }
         else
@@ -237,30 +386,94 @@ bool SendAllNonBlocking(SOCKET s, const char *data, size_t len)
             return false;
         }
     }
+    if (off >= tx.size())
+    {
+        tx.clear();
+        off = 0;
+    }
+    else if (off >= 65536)
+    {
+        tx.erase(0, off);
+        off = 0;
+    }
     return true;
 }
 
-void SendHttpResponse(SOCKET s, int code, const char *status, const char *contentType,
-                      const std::string &body, bool closeAfter = true)
+bool IsAllowedLoopbackOrigin(const std::string &origin, uint16_t boundPort)
 {
-    char hdr[512];
-    int n = std::snprintf(
-        hdr, sizeof(hdr),
-        "HTTP/1.1 %d %s\r\n"
-        "Content-Type: %s\r\n"
-        "Content-Length: %zu\r\n"
-        "Access-Control-Allow-Origin: *\r\n"
-        "Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n"
-        "Access-Control-Allow-Headers: Content-Type\r\n"
-        "Cache-Control: no-store\r\n"
-        "Connection: %s\r\n"
-        "\r\n",
-        code, status, contentType, body.size(),
-        closeAfter ? "close" : "keep-alive");
-    if (n > 0)
-        SendAllNonBlocking(s, hdr, (size_t)n);
-    if (!body.empty())
-        SendAllNonBlocking(s, body.data(), body.size());
+    if (origin.empty() || boundPort == 0)
+        return false;
+    std::string lower = ToLowerAscii(origin);
+    std::string portStr = std::to_string(boundPort);
+    return lower == ("http://127.0.0.1:" + portStr) ||
+           lower == ("http://localhost:" + portStr);
+}
+
+std::string FormatHttpResponse(int code, const char *status, const char *contentType,
+                               const std::string &body, const std::string &reqOrigin,
+                               uint16_t boundPort, bool closeAfter = true)
+{
+    std::string out;
+    out.reserve(512 + body.size());
+    char first[128];
+    std::snprintf(first, sizeof(first), "HTTP/1.1 %d %s\r\n", code, status);
+    out += first;
+    out += "Content-Type: ";
+    out += contentType;
+    out += "\r\n";
+    out += "Content-Length: " + std::to_string(body.size()) + "\r\n";
+    if (!reqOrigin.empty() && IsAllowedLoopbackOrigin(reqOrigin, boundPort))
+    {
+        out += "Access-Control-Allow-Origin: " + reqOrigin + "\r\n";
+        out += "Vary: Origin\r\n";
+    }
+    out += "Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n";
+    out += "Access-Control-Allow-Headers: Content-Type, X-Ak-Bridge-Token\r\n";
+    out += "Cache-Control: no-store\r\n";
+    out += closeAfter ? "Connection: close\r\n" : "Connection: keep-alive\r\n";
+    out += "\r\n";
+    out += body;
+    return out;
+}
+
+void QueueHttpResponse(PendingConn &pc, int code, const char *status, const char *contentType,
+                       const std::string &body, const std::string &reqOrigin, uint16_t boundPort)
+{
+    pc.tx = FormatHttpResponse(code, status, contentType, body, reqOrigin, boundPort, true);
+    pc.tx_off = 0;
+    pc.sending = true;
+    pc.tx_tried = false;
+}
+
+std::string InjectBridgeTokenMeta(const std::string &html, const std::string &token)
+{
+    if (token.empty())
+        return html;
+    std::string meta = "  <meta name=\"ak-bridge-token\" content=\"" + token + "\" />\n";
+    std::string lower = ToLowerAscii(html);
+    size_t pos = lower.find("</head>");
+    if (pos != std::string::npos)
+    {
+        std::string out;
+        out.reserve(html.size() + meta.size());
+        out.append(html, 0, pos);
+        out.append(meta);
+        out.append(html, pos, std::string::npos);
+        return out;
+    }
+    size_t headPos = lower.find("<head>");
+    if (headPos != std::string::npos)
+    {
+        size_t ins = headPos + 6;
+        std::string out;
+        out.reserve(html.size() + meta.size());
+        out.append(html, 0, ins);
+        out.push_back('\n');
+        out.append(meta);
+        out.append(html, ins, std::string::npos);
+        return out;
+    }
+    return meta + html;
 }
 
 const char *GuessContentType(const std::string &path)
@@ -328,24 +541,154 @@ bool ReadFileBytes(const std::string &pathUtf8, std::string &out, size_t maxByte
     return true;
 }
 
+// Strict RFC-safe HTTP/1.1 framing parser (T5-P0-5)
+ParseState ParseHttpRequest(const std::string &rx, ParsedHttpReq &out)
+{
+    out = ParsedHttpReq{};
+    size_t hdrEnd = rx.find("\r\n\r\n");
+    if (hdrEnd == std::string::npos)
+    {
+        if (rx.size() > kMaxReqBytes)
+            return ParseState::PayloadTooLarge;
+        return ParseState::Incomplete;
+    }
+    if (hdrEnd + 4 > kMaxReqBytes)
+        return ParseState::PayloadTooLarge;
+
+    size_t lineEnd = rx.find("\r\n");
+    if (lineEnd == std::string::npos || lineEnd > hdrEnd)
+        return ParseState::BadRequest;
+
+    // Parse request line: METHOD SP TARGET [SP HTTP/1.x]
+    std::string reqLine = rx.substr(0, lineEnd);
+    for (char c : reqLine)
+    {
+        if (c == '\0' || c == '\r' || c == '\n')
+            return ParseState::BadRequest;
+    }
+    size_t sp1 = reqLine.find(' ');
+    if (sp1 == std::string::npos || sp1 == 0)
+        return ParseState::BadRequest;
+    out.method = reqLine.substr(0, sp1);
+    for (char c : out.method)
+    {
+        if (c < 'A' || c > 'Z')
+            return ParseState::BadRequest;
+    }
+    size_t sp2 = reqLine.find(' ', sp1 + 1);
+    out.target = (sp2 == std::string::npos)
+                     ? reqLine.substr(sp1 + 1)
+                     : reqLine.substr(sp1 + 1, sp2 - sp1 - 1);
+    if (out.target.empty() || (out.target[0] != '/' && out.target != "*"))
+        return ParseState::BadRequest;
+
+    out.path = out.target;
+    size_t qpos = out.path.find('?');
+    if (qpos != std::string::npos)
+        out.path = out.path.substr(0, qpos);
+
+    // Strictly iterate header lines AFTER the first "\r\n" up to hdrEnd
+    bool hasContentLength = false;
+    bool hasOrigin = false;
+    size_t contentLen = 0;
+
+    size_t pos = lineEnd + 2;
+    while (pos < hdrEnd)
+    {
+        size_t nextEnd = rx.find("\r\n", pos);
+        if (nextEnd == std::string::npos || nextEnd > hdrEnd)
+            nextEnd = hdrEnd;
+
+        std::string line = rx.substr(pos, nextEnd - pos);
+        pos = (nextEnd < hdrEnd) ? (nextEnd + 2) : hdrEnd;
+
+        size_t colon = line.find(':');
+        if (colon == std::string::npos || colon == 0)
+            return ParseState::BadRequest;
+
+        std::string rawName = line.substr(0, colon);
+        // Reject whitespace or control characters in header field name
+        for (char c : rawName)
+        {
+            if ((unsigned char)c <= 0x20 || (unsigned char)c >= 0x7F)
+                return ParseState::BadRequest;
+        }
+        std::string name = ToLowerAscii(rawName);
+        std::string val  = TrimAsciiWs(line.substr(colon + 1));
+        for (char c : val)
+        {
+            if (c == '\0' || c == '\r' || c == '\n')
+                return ParseState::BadRequest;
+        }
+
+        if (name == "transfer-encoding")
+        {
+            return ParseState::NotImplemented;
+        }
+        else if (name == "content-length")
+        {
+            if (hasContentLength || val.empty())
+                return ParseState::BadRequest;
+            size_t parsed = 0;
+            for (char c : val)
+            {
+                if (c < '0' || c > '9')
+                    return ParseState::BadRequest;
+                size_t digit = (size_t)(c - '0');
+                if (parsed > (kMaxReqBytes - digit) / 10)
+                    return ParseState::PayloadTooLarge;
+                parsed = parsed * 10 + digit;
+            }
+            if (parsed > kMaxReqBytes || parsed > kMaxReqBytes - (hdrEnd + 4))
+                return ParseState::PayloadTooLarge;
+            hasContentLength = true;
+            contentLen = parsed;
+        }
+        else if (name == "origin")
+        {
+            if (hasOrigin && out.origin != val)
+                return ParseState::BadRequest;
+            hasOrigin = true;
+            out.origin = val;
+        }
+        else if (name == "x-ak-bridge-token")
+        {
+            out.bridge_token = val;
+        }
+    }
+
+    const size_t bodyStart = hdrEnd + 4;
+    const size_t availBody = rx.size() - bodyStart;
+    if (availBody < contentLen)
+        return ParseState::Incomplete;
+
+    out.content_length = contentLen;
+    out.body.assign(rx, bodyStart, contentLen);
+    return ParseState::Complete;
+}
+
 std::string BuildSnapshotPayload()
 {
     std::string mode, adminUrl;
+    bool standalone = false;
     {
         std::lock_guard<std::mutex> lk(g_mu);
-        mode     = g_modeStr;
-        adminUrl = g_adminUrl;
+        mode       = g_modeStr;
+        standalone = g_standaloneMode;
+        adminUrl   = g_adminUrl;
     }
 
     ak::json::Value root = ak::dps_meter::BuildLiveSnapshotJsonValue(mode, adminUrl);
-    root["bridge_port"] = (int)g_port.load(std::memory_order_relaxed);
-    root["pid"]         = (int64_t)GetCurrentProcessId();
+    root["bridge_port"]     = (int)g_port.load(std::memory_order_relaxed);
+    root["pid"]             = (int64_t)GetCurrentProcessId();
+    root["standalone_mode"] = standalone;
 
-    // Embed live battle trainer state so external UI can control both Standalone & Private Server
+    // Embed live battle trainer state (read-only metadata in standalone mode)
     auto ts = ak::battle_trainer::GetState();
     ak::json::Value tr = ak::battle_trainer::ToAdminJsonValue();
     tr["enabled"]          = ts.enabled;
     tr["enable_hotkeys"]   = ts.enable_hotkeys;
+    tr["read_only"]        = (standalone || !ak::battle_trainer::IsTrainerAllowed());
     tr["il2cpp_ready"]     = ts.il2cpp_ready;
     tr["hooks_installed"]  = ts.hooks_installed;
     tr["active_hooks"]     = ts.active_hooks;
@@ -361,30 +704,43 @@ std::string BuildSnapshotPayload()
 std::string BuildStatusPayload()
 {
     std::string mode, adminUrl, uiDir;
+    bool standalone = false;
     {
         std::lock_guard<std::mutex> lk(g_mu);
-        mode     = g_modeStr;
-        adminUrl = g_adminUrl;
-        uiDir    = g_uiDir;
+        mode       = g_modeStr;
+        standalone = g_standaloneMode;
+        adminUrl   = g_adminUrl;
+        uiDir      = g_uiDir;
     }
     ak::json::Value st = ak::json::Value::MakeObject();
-    st["ok"]          = true;
-    st["schema"]      = 1;
-    st["mode"]        = mode;
-    st["port"]        = (int)g_port.load(std::memory_order_relaxed);
-    st["pid"]         = (int64_t)GetCurrentProcessId();
-    st["admin_url"]   = adminUrl;
-    st["ui_ready"]    = !uiDir.empty();
-    st["hud_visible"] = ak::dps_meter::IsVisible();
+    st["ok"]              = true;
+    st["schema"]          = 1;
+    st["mode"]            = mode;
+    st["standalone_mode"] = standalone;
+    st["trainer_allowed"] = (!standalone && ak::battle_trainer::IsTrainerAllowed());
+    st["port"]            = (int)g_port.load(std::memory_order_relaxed);
+    st["pid"]             = (int64_t)GetCurrentProcessId();
+    st["admin_url"]       = adminUrl;
+    st["ui_ready"]        = !uiDir.empty();
+    st["hud_visible"]     = ak::dps_meter::IsVisible();
     return ak::json::Dump(st);
 }
 
-std::string HandleTrainerStatePost(const std::string &body)
+HttpReply HandleTrainerStatePost(const std::string &body, bool standalone)
 {
+    if (standalone || !ak::battle_trainer::IsTrainerAllowed())
+    {
+        return HttpReply{403, "Forbidden", "application/json; charset=utf-8",
+                         "{\"ok\":false,\"error\":\"disabled_in_standalone_mode\"}"};
+    }
+
     ak::json::Value req;
     std::string err;
     if (!ak::json::Parse(body, req, &err) || !req.IsObject())
-        return "{\"ok\":false,\"error\":\"invalid_json\"}";
+    {
+        return HttpReply{400, "Bad Request", "application/json; charset=utf-8",
+                         "{\"ok\":false,\"error\":\"invalid_json\"}"};
+    }
 
     auto st = ak::battle_trainer::GetState();
     auto setBool = [&](const char *k, bool &dst) {
@@ -424,186 +780,247 @@ std::string HandleTrainerStatePost(const std::string &body)
     if (!ak::dps_meter::IsOfflineMode())
         ak::gm_store::PushTrainerState(req);
 
-    return "{\"ok\":true}";
+    return HttpReply{200, "OK", "application/json; charset=utf-8", "{\"ok\":true}"};
 }
 
-std::string HandleTrainerCommandPost(const std::string &body)
+HttpReply HandleTrainerCommandPost(const std::string &body, bool standalone)
 {
     ak::json::Value req;
     if (!ak::json::Parse(body, req) || !req.IsObject())
-        return "{\"ok\":false,\"error\":\"invalid_json\"}";
+    {
+        return HttpReply{400, "Bad Request", "application/json; charset=utf-8",
+                         "{\"ok\":false,\"error\":\"invalid_json\"}"};
+    }
 
     std::string cmd = req.GetString("command");
+    if (cmd == "reload_illusts")
+    {
+        ak::illust_fallback::ReloadConfigAndClearCache();
+        ak::json::Value resp = ak::json::Value::MakeObject();
+        resp["ok"]      = true;
+        resp["command"] = cmd;
+        return HttpReply{200, "OK", "application/json; charset=utf-8", ak::json::Dump(resp)};
+    }
+
+    if (cmd != "kill_all_enemies" && cmd != "win_battle" && cmd != "reset_defaults")
+    {
+        return HttpReply{400, "Bad Request", "application/json; charset=utf-8",
+                         "{\"ok\":false,\"error\":\"unknown_command\"}"};
+    }
+
+    if (standalone || !ak::battle_trainer::IsTrainerAllowed())
+    {
+        return HttpReply{403, "Forbidden", "application/json; charset=utf-8",
+                         "{\"ok\":false,\"error\":\"disabled_in_standalone_mode\"}"};
+    }
+
     bool ok = false;
     if (cmd == "kill_all_enemies")
+    {
         ok = ak::battle_trainer::TriggerKillAllEnemies();
+    }
     else if (cmd == "win_battle")
+    {
         ok = ak::battle_trainer::TriggerWinBattle();
+    }
     else if (cmd == "reset_defaults")
     {
         ak::battle_trainer::ResetLocalDefaults();
+        if (!ak::dps_meter::IsOfflineMode())
+        {
+            ak::json::Value p = ak::json::Value::MakeObject();
+            p["reset"] = true;
+            ak::gm_store::PushTrainerState(p);
+        }
         ok = true;
     }
-    else if (cmd == "reload_illusts")
-    {
-        ak::illust_fallback::ReloadConfigAndClearCache();
-        ok = true;
-    }
-    else
-        return "{\"ok\":false,\"error\":\"unknown_command\"}";
 
     ak::json::Value resp = ak::json::Value::MakeObject();
     resp["ok"]      = ok;
     resp["command"] = cmd;
-    return ak::json::Dump(resp);
+    if (!ok)
+    {
+        resp["error"] = "not_in_battle";
+        return HttpReply{409, "Conflict", "application/json; charset=utf-8", ak::json::Dump(resp)};
+    }
+    return HttpReply{200, "OK", "application/json; charset=utf-8", ak::json::Dump(resp)};
 }
 
-// Returns true if socket was upgraded to SSE (caller must NOT close it).
-bool HandleHttpRequest(SOCKET sock, const std::string &raw, std::vector<SseClient> &sseClients)
+// Returns true if socket was upgraded to SSE (caller must remove pc from pending WITHOUT closing sock).
+bool HandleHttpRequest(PendingConn &pc, const ParsedHttpReq &req,
+                       std::vector<SseClient> &sseClients,
+                       uint16_t boundPort, const std::string &sessionToken, bool standalone)
 {
-    size_t hdrEnd = raw.find("\r\n\r\n");
-    if (hdrEnd == std::string::npos)
-    {
-        SendHttpResponse(sock, 400, "Bad Request", "application/json", "{\"ok\":false}");
-        return false;
-    }
+    const bool hasForeignOrigin = !req.origin.empty() && !IsAllowedLoopbackOrigin(req.origin, boundPort);
 
-    size_t lineEnd = raw.find("\r\n");
-    std::string reqLine = raw.substr(0, lineEnd);
-    std::string method, target;
+    if (req.method == "OPTIONS")
     {
-        size_t sp1 = reqLine.find(' ');
-        if (sp1 == std::string::npos)
+        if (hasForeignOrigin)
         {
-            SendHttpResponse(sock, 400, "Bad Request", "application/json", "{\"ok\":false}");
+            QueueHttpResponse(pc, 403, "Forbidden", "application/json; charset=utf-8",
+                              "{\"ok\":false,\"error\":\"forbidden_origin\"}", "", boundPort);
             return false;
         }
-        method = reqLine.substr(0, sp1);
-        size_t sp2 = reqLine.find(' ', sp1 + 1);
-        target = (sp2 == std::string::npos) ? reqLine.substr(sp1 + 1) : reqLine.substr(sp1 + 1, sp2 - sp1 - 1);
-    }
-
-    std::string path = target;
-    size_t qpos = path.find('?');
-    if (qpos != std::string::npos)
-        path = path.substr(0, qpos);
-
-    std::string body = raw.substr(hdrEnd + 4);
-
-    if (method == "OPTIONS")
-    {
-        SendHttpResponse(sock, 204, "No Content", "text/plain", "");
+        QueueHttpResponse(pc, 204, "No Content", "text/plain", "", req.origin, boundPort);
         return false;
     }
 
-    if (method == "GET" && path == "/api/live/status")
+    // T5-P0-4: Enforce non-foreign Origin + per-session token on ALL mutating requests (POST / DELETE).
+    if (req.method == "POST" || req.method == "DELETE")
     {
-        SendHttpResponse(sock, 200, "OK", "application/json; charset=utf-8", BuildStatusPayload());
+        if (hasForeignOrigin)
+        {
+            QueueHttpResponse(pc, 403, "Forbidden", "application/json; charset=utf-8",
+                              "{\"ok\":false,\"error\":\"forbidden_origin\"}", "", boundPort);
+            return false;
+        }
+        if (!ConstantTimeEquals(req.bridge_token, sessionToken))
+        {
+            QueueHttpResponse(pc, 403, "Forbidden", "application/json; charset=utf-8",
+                              "{\"ok\":false,\"error\":\"invalid_bridge_token\"}", req.origin, boundPort);
+            return false;
+        }
+    }
+
+    if (req.method == "GET" && req.path == "/api/live/status")
+    {
+        QueueHttpResponse(pc, 200, "OK", "application/json; charset=utf-8",
+                          BuildStatusPayload(), req.origin, boundPort);
         return false;
     }
 
-    if (method == "GET" && path == "/api/live/snapshot")
+    if (req.method == "GET" && req.path == "/api/live/snapshot")
     {
-        SendHttpResponse(sock, 200, "OK", "application/json; charset=utf-8", BuildSnapshotPayload());
+        QueueHttpResponse(pc, 200, "OK", "application/json; charset=utf-8",
+                          BuildSnapshotPayload(), req.origin, boundPort);
         return false;
     }
 
-    if (method == "GET" && path == "/api/live/stream")
+    if (req.method == "GET" && req.path == "/api/live/stream")
     {
+        if (hasForeignOrigin)
+        {
+            QueueHttpResponse(pc, 403, "Forbidden", "application/json; charset=utf-8",
+                              "{\"ok\":false,\"error\":\"forbidden_origin\"}", "", boundPort);
+            return false;
+        }
         if (sseClients.size() >= kMaxSseClients)
         {
             closesocket(sseClients.front().sock);
             sseClients.erase(sseClients.begin());
         }
-        const char *sseHdr =
+
+        std::string sseInit =
             "HTTP/1.1 200 OK\r\n"
             "Content-Type: text/event-stream; charset=utf-8\r\n"
             "Cache-Control: no-cache\r\n"
-            "Connection: keep-alive\r\n"
-            "Access-Control-Allow-Origin: *\r\n"
-            "\r\n";
-        if (!SendAllNonBlocking(sock, sseHdr, std::strlen(sseHdr)))
-            return false;
+            "Connection: keep-alive\r\n";
+        if (!req.origin.empty() && IsAllowedLoopbackOrigin(req.origin, boundPort))
+        {
+            sseInit += "Access-Control-Allow-Origin: " + req.origin + "\r\n";
+            sseInit += "Vary: Origin\r\n";
+        }
+        sseInit += "\r\n";
+        sseInit += "event: snapshot\ndata: " + BuildSnapshotPayload() + "\n\n";
 
-        std::string initEvt = "event: snapshot\ndata: " + BuildSnapshotPayload() + "\n\n";
-        if (!SendAllNonBlocking(sock, initEvt.data(), initEvt.size()))
+        SseClient sc;
+        sc.sock         = pc.sock;
+        sc.tx           = std::move(sseInit);
+        sc.tx_off       = 0;
+        sc.last_ping_ms = GetTickCount64();
+        if (!FlushTx(sc.sock, sc.tx, sc.tx_off))
+        {
+            pc.tx.clear();
+            pc.tx_off = 0;
+            pc.sending = true;
+            pc.tx_tried = true;
             return false;
+        }
 
-        sseClients.push_back(SseClient{sock, GetTickCount64()});
+        sseClients.push_back(std::move(sc));
         return true;
     }
 
-    if (method == "POST" && path == "/api/live/dps/reset")
+    if (req.method == "POST" && req.path == "/api/live/dps/reset")
     {
         ak::dps_meter::Reset();
-        SendHttpResponse(sock, 200, "OK", "application/json; charset=utf-8", "{\"ok\":true}");
+        QueueHttpResponse(pc, 200, "OK", "application/json; charset=utf-8",
+                          "{\"ok\":true}", req.origin, boundPort);
         return false;
     }
 
-    if (method == "POST" && path == "/api/live/dps/hud")
+    if (req.method == "POST" && req.path == "/api/live/dps/hud")
     {
-        ak::json::Value req;
-        if (ak::json::Parse(body, req) && req.IsObject() && req.Has("visible"))
-            ak::dps_meter::SetVisible(req.GetBool("visible", true));
+        ak::json::Value bodyObj;
+        if (ak::json::Parse(req.body, bodyObj) && bodyObj.IsObject() && bodyObj.Has("visible"))
+            ak::dps_meter::SetVisible(bodyObj.GetBool("visible", true));
         else
             ak::dps_meter::SetVisible(!ak::dps_meter::IsVisible());
         ak::json::Value resp = ak::json::Value::MakeObject();
         resp["ok"]      = true;
         resp["visible"] = ak::dps_meter::IsVisible();
-        SendHttpResponse(sock, 200, "OK", "application/json; charset=utf-8", ak::json::Dump(resp));
+        QueueHttpResponse(pc, 200, "OK", "application/json; charset=utf-8",
+                          ak::json::Dump(resp), req.origin, boundPort);
         return false;
     }
 
-    if (method == "POST" && path == "/api/live/trainer/state")
+    if (req.method == "POST" && req.path == "/api/live/trainer/state")
     {
-        SendHttpResponse(sock, 200, "OK", "application/json; charset=utf-8", HandleTrainerStatePost(body));
+        HttpReply r = HandleTrainerStatePost(req.body, standalone);
+        QueueHttpResponse(pc, r.code, r.status, r.content_type, r.body, req.origin, boundPort);
         return false;
     }
 
-    if (method == "POST" && path == "/api/live/trainer/command")
+    if (req.method == "POST" && req.path == "/api/live/trainer/command")
     {
-        SendHttpResponse(sock, 200, "OK", "application/json; charset=utf-8", HandleTrainerCommandPost(body));
+        HttpReply r = HandleTrainerCommandPost(req.body, standalone);
+        QueueHttpResponse(pc, r.code, r.status, r.content_type, r.body, req.origin, boundPort);
         return false;
     }
 
-    if (method == "GET" && path == "/api/live/history")
+    if (req.method == "GET" && req.path == "/api/live/history")
     {
-        SendHttpResponse(sock, 200, "OK", "application/json; charset=utf-8", ak::dps_meter::ListLocalHistoryJson());
+        QueueHttpResponse(pc, 200, "OK", "application/json; charset=utf-8",
+                          ak::dps_meter::ListLocalHistoryJson(), req.origin, boundPort);
         return false;
     }
 
     const std::string histPrefix = "/api/live/history/";
-    if (path.rfind(histPrefix, 0) == 0)
+    if (req.path.rfind(histPrefix, 0) == 0)
     {
-        std::string id = path.substr(histPrefix.size());
-        if (method == "GET")
+        std::string id = req.path.substr(histPrefix.size());
+        if (req.method == "GET")
         {
             std::string doc = ak::dps_meter::ReadLocalHistoryJson(id);
             if (doc.empty())
-                SendHttpResponse(sock, 404, "Not Found", "application/json; charset=utf-8", "{\"ok\":false,\"error\":\"not_found\"}");
+                QueueHttpResponse(pc, 404, "Not Found", "application/json; charset=utf-8",
+                                  "{\"ok\":false,\"error\":\"not_found\"}", req.origin, boundPort);
             else
-                SendHttpResponse(sock, 200, "OK", "application/json; charset=utf-8", doc);
+                QueueHttpResponse(pc, 200, "OK", "application/json; charset=utf-8",
+                                  doc, req.origin, boundPort);
             return false;
         }
-        if (method == "DELETE")
+        if (req.method == "DELETE")
         {
             bool del = ak::dps_meter::DeleteLocalHistory(id);
-            SendHttpResponse(sock, del ? 200 : 404, del ? "OK" : "Not Found",
-                             "application/json; charset=utf-8",
-                             del ? "{\"ok\":true}" : "{\"ok\":false,\"error\":\"not_found\"}");
+            QueueHttpResponse(pc, del ? 200 : 404, del ? "OK" : "Not Found",
+                              "application/json; charset=utf-8",
+                              del ? "{\"ok\":true}" : "{\"ok\":false,\"error\":\"not_found\"}",
+                              req.origin, boundPort);
             return false;
         }
     }
 
     // Serve static Web UI files from ak-ui/
-    if (method == "GET")
+    if (req.method == "GET")
     {
         std::string uiDir;
         {
             std::lock_guard<std::mutex> lk(g_mu);
             uiDir = g_uiDir;
         }
-        std::string rel = (path == "/" || path.empty()) ? "index.html" : path.substr(1);
+        std::string rel = (req.path == "/" || req.path.empty()) ? "index.html" : req.path.substr(1);
+        const bool isIndexHtml = (ToLowerAscii(rel) == "index.html");
         if (!uiDir.empty() && IsSafeRelPath(rel))
         {
             std::string full = uiDir + "\\";
@@ -612,48 +1029,31 @@ bool HandleHttpRequest(SOCKET sock, const std::string &raw, std::vector<SseClien
             std::string content;
             if (ReadFileBytes(full, content))
             {
-                SendHttpResponse(sock, 200, "OK", GuessContentType(rel), content);
+                if (isIndexHtml)
+                    content = InjectBridgeTokenMeta(content, sessionToken);
+                QueueHttpResponse(pc, 200, "OK", GuessContentType(rel), content, req.origin, boundPort);
                 return false;
             }
         }
-        if (path == "/" || path.empty())
+        if (req.path == "/" || req.path.empty())
         {
-            const std::string fallback =
-                "<!doctype html><meta charset=utf-8><title>ArknightsCS Local Bridge</title>"
+            std::string fallback =
+                "<!doctype html><head><meta charset=utf-8>"
+                "<title>ArknightsCS Local Bridge</title></head>"
                 "<body style='background:#0b0f17;color:#e5eef9;font-family:sans-serif;padding:24px'>"
                 "<h2>ArknightsCS Local Bridge Ready</h2>"
                 "<p>UI assets folder (<code>ak-ui/index.html</code>) not found, but API is live:</p>"
                 "<ul><li><a style='color:#38bdf8' href='/api/live/status'>/api/live/status</a></li>"
                 "<li><a style='color:#38bdf8' href='/api/live/snapshot'>/api/live/snapshot</a></li></ul></body>";
-            SendHttpResponse(sock, 200, "OK", "text/html; charset=utf-8", fallback);
+            fallback = InjectBridgeTokenMeta(fallback, sessionToken);
+            QueueHttpResponse(pc, 200, "OK", "text/html; charset=utf-8", fallback, req.origin, boundPort);
             return false;
         }
     }
 
-    SendHttpResponse(sock, 404, "Not Found", "application/json; charset=utf-8", "{\"ok\":false,\"error\":\"not_found\"}");
+    QueueHttpResponse(pc, 404, "Not Found", "application/json; charset=utf-8",
+                      "{\"ok\":false,\"error\":\"not_found\"}", req.origin, boundPort);
     return false;
-}
-
-bool RequestComplete(const std::string &rx)
-{
-    size_t hdrEnd = rx.find("\r\n\r\n");
-    if (hdrEnd == std::string::npos)
-        return false;
-
-    size_t contentLen = 0;
-    std::string hdr = rx.substr(0, hdrEnd);
-    std::string lower = hdr;
-    for (char &c : lower)
-        c = (char)std::tolower((unsigned char)c);
-    size_t clPos = lower.find("content-length:");
-    if (clPos != std::string::npos)
-    {
-        size_t valStart = clPos + 15;
-        while (valStart < lower.size() && (lower[valStart] == ' ' || lower[valStart] == '\t'))
-            ++valStart;
-        contentLen = (size_t)std::strtoull(lower.c_str() + valStart, nullptr, 10);
-    }
-    return rx.size() >= hdrEnd + 4 + contentLen;
 }
 
 DWORD WINAPI BridgeThreadProc(LPVOID)
@@ -666,6 +1066,17 @@ DWORD WINAPI BridgeThreadProc(LPVOID)
         return 0;
     }
 
+    std::string sessionToken;
+    std::string modeStr, uiDir;
+    bool standalone = false;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        sessionToken = g_sessionToken;
+        modeStr      = g_modeStr;
+        uiDir        = g_uiDir;
+        standalone   = g_standaloneMode;
+    }
+
     SOCKET lsock = INVALID_SOCKET;
     uint16_t boundPort = 0;
     for (uint16_t i = 0; i < kPortScanCount && !g_stop.load(std::memory_order_acquire); ++i)
@@ -674,8 +1085,9 @@ DWORD WINAPI BridgeThreadProc(LPVOID)
         SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
         if (s == INVALID_SOCKET)
             continue;
-        BOOL reuse = TRUE;
-        setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char *)&reuse, sizeof(reuse));
+        // T5-P0-4: Exclusive port ownership on Windows prevents port hijacking & enables multi-instance port scan
+        BOOL excl = TRUE;
+        setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char *)&excl, sizeof(excl));
         sockaddr_in addr = {};
         addr.sin_family      = AF_INET;
         addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -699,15 +1111,12 @@ DWORD WINAPI BridgeThreadProc(LPVOID)
         return 0;
     }
 
-    {
-        std::lock_guard<std::mutex> lk(g_mu);
-        g_listenSock = lsock;
-    }
     g_port.store(boundPort, std::memory_order_release);
     g_running.store(true, std::memory_order_release);
-    WriteBridgeStateFile(boundPort);
-    Log("[local_bridge] listening on http://127.0.0.1:%u (mode=%s, ui_dir=%s)",
-        (unsigned)boundPort, g_modeStr.c_str(), g_uiDir.empty() ? "<none>" : g_uiDir.c_str());
+    WriteBridgeStateFile(boundPort, sessionToken);
+    Log("[local_bridge] listening on http://127.0.0.1:%u (mode=%s, standalone=%d, ui_dir=%s)",
+        (unsigned)boundPort, modeStr.c_str(), standalone ? 1 : 0,
+        uiDir.empty() ? "<none>" : uiDir.c_str());
 
     std::vector<PendingConn> pending;
     std::vector<SseClient>   sseClients;
@@ -716,18 +1125,42 @@ DWORD WINAPI BridgeThreadProc(LPVOID)
     while (!g_stop.load(std::memory_order_acquire))
     {
         fd_set rfds;
+        fd_set wfds;
         FD_ZERO(&rfds);
+        FD_ZERO(&wfds);
         FD_SET(lsock, &rfds);
+
+        bool hasWritable = false;
         for (const auto &pc : pending)
-            FD_SET(pc.sock, &rfds);
+        {
+            if (pc.sending)
+            {
+                if (pc.tx_off < pc.tx.size())
+                {
+                    FD_SET(pc.sock, &wfds);
+                    hasWritable = true;
+                }
+            }
+            else
+            {
+                FD_SET(pc.sock, &rfds);
+            }
+        }
         for (const auto &sc : sseClients)
+        {
             FD_SET(sc.sock, &rfds);
+            if (sc.tx_off < sc.tx.size())
+            {
+                FD_SET(sc.sock, &wfds);
+                hasWritable = true;
+            }
+        }
 
         timeval tv = {};
         tv.tv_sec  = 0;
         tv.tv_usec = 80 * 1000; // 80ms tick
 
-        int ready = select(0, &rfds, nullptr, nullptr, &tv);
+        int ready = select(0, &rfds, hasWritable ? &wfds : nullptr, nullptr, &tv);
         if (g_stop.load(std::memory_order_acquire))
             break;
 
@@ -747,34 +1180,55 @@ DWORD WINAPI BridgeThreadProc(LPVOID)
                 }
                 else
                 {
-                    pending.push_back(PendingConn{cs, {}, nowMs});
+                    PendingConn pc;
+                    pc.sock             = cs;
+                    pc.accepted_ms      = nowMs;
+                    pc.last_activity_ms = nowMs;
+                    pending.push_back(std::move(pc));
                 }
             }
         }
 
-        // Service pending HTTP requests
+        // Service pending HTTP requests & queued non-blocking responses
         for (size_t i = 0; i < pending.size(); )
         {
             PendingConn &pc = pending[i];
             bool closeIt = false;
-            if (ready > 0 && FD_ISSET(pc.sock, &rfds))
+
+            if (!pc.sending && ready > 0 && FD_ISSET(pc.sock, &rfds))
             {
                 char buf[4096];
                 int n = recv(pc.sock, buf, sizeof(buf), 0);
                 if (n > 0)
                 {
+                    pc.last_activity_ms = nowMs;
                     pc.rx.append(buf, (size_t)n);
-                    if (pc.rx.size() > kMaxReqBytes)
-                        closeIt = true;
-                    else if (RequestComplete(pc.rx))
+                    ParsedHttpReq parsed;
+                    ParseState st = ParseHttpRequest(pc.rx, parsed);
+                    if (st == ParseState::Complete)
                     {
-                        bool upgraded = HandleHttpRequest(pc.sock, pc.rx, sseClients);
+                        bool upgraded = HandleHttpRequest(pc, parsed, sseClients,
+                                                          boundPort, sessionToken, standalone);
                         if (upgraded)
                         {
                             pending.erase(pending.begin() + (ptrdiff_t)i);
                             continue;
                         }
-                        closeIt = true;
+                    }
+                    else if (st == ParseState::BadRequest)
+                    {
+                        QueueHttpResponse(pc, 400, "Bad Request", "application/json; charset=utf-8",
+                                          "{\"ok\":false,\"error\":\"bad_request\"}", "", boundPort);
+                    }
+                    else if (st == ParseState::PayloadTooLarge)
+                    {
+                        QueueHttpResponse(pc, 413, "Payload Too Large", "application/json; charset=utf-8",
+                                          "{\"ok\":false,\"error\":\"payload_too_large\"}", "", boundPort);
+                    }
+                    else if (st == ParseState::NotImplemented)
+                    {
+                        QueueHttpResponse(pc, 501, "Not Implemented", "application/json; charset=utf-8",
+                                          "{\"ok\":false,\"error\":\"transfer_encoding_not_supported\"}", "", boundPort);
                     }
                 }
                 else if (n == 0 || WSAGetLastError() != WSAEWOULDBLOCK)
@@ -782,8 +1236,36 @@ DWORD WINAPI BridgeThreadProc(LPVOID)
                     closeIt = true;
                 }
             }
-            if (!closeIt && nowMs - pc.accepted_ms > 5000)
-                closeIt = true;
+
+            if (!closeIt && pc.sending)
+            {
+                bool shouldFlush = (!pc.tx_tried) || (ready > 0 && hasWritable && FD_ISSET(pc.sock, &wfds));
+                if (shouldFlush)
+                {
+                    pc.tx_tried = true;
+                    bool progressed = false;
+                    if (!FlushTx(pc.sock, pc.tx, pc.tx_off, &progressed))
+                    {
+                        closeIt = true;
+                    }
+                    else if (progressed)
+                    {
+                        pc.last_activity_ms = nowMs;
+                    }
+                }
+                if (!closeIt && pc.tx_off >= pc.tx.size())
+                {
+                    shutdown(pc.sock, SD_SEND);
+                    closeIt = true;
+                }
+            }
+
+            if (!closeIt)
+            {
+                uint64_t timeout = pc.sending ? kPendingWriteTimeout : kPendingReadTimeout;
+                if (nowMs - pc.last_activity_ms > timeout)
+                    closeIt = true;
+            }
 
             if (closeIt)
             {
@@ -796,24 +1278,34 @@ DWORD WINAPI BridgeThreadProc(LPVOID)
             }
         }
 
-        // Detect closed SSE clients
+        // Flush pending SSE tx buffers and detect closed SSE clients
         for (size_t i = 0; i < sseClients.size(); )
         {
+            bool dropIt = false;
             if (ready > 0 && FD_ISSET(sseClients[i].sock, &rfds))
             {
                 char tmp[64];
                 int n = recv(sseClients[i].sock, tmp, sizeof(tmp), 0);
                 if (n <= 0 && (n == 0 || WSAGetLastError() != WSAEWOULDBLOCK))
-                {
-                    closesocket(sseClients[i].sock);
-                    sseClients.erase(sseClients.begin() + (ptrdiff_t)i);
-                    continue;
-                }
+                    dropIt = true;
             }
-            ++i;
+            if (!dropIt && ready > 0 && hasWritable && FD_ISSET(sseClients[i].sock, &wfds))
+            {
+                if (!FlushTx(sseClients[i].sock, sseClients[i].tx, sseClients[i].tx_off))
+                    dropIt = true;
+            }
+            if (dropIt)
+            {
+                closesocket(sseClients[i].sock);
+                sseClients.erase(sseClients.begin() + (ptrdiff_t)i);
+            }
+            else
+            {
+                ++i;
+            }
         }
 
-        // Broadcast SSE snapshots (200ms in battle, 1000ms idle)
+        // Broadcast SSE snapshots via per-client non-blocking tx queue (200ms in battle, 1000ms idle)
         if (!sseClients.empty())
         {
             uint64_t intervalMs = ak::dps_meter::IsInBattle() ? 200ULL : 1000ULL;
@@ -823,9 +1315,20 @@ DWORD WINAPI BridgeThreadProc(LPVOID)
                 std::string frame = "event: snapshot\ndata: " + BuildSnapshotPayload() + "\n\n";
                 for (size_t i = 0; i < sseClients.size(); )
                 {
-                    if (!SendAllNonBlocking(sseClients[i].sock, frame.data(), frame.size()))
+                    SseClient &sc = sseClients[i];
+                    size_t queued = sc.tx.size() - sc.tx_off;
+                    if (queued > kMaxSseTxBacklog)
                     {
-                        closesocket(sseClients[i].sock);
+                        // Stalled client cannot drain; disconnect cleanly without blocking other clients
+                        closesocket(sc.sock);
+                        sseClients.erase(sseClients.begin() + (ptrdiff_t)i);
+                        continue;
+                    }
+                    if (queued + frame.size() <= kMaxSseTxBacklog)
+                        sc.tx.append(frame);
+                    if (!FlushTx(sc.sock, sc.tx, sc.tx_off))
+                    {
+                        closesocket(sc.sock);
                         sseClients.erase(sseClients.begin() + (ptrdiff_t)i);
                     }
                     else
@@ -842,14 +1345,8 @@ DWORD WINAPI BridgeThreadProc(LPVOID)
     for (auto &sc : sseClients)
         closesocket(sc.sock);
 
-    {
-        std::lock_guard<std::mutex> lk(g_mu);
-        if (g_listenSock != INVALID_SOCKET)
-        {
-            closesocket(g_listenSock);
-            g_listenSock = INVALID_SOCKET;
-        }
-    }
+    // T5-P0-6: Close listening socket strictly on its owning BridgeThreadProc thread
+    closesocket(lsock);
 
     CleanupBridgeStateFile();
     g_port.store(0, std::memory_order_release);
@@ -869,8 +1366,10 @@ bool Start(const AkConfig *cfg)
 
     g_stop.store(false, std::memory_order_release);
     g_shutdownClean.store(true, std::memory_order_release);
-    g_modeStr  = (cfg && (cfg->standalone_mode != 0 || cfg->enable_admin_sync == 0)) ? "standalone" : "full";
-    g_adminUrl = (cfg && cfg->admin_url[0]) ? std::string(cfg->admin_url) : "http://127.0.0.1:8444";
+    g_standaloneMode = (cfg && cfg->standalone_mode != 0);
+    g_modeStr        = (cfg && (cfg->standalone_mode != 0 || cfg->enable_admin_sync == 0)) ? "standalone" : "full";
+    g_adminUrl       = (cfg && cfg->admin_url[0]) ? std::string(cfg->admin_url) : "http://127.0.0.1:8444";
+    g_sessionToken   = GenerateSessionTokenHex();
     ResolveUiDirectories(cfg);
 
     g_thread = CreateThread(nullptr, 0, BridgeThreadProc, nullptr, 0, nullptr);
@@ -889,22 +1388,22 @@ void Shutdown()
     HANDLE th = nullptr;
     {
         std::lock_guard<std::mutex> lk(g_mu);
-        if (g_listenSock != INVALID_SOCKET)
-        {
-            closesocket(g_listenSock);
-            g_listenSock = INVALID_SOCKET;
-        }
         th = g_thread;
     }
 
+    // T5-P0-6: Do NOT closesocket() cross-thread; BridgeThreadProc exits within <=80ms select() timeout
+    // and closes its own listening socket cleanly.
     if (th)
     {
         DWORD wr = WaitForSingleObject(th, 3000);
         if (wr == WAIT_OBJECT_0)
         {
             std::lock_guard<std::mutex> lk(g_mu);
-            CloseHandle(g_thread);
-            g_thread = nullptr;
+            if (g_thread == th)
+            {
+                CloseHandle(g_thread);
+                g_thread = nullptr;
+            }
             g_shutdownClean.store(true, std::memory_order_release);
         }
         else

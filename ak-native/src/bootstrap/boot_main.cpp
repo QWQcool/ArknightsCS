@@ -7,7 +7,7 @@
 //   - Early Qt5Network.dll hook (qt_net_hook.cpp)
 //   - Optional DX11 Present + ImGui 1.91.0 overlay (ONLY when enable_imgui != 0)
 //   - Exit guard (WM_CLOSE/WM_DESTROY subclass + watchdog)
-//   - Shadow-copy hot reloader for ak_mod.dll (Ctrl+Shift+R or Status button)
+//   - Shadow-copy hot reloader for ak_mod.dll (Ctrl+Alt+Shift+R or Status button)
 // ============================================================================
 #include <windows.h>
 #include <cstdarg>
@@ -44,16 +44,31 @@ volatile LONG    g_reloadRequested = 0;
 volatile LONG    g_shutdownDone = 0;
 volatile LONG    g_dx11Enabled = 0;
 
+SRWLOCK          g_cfgLock = SRWLOCK_INIT;
 AkConfig         g_cfg = {};
 char             g_iniPathA[MAX_PATH] = { 0 };
 wchar_t          g_logPathW[MAX_PATH] = { 0 };
 HWND             g_headlessHwnd = nullptr;
 
+bool IsGameProcessForeground()
+{
+    HWND fg = GetForegroundWindow();
+    if (!fg) return false;
+    DWORD fgPid = 0;
+    GetWindowThreadProcessId(fg, &fgPid);
+    return fgPid == GetCurrentProcessId();
+}
+
 void UpdateLogPath()
 {
+    char baseDirA[sizeof(g_cfg.base_dir)] = { 0 };
+    AcquireSRWLockShared(&g_cfgLock);
+    strncpy(baseDirA, g_cfg.base_dir, sizeof(baseDirA) - 1);
+    ReleaseSRWLockShared(&g_cfgLock);
+
     wchar_t baseW[MAX_PATH] = { 0 };
-    if (g_cfg.base_dir[0])
-        MultiByteToWideChar(CP_UTF8, 0, g_cfg.base_dir, -1, baseW, MAX_PATH);
+    if (baseDirA[0])
+        MultiByteToWideChar(CP_UTF8, 0, baseDirA, -1, baseW, MAX_PATH);
     if (!baseW[0])
         GetTempPathW(MAX_PATH, baseW);
     size_t n = wcslen(baseW);
@@ -156,9 +171,13 @@ void BootPanelBegin(bool *open)
 {
     ImGui::SetNextWindowSize(ImVec2(MOD_PANEL_W, MOD_PANEL_H), ImGuiCond_FirstUseEver);
     ImGui::SetNextWindowBgAlpha(0.93f);
+    int toggleKey = VK_INSERT;
+    AcquireSRWLockShared(&g_cfgLock);
+    toggleKey = g_cfg.toggle_key;
+    ReleaseSRWLockShared(&g_cfgLock);
     char title[128];
     char keyName[32];
-    BootVkToName(g_cfg.toggle_key, keyName, sizeof(keyName));
+    BootVkToName(toggleKey, keyName, sizeof(keyName));
     _snprintf_s(title, sizeof(title), _TRUNCATE, "ArknightsCS Native [%s]###ak_native_main", keyName);
     ImGui::Begin(title, open, ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings);
     ImGui::PushTextWrapPos(0.0f);
@@ -170,11 +189,17 @@ void DrawStatusTab()
     ModLoader_GetStatus(&modSt);
     AkQtNetStatus qtSt = {};
     AkQtNetHook_GetStatus(&qtSt);
+    AkConfig cfgSnap = {};
+    char iniSnap[MAX_PATH] = { 0 };
+    AcquireSRWLockShared(&g_cfgLock);
+    cfgSnap = g_cfg;
+    strncpy(iniSnap, g_iniPathA, sizeof(iniSnap) - 1);
+    ReleaseSRWLockShared(&g_cfgLock);
 
     ImGui::TextColored(ImVec4(0.45f, 0.85f, 0.55f, 1.0f),
                        "ArknightsCS Native Dual-DLL (Scheme C Improved) | ABI v%d", AK_ABI_VERSION);
     ImGui::SameLine();
-    if (ImGui::Button("热重载 ak_mod.dll (Ctrl+Shift+R)"))
+    if (ImGui::Button("热重载 ak_mod.dll (Ctrl+Alt+Shift+R)"))
         InterlockedExchange(&g_reloadRequested, 1);
 
     ImGui::Separator();
@@ -195,19 +220,19 @@ void DrawStatusTab()
     ImGui::TextDisabled("  %s", qtSt.note);
 
     ImGui::Separator();
-    ImGui::Text("配置文件        : %s", g_iniPathA[0] ? g_iniPathA : "(默认配置，未找到 ak_native.ini)");
-    if (g_cfg.standalone_mode != 0)
+    ImGui::Text("配置文件        : %s", iniSnap[0] ? iniSnap : "(默认配置，未找到 ak_native.ini)");
+    if (cfgSnap.standalone_mode != 0)
         ImGui::TextColored(ImVec4(0.45f, 0.85f, 0.55f, 1.0f),
-                           "运行模式        : 独立/官服模式 (无私服/无 :8444)");
-    ImGui::Text("  server_url           = %s", g_cfg.server_url);
-    ImGui::Text("  admin_url            = %s", g_cfg.admin_url);
-    ImGui::Text("  custom_illust_dir    = %s", g_cfg.custom_illust_dir);
-    ImGui::Text("  mod_dll_path         = %s", g_cfg.mod_dll_path);
-    ImGui::Text("  base_dir             = %s", g_cfg.base_dir);
+                           "运行模式        : 独立/官服模式 (无私服/无 :8444/禁写修改器)");
+    ImGui::Text("  server_url           = %s", cfgSnap.server_url);
+    ImGui::Text("  admin_url            = %s", cfgSnap.admin_url);
+    ImGui::Text("  custom_illust_dir    = %s", cfgSnap.custom_illust_dir);
+    ImGui::Text("  mod_dll_path         = %s", cfgSnap.mod_dll_path);
+    ImGui::Text("  base_dir             = %s", cfgSnap.base_dir);
     ImGui::Text("  switches             = imgui:%d standalone:%d admin_sync:%d net:%d illust:%d trainer:%d delay:%dms",
-                g_cfg.enable_imgui, g_cfg.standalone_mode, g_cfg.enable_admin_sync,
-                g_cfg.enable_net_redirect, g_cfg.enable_illust_fallback,
-                g_cfg.enable_battle_trainer, g_cfg.native_delay_ms);
+                cfgSnap.enable_imgui, cfgSnap.standalone_mode, cfgSnap.enable_admin_sync,
+                cfgSnap.enable_net_redirect, cfgSnap.enable_illust_fallback,
+                cfgSnap.enable_battle_trainer, cfgSnap.native_delay_ms);
 }
 
 void BootPanelDraw()
@@ -257,25 +282,47 @@ void BootShutdownAll(bool fromExitGuard)
     ExitGuard_Detach();
 
     InterlockedExchange(&g_workerStop, 1);
-    if (g_workerThread && GetCurrentThreadId() != GetThreadId(g_workerThread))
+    bool workerStopped = true;
+    HANDLE worker = (HANDLE)InterlockedCompareExchangePointer((PVOID *)&g_workerThread, nullptr, nullptr);
+    if (worker)
     {
-        DWORD waitRc = WaitForSingleObject(g_workerThread, 3000);
-        if (waitRc == WAIT_OBJECT_0)
+        if (GetCurrentThreadId() != GetThreadId(worker))
         {
-            CloseHandle(g_workerThread);
-            g_workerThread = nullptr;
+            DWORD waitRc = WaitForSingleObject(worker, 10000);
+            if (waitRc == WAIT_OBJECT_0)
+            {
+                if (InterlockedCompareExchangePointer((PVOID *)&g_workerThread, nullptr, worker) == worker)
+                    CloseHandle(worker);
+            }
+            else
+            {
+                workerStopped = false;
+                LogRaw("[boot] WARN: BootWorkerThread did not exit within 10s (rc=%lu)", (unsigned long)waitRc);
+            }
         }
         else
         {
-            LogRaw("[boot] WARN: BootWorkerThread did not exit within 3s (rc=%lu)", (unsigned long)waitRc);
+            workerStopped = false;
+            LogRaw("[boot] WARN: BootShutdownAll called on BootWorkerThread itself");
         }
     }
 
-    ModLoader_Shutdown();
+    bool modClean = ModLoader_Shutdown();
     AkQtNetHook_Shutdown();
 
     if (g_dx11Enabled)
-        UiShutdown();
+    {
+        if (workerStopped && modClean)
+        {
+            UiShutdown();
+        }
+        else
+        {
+            LogRaw("[boot] WARN: skipping UiShutdown() to avoid ImGuiContext UAF (workerStopped=%d modClean=%d)",
+                   workerStopped ? 1 : 0, modClean ? 1 : 0);
+            UiDetachNoWait();
+        }
+    }
 
     InterlockedExchange(&g_bootLoaded, 0);
 
@@ -340,34 +387,41 @@ AkBootApi BuildBootApi()
 
 DWORD WINAPI BootWorkerThread(LPVOID)
 {
-    bool hasIni = BootConfigLoad(g_bootMod, &g_cfg, g_iniPathA, sizeof(g_iniPathA));
+    AkConfig initCfg = {};
+    char initIniA[MAX_PATH] = { 0 };
+    bool hasIni = BootConfigLoad(g_bootMod, &initCfg, initIniA, sizeof(initIniA));
+    AcquireSRWLockExclusive(&g_cfgLock);
+    g_cfg = initCfg;
+    strncpy(g_iniPathA, initIniA, sizeof(g_iniPathA) - 1);
+    g_iniPathA[sizeof(g_iniPathA) - 1] = 0;
+    ReleaseSRWLockExclusive(&g_cfgLock);
     UpdateLogPath();
 
     LogRaw("=== ak_bootstrap.dll started (ABI v%d, pid=%lu) ===",
            AK_ABI_VERSION, (unsigned long)GetCurrentProcessId());
     LogRaw("[boot] config=%s base_dir=%s server=%s admin=%s imgui=%d standalone=%d admin_sync=%d net=%d trainer=%d",
-           hasIni ? g_iniPathA : "(defaults)", g_cfg.base_dir,
-           g_cfg.server_url, g_cfg.admin_url, g_cfg.enable_imgui,
-           g_cfg.standalone_mode, g_cfg.enable_admin_sync,
-           g_cfg.enable_net_redirect, g_cfg.enable_battle_trainer);
+           hasIni ? initIniA : "(defaults)", initCfg.base_dir,
+           initCfg.server_url, initCfg.admin_url, initCfg.enable_imgui,
+           initCfg.standalone_mode, initCfg.enable_admin_sync,
+           initCfg.enable_net_redirect, initCfg.enable_battle_trainer);
 
     // 1. Register exit guard handler BEFORE installing DX11 overlay
     ExitGuard_SetHandler(&BootExitCleanup);
 
     // 2. Early Qt5Network hook
-    AkQtNetHook_Install(&g_cfg);
+    AkQtNetHook_Install(&initCfg);
 
     // 3. Conditionally install DX11 Present + ImGui overlay ONLY when enable_imgui != 0
-    if (g_cfg.enable_imgui != 0)
+    if (initCfg.enable_imgui != 0)
     {
         InterlockedExchange(&g_dx11Enabled, 1);
-        UiSetToggleKey(g_cfg.toggle_key);
+        UiSetToggleKey(initCfg.toggle_key);
         UiSetHooks(BootPanelBegin, BootPanelDraw, BootPanelEnd);
         UiSetOverlayDrawHook(BootFrameHook);
         if (UiOverlayInstall())
         {
             char keyName[32];
-            BootVkToName(g_cfg.toggle_key, keyName, sizeof(keyName));
+            BootVkToName(initCfg.toggle_key, keyName, sizeof(keyName));
             LogRaw("[boot] DX11 ImGui overlay installed (press %s to toggle)", keyName);
         }
         else
@@ -385,11 +439,11 @@ DWORD WINAPI BootWorkerThread(LPVOID)
     // 4. Initialize shadow-copy hot reloader and load ak_mod.dll
     AkBootApi api = BuildBootApi();
     ModLoader_Init(&api);
-    ModLoader_LoadOrReload(&g_cfg);
+    ModLoader_LoadOrReload(&initCfg);
 
     // 5. Main worker loop (100ms slice):
     //    - Poll Qt5Network late load
-    //    - Watch Ctrl+Shift+R hotkey for hot reload
+    //    - Watch Ctrl+Alt+Shift+R hotkey for hot reload (foreground game process only)
     //    - Service reload requests (re-reads ak_native.ini + reloads ak_mod.dll)
     //    - Drive AkMod_Tick()
     bool prevReloadChord = false;
@@ -401,14 +455,15 @@ DWORD WINAPI BootWorkerThread(LPVOID)
 
         AkQtNetHook_Poll();
 
-        // Edge-detect Ctrl+Shift+R
+        // Edge-detect Ctrl+Alt+Shift+R only when this game process is in the foreground
         bool ctrl  = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+        bool alt   = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
         bool shift = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
         bool keyR  = (GetAsyncKeyState('R') & 0x8000) != 0;
-        bool chord = ctrl && shift && keyR;
-        if (chord && !prevReloadChord)
+        bool chord = ctrl && alt && shift && keyR;
+        if (chord && !prevReloadChord && IsGameProcessForeground())
         {
-            LogRaw("[boot] Ctrl+Shift+R detected -> scheduling ak_mod.dll hot reload");
+            LogRaw("[boot] Ctrl+Alt+Shift+R detected -> scheduling ak_mod.dll hot reload");
             InterlockedExchange(&g_reloadRequested, 1);
         }
         prevReloadChord = chord;
@@ -416,15 +471,44 @@ DWORD WINAPI BootWorkerThread(LPVOID)
         if (InterlockedExchange(&g_reloadRequested, 0) == 1)
         {
             LogRaw("[boot] Hot reloading ak_mod.dll...");
-            // Re-read ak_native.ini so config edits apply on reload (preserve DX11 hook state)
+            AkConfig prevCfg = {};
+            AcquireSRWLockShared(&g_cfgLock);
+            prevCfg = g_cfg;
+            ReleaseSRWLockShared(&g_cfgLock);
+
+            // Re-read ak_native.ini so config edits apply on reload (preserve DX11 hook state & standalone latch)
             AkConfig nextCfg = {};
-            int prevImgui = g_cfg.enable_imgui;
-            BootConfigLoad(g_bootMod, &nextCfg, g_iniPathA, sizeof(g_iniPathA));
-            nextCfg.enable_imgui = prevImgui;
-            g_cfg = nextCfg;
-            UiSetToggleKey(g_cfg.toggle_key);
-            AkQtNetHook_UpdateConfig(&g_cfg);
-            ModLoader_LoadOrReload(&g_cfg);
+            char nextIniA[MAX_PATH] = { 0 };
+            if (BootConfigLoad(g_bootMod, &nextCfg, nextIniA, sizeof(nextIniA)))
+            {
+                nextCfg.enable_imgui = prevCfg.enable_imgui;
+                if (prevCfg.standalone_mode != 0 && nextCfg.standalone_mode == 0)
+                {
+                    LogRaw("[boot] WARN: refusing to downgrade standalone_mode 1 -> 0 during hot reload; keeping standalone safety enabled");
+                    nextCfg.standalone_mode = 1;
+                    nextCfg.enable_net_redirect = 0;
+                    nextCfg.enable_admin_sync = 0;
+                    nextCfg.enable_battle_trainer = 0;
+                }
+                AcquireSRWLockExclusive(&g_cfgLock);
+                g_cfg = nextCfg;
+                strncpy(g_iniPathA, nextIniA, sizeof(g_iniPathA) - 1);
+                g_iniPathA[sizeof(g_iniPathA) - 1] = 0;
+                ReleaseSRWLockExclusive(&g_cfgLock);
+            }
+            else
+            {
+                LogRaw("[boot] WARN: BootConfigLoad failed during hot reload; preserving previous configuration");
+            }
+
+            AkConfig reloadCfg = {};
+            AcquireSRWLockShared(&g_cfgLock);
+            reloadCfg = g_cfg;
+            ReleaseSRWLockShared(&g_cfgLock);
+
+            UiSetToggleKey(reloadCfg.toggle_key);
+            AkQtNetHook_UpdateConfig(&reloadCfg);
+            ModLoader_LoadOrReload(&reloadCfg);
         }
 
         ModLoader_Tick();

@@ -103,11 +103,17 @@
   let reqSeq = 0;
   let saveTimer = 0;
   let latestSettingsSaveReqId = "";
+  let localSettingsRev = 0;
+  let savedSettingsRev = 0;
+  let settingsHydrated = false;
+  const saveReqRevs = new Map();
+  const stateReqStartRev = new Map();
   let restoreConfirmTimer = 0;
   let restoreConfirming = false;
   let heroLoadToken = 0;
   let bgLoadToken = 0;
   let pendingDropPath = "";
+  let pendingDropToken = "";
   let quoteIndex = 0;
   let activePanel = ""; // "" | "dock" | "studio" | "settings"
   let activeStudioTab = "operators"; // "operators" | "scenes" | "custom"
@@ -117,15 +123,28 @@
   let opRenderLimit = 60;
   let logOpen = false;
   let pureMode = false;
+  let pureModePreviousFocus = null;
   let initialSidebarApplied = false;
   let unlockBannerDismissed = false;
   let lastPokeMs = 0;
   let isHeroDragging = false;
+  let pendingPokeTimer = 0;
+  let cancelActiveHeroDrag = () => {};
   let transformHudTimer = 0;
   let subtitleFadeTimer = 0;
+  let spineLoadGen = 0;
 
   let particleEngine = null;
   let spineStage = null;
+
+  const DOUBLE_CLICK_DELAY_MS = 260;
+
+  // Locally created blob URLs & failure/attempt guards
+  const localBlobUrls = new Set();
+  const failedSpineLoadKeys = new Set();
+  const failedSpineCharartAttempted = new Set();
+  const voiceFetchAttempted = new Set();
+  const voiceFetchInFlight = new Set();
 
   // Preview query overrides (used for browser preview & headless Chromium QA)
   const previewHints = {
@@ -200,6 +219,7 @@
     loadingCharartId: "",
     loadingHomebgId: "",
     activeSpineBaseKey: "",
+    pendingSpineBaseKey: "",
     activeHomebgSuggestedGlass: ""
   };
 
@@ -214,6 +234,46 @@
     const n = Number(val);
     if (!Number.isFinite(n)) return fallback;
     return Math.min(max, Math.max(min, n));
+  }
+
+  function isApprovedLocalHost(hostname) {
+    const h = String(hostname || "").toLowerCase();
+    return (
+      h === "127.0.0.1" ||
+      h === "localhost" ||
+      h === "[::1]" ||
+      h === "::1" ||
+      h === "aklauncher.localhost"
+    );
+  }
+
+  function isApprovedLocalUrl(rawUrl) {
+    const s = String(rawUrl || "").trim();
+    if (!s || s.startsWith("//")) return false;
+    if (s.startsWith("blob:")) {
+      return localBlobUrls.has(s);
+    }
+    try {
+      const u = new URL(s, global.location.origin);
+      if (u.protocol === "aklauncher:") {
+        return true;
+      }
+      if (u.protocol === "http:") {
+        return isApprovedLocalHost(u.hostname);
+      }
+      if (u.protocol === "file:") {
+        return global.location.protocol === "file:";
+      }
+      return false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function sanitizeLocalMediaUrl(rawUrl) {
+    const s = String(rawUrl || "").trim();
+    if (!s) return "";
+    return isApprovedLocalUrl(s) ? s : "";
   }
 
   function cloneSettings(src) {
@@ -236,9 +296,9 @@
         typeof s.theme === "string" && THEMES && THEMES.map[s.theme]
           ? s.theme
           : DEFAULT_SETTINGS.theme,
-      custom_bg_url: typeof s.custom_bg_url === "string" ? s.custom_bg_url : "",
+      custom_bg_url: typeof s.custom_bg_url === "string" ? sanitizeLocalMediaUrl(s.custom_bg_url) : "",
       custom_bg_kind: typeof s.custom_bg_kind === "string" ? s.custom_bg_kind : "",
-      custom_hero_url: typeof s.custom_hero_url === "string" ? s.custom_hero_url : "",
+      custom_hero_url: typeof s.custom_hero_url === "string" ? sanitizeLocalMediaUrl(s.custom_hero_url) : "",
       hide_hero: Boolean(s.hide_hero),
       popout_enabled: s.popout_enabled === undefined ? true : Boolean(s.popout_enabled),
       parallax_enabled: s.parallax_enabled === undefined ? true : Boolean(s.parallax_enabled),
@@ -358,6 +418,13 @@
    * ========================================================================== */
   function sendIpc(payload) {
     const msg = Object.assign({ reqId: `req_${++reqSeq}` }, payload);
+    if (msg.type === "get_state") {
+      stateReqStartRev.set(msg.reqId, localSettingsRev);
+      if (stateReqStartRev.size > 64) {
+        const oldestKey = stateReqStartRev.keys().next().value;
+        stateReqStartRev.delete(oldestKey);
+      }
+    }
     if (HAS_NATIVE_IPC) {
       try {
         global.ipc.postMessage(JSON.stringify(msg));
@@ -1074,26 +1141,33 @@
     switch (msg.type) {
       case "state": {
         const payload = msg.state && typeof msg.state === "object" ? msg.state : msg;
-        applyFullState(payload);
+        applyFullState(payload, msg.reqId || "");
         break;
       }
       case "settings_saved": {
+        const reqRev = msg.reqId && saveReqRevs.has(msg.reqId) ? saveReqRevs.get(msg.reqId) : 0;
+        if (msg.reqId) saveReqRevs.delete(msg.reqId);
         if (msg.ok === false) {
           const errText = msg.message || msg.error || "保存设置失败";
           appendLog("settings", errText, "error");
           showToast(errText, "err");
           break;
         }
-        // Ignore stale save replies if a newer edit/drag is already pending or sent
+        if (reqRev > savedSettingsRev) {
+          savedSettingsRev = reqRev;
+        }
+        // Ignore stale save replies unless this reply covers the latest local edit
         if (
           isHeroDragging ||
           saveTimer ||
+          reqRev < localSettingsRev ||
           (msg.reqId && latestSettingsSaveReqId && msg.reqId !== latestSettingsSaveReqId)
         ) {
           break;
         }
         if (msg.settings && typeof msg.settings === "object") {
           appState.settings = cloneSettings(msg.settings);
+          settingsHydrated = true;
           renderVisualStage();
           renderControlsFromSettings();
         }
@@ -1244,7 +1318,8 @@
         dom.dropOverlay.classList.add("is-hidden");
         const filePath =
           msg.path || (Array.isArray(msg.paths) && msg.paths.length > 0 ? msg.paths[0] : "");
-        handleNativeFileDropped(filePath);
+        const dropToken = typeof msg.drop_token === "string" ? msg.drop_token : "";
+        handleNativeFileDropped(filePath, dropToken);
         break;
       }
       default:
@@ -1252,7 +1327,10 @@
     }
   }
 
-  function applyFullState(s) {
+  function applyFullState(s, reqId) {
+    const reqStartRev = reqId && stateReqStartRev.has(reqId) ? stateReqStartRev.get(reqId) : undefined;
+    if (reqId) stateReqStartRev.delete(reqId);
+
     if (typeof s.repo_root === "string") appState.repo_root = s.repo_root;
     if (typeof s.exe_path === "string") appState.exe_path = s.exe_path;
     if (typeof s.exe_exists === "boolean") appState.exe_exists = s.exe_exists;
@@ -1281,14 +1359,24 @@
             ? { task: s.active_task, percent: 50, label: `正在执行 ${s.active_task}...` }
             : null;
     }
+    let settingsApplied = false;
     if (s.settings && typeof s.settings === "object") {
-      const nextSettings = cloneSettings(s.settings);
-      // Preserve live in-progress hero drag / pending debounced transform edits across 8s state polls
-      if (isHeroDragging || saveTimer) {
-        nextSettings.hero_transform = Object.assign({}, appState.settings.hero_transform);
-      }
-      appState.settings = nextSettings;
-      if (!appState.settings.exe_path && appState.exe_path) {
+      const hasDirtySettings =
+        isHeroDragging || Boolean(saveTimer) || localSettingsRev > savedSettingsRev;
+      const isStaleForSettings =
+        (reqStartRev !== undefined && reqStartRev < localSettingsRev) ||
+        (reqStartRev === undefined && localSettingsRev > savedSettingsRev);
+      const canApplySettings =
+        (!settingsHydrated && localSettingsRev === 0) ||
+        (!hasDirtySettings && !isStaleForSettings);
+      if (canApplySettings) {
+        appState.settings = cloneSettings(s.settings);
+        if (!appState.settings.exe_path && appState.exe_path) {
+          appState.settings.exe_path = appState.exe_path;
+        }
+        settingsHydrated = true;
+        settingsApplied = true;
+      } else if (!appState.settings.exe_path && appState.exe_path) {
         appState.settings.exe_path = appState.exe_path;
       }
     }
@@ -1298,7 +1386,18 @@
       appState.companion = Object.assign({}, appState.companion, s.companion);
     }
 
-    renderAll();
+    if (settingsApplied) {
+      renderAll();
+    } else {
+      renderEnvAndStatus();
+      renderCompanionButtons();
+      renderSlots();
+      renderMediaGalleries();
+      renderTaskProgress();
+      renderCatalogCounts();
+      renderCatalogOnboardingState();
+      renderCacheSizeBadge();
+    }
 
     // Honor settings.sidebar_default_open (default false) once on initial state hydration
     if (!initialSidebarApplied) {
@@ -1493,23 +1592,54 @@
     sendIpc({ type: "ak_extract_homebg", id, force: Boolean(force) });
   }
 
+  function isValidVoiceEntry(entry) {
+    return Boolean(
+      entry &&
+        entry.manifest &&
+        Array.isArray(entry.manifest.clips) &&
+        entry.manifest.clips.length > 0
+    );
+  }
+
+  function showTerraFallbackQuote() {
+    const quotes = THEMES.terraDefaultQuotes || [];
+    if (quotes.length > 0) {
+      quoteIndex = (quoteIndex + 1) % quotes.length;
+      dom.quoteThemeTag.textContent = "舰桥通讯";
+      dom.quoteText.textContent = quotes[quoteIndex];
+      showSubtitleBubble(3200);
+    }
+  }
+
   function ensureVoiceLoaded(charId, lang, autoPlayKind) {
-    if (!charId || !hasOfficialVisualAccess()) return;
+    if (!charId || !hasOfficialVisualAccess()) return false;
     const useLang = lang || appState.settings.voice_lang || "cn";
     const key = `${charId}|${useLang}`;
-    if (voiceCache.has(key)) {
-      if (autoPlayKind) {
-        playOperatorVoice(autoPlayKind, false);
+    const cached = voiceCache.get(key);
+    if (cached) {
+      if (!isValidVoiceEntry(cached)) {
+        voiceCache.delete(key);
       } else {
-        syncNameplateSubtitleFromVoice();
+        if (autoPlayKind) {
+          playOperatorVoice(autoPlayKind, false, true);
+        } else {
+          syncNameplateSubtitleFromVoice();
+        }
+        return true;
       }
-      return;
     }
+    // Permit at most one extraction attempt per key until cache clear to avoid infinite loops
+    if (voiceFetchInFlight.has(key) || voiceFetchAttempted.has(key)) {
+      return false;
+    }
+    voiceFetchInFlight.add(key);
+    voiceFetchAttempted.add(key);
     if (autoPlayKind) {
       pendingVoicePlay.key = key;
       pendingVoicePlay.kind = autoPlayKind;
     }
     sendIpc({ type: "ak_extract_voice", char_id: charId, lang: useLang });
+    return true;
   }
 
   function handleAkDyncharReady(msg) {
@@ -1530,8 +1660,20 @@
       return;
     }
 
+    const cleanBase = sanitizeLocalMediaUrl(ensureTrailingSlash(msg.base_url));
+    if (!cleanBase) {
+      appendLog("assets", `动态立绘 ${msg.id || ""} 返回非法资源地址`, "error");
+      return;
+    }
+
+    if (!msg.cached) {
+      for (const k of Array.from(failedSpineLoadKeys)) {
+        if (k.startsWith(`${cleanBase}|`)) failedSpineLoadKeys.delete(k);
+      }
+    }
+
     dyncharCache.set(msg.id, {
-      base_url: ensureTrailingSlash(msg.base_url),
+      base_url: cleanBase,
       manifest: msg.manifest
     });
 
@@ -1567,8 +1709,14 @@
       return;
     }
 
+    const cleanBase = sanitizeLocalMediaUrl(ensureTrailingSlash(msg.base_url));
+    if (!cleanBase) {
+      appendLog("assets", `静态立绘 ${msg.id || ""} 返回非法资源地址`, "error");
+      return;
+    }
+
     charartCache.set(msg.id, {
-      base_url: ensureTrailingSlash(msg.base_url),
+      base_url: cleanBase,
       manifest: msg.manifest
     });
 
@@ -1597,8 +1745,14 @@
       return;
     }
 
+    const cleanUrl = sanitizeLocalMediaUrl(msg.url);
+    if (!cleanUrl) {
+      appendLog("assets", `泰拉场景 ${msg.id || ""} 返回非法资源地址`, "error");
+      return;
+    }
+
     homebgCache.set(msg.id, {
-      url: msg.url,
+      url: cleanUrl,
       manifest: msg.manifest || {}
     });
 
@@ -1612,23 +1766,51 @@
   }
 
   function handleAkVoiceReady(msg) {
-    if (msg.ok === false || !msg.manifest) {
+    const resolvedLang = msg.lang || "cn";
+    const resolvedKey = `${msg.char_id}|${resolvedLang}`;
+    const requestedKey =
+      msg.requested_lang && msg.requested_lang !== resolvedLang
+        ? `${msg.char_id}|${msg.requested_lang}`
+        : "";
+
+    voiceFetchInFlight.delete(resolvedKey);
+    if (requestedKey) voiceFetchInFlight.delete(requestedKey);
+
+    const hasClips = Boolean(
+      msg.ok !== false &&
+        msg.manifest &&
+        Array.isArray(msg.manifest.clips) &&
+        msg.manifest.clips.length > 0
+    );
+
+    if (!hasClips) {
+      voiceCache.delete(resolvedKey);
+      if (requestedKey) voiceCache.delete(requestedKey);
+      voiceFetchAttempted.add(resolvedKey);
+      if (requestedKey) voiceFetchAttempted.add(requestedKey);
+      if (
+        pendingVoicePlay.key &&
+        (pendingVoicePlay.key === resolvedKey || pendingVoicePlay.key === requestedKey)
+      ) {
+        pendingVoicePlay.key = "";
+        pendingVoicePlay.kind = "";
+        showTerraFallbackQuote();
+      }
       if (msg.error) {
-        appendLog("voice", `干员语音 ${msg.char_id || ""} (${msg.lang || "cn"}) 不可用: ${msg.error}`, "warn");
+        appendLog("voice", `干员语音 ${msg.char_id || ""} (${resolvedLang}) 不可用: ${msg.error}`, "warn");
       }
       return;
     }
+
+    const cleanBase = msg.base_url ? sanitizeLocalMediaUrl(ensureTrailingSlash(msg.base_url)) : "";
     const entry = {
-      base_url: ensureTrailingSlash(msg.base_url || ""),
+      base_url: cleanBase,
       manifest: msg.manifest
     };
-    const resolvedLang = msg.lang || "cn";
-    const resolvedKey = `${msg.char_id}|${resolvedLang}`;
     voiceCache.set(resolvedKey, entry);
 
     const matchedKeys = [resolvedKey];
-    if (msg.requested_lang && msg.requested_lang !== resolvedLang) {
-      const requestedKey = `${msg.char_id}|${msg.requested_lang}`;
+    if (requestedKey) {
       voiceCache.set(requestedKey, entry);
       matchedKeys.push(requestedKey);
     }
@@ -1640,7 +1822,7 @@
         const kind = pendingVoicePlay.kind;
         pendingVoicePlay.key = "";
         pendingVoicePlay.kind = "";
-        playOperatorVoice(kind, false);
+        playOperatorVoice(kind, false, true);
       } else {
         syncNameplateSubtitleFromVoice();
       }
@@ -1658,7 +1840,14 @@
     charartCache.clear();
     homebgCache.clear();
     voiceCache.clear();
+    failedSpineLoadKeys.clear();
+    failedSpineCharartAttempted.clear();
+    voiceFetchAttempted.clear();
+    voiceFetchInFlight.clear();
+    spineLoadGen += 1;
     appState.activeSpineBaseKey = "";
+    appState.pendingSpineBaseKey = "";
+    if (spineStage) spineStage.unload();
     appState.ak_cache_bytes = Number(msg.remaining_bytes) || 0;
     renderCacheSizeBadge();
     showToast(`已清理本地素材缓存，释放 ${formatBytes(msg.freed_bytes || 0)}`, "ok");
@@ -1668,43 +1857,124 @@
     }
   }
 
+  function getSpineLoadKey(entry) {
+    if (!entry || !entry.base_url || !entry.manifest) return "";
+    const skel = entry.manifest.skel_file || "model.skel";
+    const gen = entry.manifest.generation ? String(entry.manifest.generation) : "";
+    return `${entry.base_url}|${skel}|${gen}`;
+  }
+
+  function activateSpineStaticFallback(dynId) {
+    const s = appState.settings;
+    if (s.hide_hero || s.visual_mode !== "ak_spine" || s.ak_dynchar_id !== dynId) {
+      return;
+    }
+    if (spineStage) {
+      spineStage.setVisible(false);
+    }
+    dom.viewport.classList.remove("is-spine-active");
+
+    const entry = dyncharCache.get(dynId);
+    const charId =
+      (entry && entry.manifest && entry.manifest.char_id) || getActiveOperatorCharId();
+    const theme = THEMES.get(s.theme);
+    let fallbackSrc = theme.heroPath;
+
+    if (charId) {
+      const ca = charartCache.get(charId);
+      if (ca && ca.manifest && Array.isArray(ca.manifest.variants) && ca.manifest.variants.length > 0) {
+        const v =
+          ca.manifest.variants.find((item) => item.key === ca.manifest.default_variant) ||
+          ca.manifest.variants[0];
+        if (v && v.file) {
+          fallbackSrc = joinCacheUrl(ca.base_url, v.file);
+        }
+      } else if (
+        hasOfficialVisualAccess() &&
+        !failedSpineCharartAttempted.has(charId) &&
+        appState.loadingCharartId !== charId
+      ) {
+        failedSpineCharartAttempted.add(charId);
+        requestExtractCharart(charId, false);
+      }
+    }
+
+    loadHeroImage(fallbackSrc);
+  }
+
   function mountCachedSpine(id) {
     if (!spineStage || !spineStage.isRuntimeReady()) return;
     const entry = dyncharCache.get(id);
     if (!entry || !entry.base_url || !entry.manifest) return;
 
-    const loadKey = `${entry.base_url}|${entry.manifest.skel_file || "model.skel"}`;
+    const loadKey = getSpineLoadKey(entry);
+    if (!loadKey) return;
+
+    // Suppress infinite retries for a failed asset generation; show static fallback cleanly
+    if (failedSpineLoadKeys.has(loadKey)) {
+      activateSpineStaticFallback(id);
+      return;
+    }
+
     spineStage.setTransform(appState.settings.hero_transform);
     spineStage.setPopoutEnabled(appState.settings.popout_enabled);
     spineStage.setSpeed(appState.settings.spine_anim_speed);
 
-    if (appState.activeSpineBaseKey === loadKey && spineStage.hasActiveModel()) {
+    if (
+      appState.activeSpineBaseKey === loadKey &&
+      spineStage.hasActiveModel() &&
+      spineStage.getActiveKey() === loadKey
+    ) {
       spineStage.setVisible(true);
       dom.viewport.classList.add("is-spine-active");
+      dom.heroImg.classList.add("is-hidden");
       dom.heroFallbackAura.classList.add("is-hidden");
       return;
     }
 
-    appState.activeSpineBaseKey = loadKey;
+    if (appState.pendingSpineBaseKey === loadKey) {
+      return;
+    }
+
+    const reqGen = ++spineLoadGen;
+    const reqId = id;
+    appState.pendingSpineBaseKey = loadKey;
+
     spineStage
       .load(entry.base_url, entry.manifest)
       .then((res) => {
-        if (res && res.stale) return;
-        if (
-          appState.settings.visual_mode === "ak_spine" &&
-          !appState.settings.hide_hero
-        ) {
-          dom.viewport.classList.add("is-spine-active");
-          dom.heroImg.classList.add("is-hidden");
-          dom.heroFallbackAura.classList.add("is-hidden");
-          spineStage.setVisible(true);
+        if (appState.pendingSpineBaseKey === loadKey) {
+          appState.pendingSpineBaseKey = "";
         }
+        if ((res && res.stale) || reqGen !== spineLoadGen) return;
+        if (
+          appState.settings.visual_mode !== "ak_spine" ||
+          appState.settings.hide_hero ||
+          appState.settings.ak_dynchar_id !== reqId
+        ) {
+          if (spineStage) spineStage.setVisible(false);
+          return;
+        }
+        appState.activeSpineBaseKey = loadKey;
+        dom.viewport.classList.add("is-spine-active");
+        dom.heroImg.classList.add("is-hidden");
+        dom.heroFallbackAura.classList.add("is-hidden");
+        spineStage.setVisible(true);
       })
       .catch((err) => {
-        appState.activeSpineBaseKey = "";
+        if (appState.pendingSpineBaseKey === loadKey) {
+          appState.pendingSpineBaseKey = "";
+        }
+        if (reqGen !== spineLoadGen) return;
+        failedSpineLoadKeys.add(loadKey);
+        if (appState.activeSpineBaseKey === loadKey) {
+          appState.activeSpineBaseKey = "";
+        }
+        if (spineStage) spineStage.setVisible(false);
         dom.viewport.classList.remove("is-spine-active");
-        appendLog("spine", `Spine 渲染异常 (${id}): ${String(err)}`, "error");
+        appendLog("spine", `Spine 渲染异常 (${reqId}): ${String(err)}`, "error");
         showToast("Spine 动态立绘渲染异常，已切换回静态后备", "warn");
+        activateSpineStaticFallback(reqId);
       });
   }
 
@@ -1826,7 +2096,7 @@
     dom.quoteText.textContent = clip.text || "博士，罗德岛随时待命。";
   }
 
-  function playOperatorVoice(preferredKind, fromPoke) {
+  function playOperatorVoice(preferredKind, fromPoke, skipReload) {
     if (!isOfficialTerraActive()) {
       const theme = THEMES.get(appState.settings.theme);
       quoteIndex = (quoteIndex + 1) % Math.max(1, theme.quotes.length);
@@ -1838,17 +2108,17 @@
 
     const cid = getActiveOperatorCharId();
     const bundle = getActiveVoiceBundle();
-    if (!bundle || !bundle.manifest || !Array.isArray(bundle.manifest.clips) || bundle.manifest.clips.length === 0) {
+    if (!isValidVoiceEntry(bundle)) {
       if (cid) {
-        ensureVoiceLoaded(cid, appState.settings.voice_lang, preferredKind || "talk");
+        const key = `${cid}|${appState.settings.voice_lang || "cn"}`;
+        if (voiceCache.has(key)) {
+          voiceCache.delete(key);
+        }
+        if (!skipReload) {
+          ensureVoiceLoaded(cid, appState.settings.voice_lang, preferredKind || "talk");
+        }
       }
-      const quotes = THEMES.terraDefaultQuotes || [];
-      if (quotes.length > 0) {
-        quoteIndex = (quoteIndex + 1) % quotes.length;
-        dom.quoteThemeTag.textContent = "舰桥通讯";
-        dom.quoteText.textContent = quotes[quoteIndex];
-        showSubtitleBubble(3200);
-      }
+      showTerraFallbackQuote();
       return;
     }
 
@@ -1875,7 +2145,11 @@
     }
 
     if (voicePlayer.audio && bundle.base_url && clip.file) {
-      const src = joinCacheUrl(bundle.base_url, clip.file);
+      const src = sanitizeLocalMediaUrl(joinCacheUrl(bundle.base_url, clip.file));
+      if (!src) {
+        showSubtitleBubble(3200);
+        return;
+      }
       showSubtitleBubble(0);
       try {
         voicePlayer.audio.pause();
@@ -1980,7 +2254,16 @@
     if (dom.valHeroScale) dom.valHeroScale.textContent = `${ht.scale.toFixed(2)}x`;
   }
 
+  function clearPendingPoke() {
+    if (pendingPokeTimer) {
+      global.clearTimeout(pendingPokeTimer);
+      pendingPokeTimer = 0;
+    }
+  }
+
   function resetHeroTransform() {
+    clearPendingPoke();
+    cancelActiveHeroDrag();
     appState.settings.hero_transform = { x: 0, y: 0, scale: 1.0, flip_x: false };
     applyHeroTransform();
     syncHeroTransformSliders();
@@ -1992,36 +2275,79 @@
   function setupHeroStageGestures() {
     let dragSession = null;
 
-    const endDrag = (e, allowPoke) => {
+    const releaseCaptureSafe = (pid) => {
+      if (pid === undefined || pid === null) return;
+      try {
+        if (!dom.heroPokeZone.hasPointerCapture || dom.heroPokeZone.hasPointerCapture(pid)) {
+          dom.heroPokeZone.releasePointerCapture(pid);
+        }
+      } catch (_) {
+        // ignore
+      }
+    };
+
+    const abortDrag = (commitIfMoved) => {
       if (!dragSession) return;
-      if (e && e.pointerId !== undefined && e.pointerId !== dragSession.pointerId) return;
       const wasMoved = dragSession.moved;
       const pid = dragSession.pointerId;
-      const upX = e ? e.clientX : dragSession.startX;
-      const upY = e ? e.clientY : dragSession.startY;
       dragSession = null;
-
-      if (wasMoved) {
-        isHeroDragging = false;
-        dom.heroPokeZone.classList.remove("is-dragging");
-        dom.viewport.classList.remove("is-hero-dragging");
-        if (spineStage) spineStage.setDragging(false);
-        try {
-          dom.heroPokeZone.releasePointerCapture(pid);
-        } catch (_) {
-          // ignore
-        }
+      isHeroDragging = false;
+      dom.heroPokeZone.classList.remove("is-dragging");
+      dom.viewport.classList.remove("is-hero-dragging");
+      if (spineStage) spineStage.setDragging(false);
+      releaseCaptureSafe(pid);
+      if (wasMoved && commitIfMoved) {
         const ht = appState.settings.hero_transform;
         showTransformHud(`位置 ${Math.round(ht.x)}, ${Math.round(ht.y)} · 双击或按 R 复位`, 1200);
         persistSettings(false);
-      } else if (allowPoke && !appState.settings.hide_hero) {
-        handleHeroStagePoke(upX, upY);
+      }
+    };
+
+    cancelActiveHeroDrag = () => abortDrag(false);
+
+    const endDrag = (e, allowPoke) => {
+      if (!dragSession) return;
+      if (e && e.pointerId !== undefined && e.pointerId !== dragSession.pointerId) return;
+      const startX = dragSession.startX;
+      const startY = dragSession.startY;
+      const upX = e ? e.clientX : startX;
+      const upY = e ? e.clientY : startY;
+      const finalDist = Math.hypot(upX - startX, upY - startY);
+      const wasMoved = dragSession.moved;
+      const exceededClickThreshold = wasMoved || finalDist >= 6;
+      const pid = dragSession.pointerId;
+      dragSession = null;
+      isHeroDragging = false;
+      dom.heroPokeZone.classList.remove("is-dragging");
+      dom.viewport.classList.remove("is-hero-dragging");
+      if (spineStage) spineStage.setDragging(false);
+      releaseCaptureSafe(pid);
+
+      if (wasMoved) {
+        const ht = appState.settings.hero_transform;
+        showTransformHud(`位置 ${Math.round(ht.x)}, ${Math.round(ht.y)} · 双击或按 R 复位`, 1200);
+        persistSettings(false);
+      } else if (allowPoke && !exceededClickThreshold && !appState.settings.hide_hero && !activePanel) {
+        if (e && e.detail >= 2) {
+          clearPendingPoke();
+          return;
+        }
+        clearPendingPoke();
+        pendingPokeTimer = global.setTimeout(() => {
+          pendingPokeTimer = 0;
+          if (!isHeroDragging && !dragSession && !activePanel && !appState.settings.hide_hero) {
+            handleHeroStagePoke(upX, upY);
+          }
+        }, DOUBLE_CLICK_DELAY_MS);
       }
     };
 
     dom.heroPokeZone.addEventListener("pointerdown", (e) => {
-      if (e.button !== 0) return;
+      if (e.button !== 0 || e.isPrimary === false) return;
       if (activePanel || appState.settings.hide_hero) return;
+      if (dragSession) {
+        abortDrag(false);
+      }
       const ht = appState.settings.hero_transform;
       dragSession = {
         pointerId: e.pointerId,
@@ -2031,24 +2357,31 @@
         origY: Number(ht.y) || 0,
         moved: false
       };
+      // Capture immediately on pointerdown so releasing outside the stage never orphans a drag
+      try {
+        dom.heroPokeZone.setPointerCapture(e.pointerId);
+      } catch (_) {
+        // ignore
+      }
     });
 
     dom.heroPokeZone.addEventListener("pointermove", (e) => {
       if (!dragSession || e.pointerId !== dragSession.pointerId) return;
+      if (e.pointerType === "mouse" && (e.buttons & 1) === 0) {
+        abortDrag(dragSession.moved);
+        return;
+      }
       const dx = e.clientX - dragSession.startX;
       const dy = e.clientY - dragSession.startY;
 
       if (!dragSession.moved && Math.hypot(dx, dy) >= 6) {
+        clearPendingPoke();
         dragSession.moved = true;
         isHeroDragging = true;
+        localSettingsRev += 1;
         dom.heroPokeZone.classList.add("is-dragging");
         dom.viewport.classList.add("is-hero-dragging");
         if (spineStage) spineStage.setDragging(true);
-        try {
-          dom.heroPokeZone.setPointerCapture(e.pointerId);
-        } catch (_) {
-          // ignore
-        }
       }
 
       if (dragSession.moved) {
@@ -2064,8 +2397,18 @@
 
     dom.heroPokeZone.addEventListener("pointerup", (e) => endDrag(e, true));
     dom.heroPokeZone.addEventListener("pointercancel", (e) => endDrag(e, false));
+    dom.heroPokeZone.addEventListener("lostpointercapture", (e) => {
+      if (dragSession && e.pointerId === dragSession.pointerId) {
+        abortDrag(dragSession.moved);
+      }
+    });
+    global.addEventListener("blur", () => {
+      clearPendingPoke();
+      abortDrag(dragSession ? dragSession.moved : false);
+    });
 
     dom.heroPokeZone.addEventListener("dblclick", (e) => {
+      clearPendingPoke();
       if (e.button !== 0 || activePanel || appState.settings.hide_hero) return;
       resetHeroTransform();
     });
@@ -2124,23 +2467,30 @@
       }
       return;
     }
-    const kind = msg.kind || (isVideoPath(msg.url) ? "video" : "image");
-    const filename = msg.filename || baseName(msg.url);
+    const cleanUrl = sanitizeLocalMediaUrl(msg.url);
+    if (!cleanUrl) {
+      const errText = "已拒绝非本地来源的自定义素材地址";
+      appendLog("media", errText, "error");
+      showToast(errText, "err");
+      return;
+    }
+    const kind = msg.kind || (isVideoPath(cleanUrl) ? "video" : "image");
+    const filename = msg.filename || baseName(cleanUrl);
 
     if (!appState.custom_media.some((m) => m.filename === filename)) {
-      appState.custom_media.unshift({ filename, url: msg.url, kind });
+      appState.custom_media.unshift({ filename, url: cleanUrl, kind });
     }
 
     const target = msg.target === "hero" && kind !== "video" ? "hero" : "bg";
     if (target === "hero") {
-      appState.settings.custom_hero_url = msg.url;
+      appState.settings.custom_hero_url = cleanUrl;
       appState.settings.hide_hero = false;
       if (appState.settings.visual_mode === "ak_spine" || appState.settings.visual_mode === "ak_static") {
         appState.settings.visual_mode = "custom";
       }
       showToast(`已更换看板立绘: ${filename}`, "ok");
     } else {
-      appState.settings.custom_bg_url = msg.url;
+      appState.settings.custom_bg_url = cleanUrl;
       appState.settings.custom_bg_kind = kind;
       showToast(`已更换${kind === "video" ? "动态视频" : ""}壁纸: ${filename}`, "ok");
     }
@@ -2175,13 +2525,16 @@
       if (dirty) {
         persistSettings(true);
         renderVisualStage();
+        if (isOfficialTerraActive()) {
+          ensureOfficialVisualsLoaded();
+        }
       }
     }
     renderMediaGalleries();
     showToast(`已删除素材: ${filename}`, "info");
   }
 
-  function handleNativeFileDropped(filePath) {
+  function handleNativeFileDropped(filePath, dropToken) {
     if (!filePath) return;
     const name = baseName(filePath);
     if (!/\.(png|jpg|jpeg|webp|gif|mp4|webm)$/i.test(name)) {
@@ -2189,10 +2542,13 @@
       return;
     }
     if (/\.(mp4|webm|gif|jpg|jpeg)$/i.test(name)) {
-      sendIpc({ type: "import_dropped_file", path: filePath, target: "bg" });
+      const payload = { type: "import_dropped_file", path: filePath, target: "bg" };
+      if (dropToken) payload.drop_token = dropToken;
+      sendIpc(payload);
       return;
     }
     pendingDropPath = filePath;
+    pendingDropToken = dropToken || "";
     dom.dropChoiceName.textContent = `已拖入 ${name}`;
     dom.dropChoiceBar.classList.remove("is-hidden");
   }
@@ -2201,16 +2557,23 @@
    * Persistence Helpers
    * ========================================================================== */
   function persistSettings(immediate) {
+    localSettingsRev += 1;
     if (saveTimer) {
       global.clearTimeout(saveTimer);
       saveTimer = 0;
     }
     const emit = () => {
       saveTimer = 0;
+      const rev = localSettingsRev;
       latestSettingsSaveReqId = sendIpc({
         type: "save_settings",
         settings: cloneSettings(appState.settings)
       });
+      saveReqRevs.set(latestSettingsSaveReqId, rev);
+      if (saveReqRevs.size > 64) {
+        const oldestKey = saveReqRevs.keys().next().value;
+        saveReqRevs.delete(oldestKey);
+      }
     };
     if (immediate) {
       emit();
@@ -2282,15 +2645,16 @@
     // Backdrop media priority: custom_bg_url -> official Terra homebg -> built-in theme bg
     let bgSrc = "";
     let isVid = false;
-    if (s.custom_bg_url) {
-      bgSrc = s.custom_bg_url;
+    const safeCustomBg = sanitizeLocalMediaUrl(s.custom_bg_url);
+    if (safeCustomBg) {
+      bgSrc = safeCustomBg;
       isVid = s.custom_bg_kind === "video" || isVideoPath(bgSrc);
     } else if (terraActive) {
       const cachedBg = homebgCache.get(s.ak_homebg_id);
       if (cachedBg && cachedBg.url) {
-        bgSrc = cachedBg.url;
+        bgSrc = sanitizeLocalMediaUrl(cachedBg.url) || theme.bgPath;
       } else if (previewHints.homebgUrl) {
-        bgSrc = previewHints.homebgUrl;
+        bgSrc = sanitizeLocalMediaUrl(previewHints.homebgUrl) || theme.bgPath;
       } else {
         bgSrc = theme.bgPath;
       }
@@ -2326,7 +2690,11 @@
         }
       }
     } else {
+      // Cancel any in-flight Spine load so leaving Spine mode cannot be undone late
+      spineLoadGen += 1;
+      appState.pendingSpineBaseKey = "";
       if (spineStage) {
+        spineStage.cancelPendingLoad();
         spineStage.setVisible(false);
       }
       dom.viewport.classList.remove("is-spine-active");
@@ -2345,7 +2713,7 @@
             }
           }
         } else if (s.custom_hero_url) {
-          heroSrc = s.custom_hero_url;
+          heroSrc = sanitizeLocalMediaUrl(s.custom_hero_url) || theme.heroPath;
         }
         loadHeroImage(heroSrc);
       }
@@ -2442,10 +2810,22 @@
     updateVoiceUiState();
   }
 
-  function loadBackdropMedia(src, isVideo) {
+  function loadBackdropMedia(rawSrc, isVideo) {
+    const src = sanitizeLocalMediaUrl(rawSrc);
     if (isVideo) {
       dom.backdropImg.classList.add("is-hidden");
       dom.backdropImg.dataset.requestedSrc = "";
+      if (!src) {
+        try {
+          dom.backdropVideo.pause();
+        } catch (_) {
+          // ignore
+        }
+        dom.backdropVideo.dataset.requestedSrc = "";
+        dom.backdropVideo.classList.add("is-hidden");
+        dom.viewport.classList.remove("has-bg-art");
+        return;
+      }
       if (dom.backdropVideo.dataset.requestedSrc !== src) {
         const token = ++bgLoadToken;
         dom.backdropVideo.dataset.requestedSrc = src;
@@ -2515,7 +2895,8 @@
     }
   }
 
-  function loadHeroImage(src) {
+  function loadHeroImage(rawSrc) {
+    const src = sanitizeLocalMediaUrl(rawSrc);
     if (!src) {
       dom.heroImg.classList.add("is-hidden");
       dom.heroFallbackAura.classList.remove("is-hidden");
@@ -2922,6 +3303,13 @@
     voicePlayer.activeClip = null;
     voicePlayer.cursor = 0;
 
+    // Allow manual retry when the user explicitly selects an operator
+    const cachedDyn = dyncharCache.get(id);
+    if (cachedDyn) {
+      const k = getSpineLoadKey(cachedDyn);
+      if (k) failedSpineLoadKeys.delete(k);
+    }
+
     appState.settings.visual_mode = "ak_spine";
     appState.settings.ak_dynchar_id = id;
     appState.settings.custom_hero_url = "";
@@ -2980,10 +3368,7 @@
     persistSettings(true);
     renderSceneCatalog();
     renderVisualStage();
-
-    if (!homebgCache.has(id)) {
-      requestExtractHomebg(id, false);
-    }
+    ensureOfficialVisualsLoaded();
   }
 
   function renderEnvAndStatus() {
@@ -3428,15 +3813,64 @@
     dom.btnOpenStudio.classList.toggle("is-active", isStudio);
   }
 
+  function syncPureModeAccessibility() {
+    if (!dom.viewport) return;
+    const hiddenGroups = dom.viewport.querySelectorAll(
+      ".topbar, .stage-bottom-bar, .stage-launch-cluster, .log-drawer, .slide-drawer, .panel-scrim, .drop-choice-bar"
+    );
+    hiddenGroups.forEach((el) => {
+      el.inert = pureMode;
+      if (pureMode) {
+        el.setAttribute("inert", "");
+      } else {
+        el.removeAttribute("inert");
+      }
+    });
+    if (dom.btnExitPure) {
+      dom.btnExitPure.inert = !pureMode;
+      if (pureMode) {
+        dom.btnExitPure.removeAttribute("inert");
+        dom.btnExitPure.removeAttribute("aria-hidden");
+      } else {
+        dom.btnExitPure.setAttribute("inert", "");
+        dom.btnExitPure.setAttribute("aria-hidden", "true");
+      }
+    }
+  }
+
   function setPureMode(enabled) {
-    pureMode = Boolean(enabled);
+    const next = Boolean(enabled);
+    if (next === pureMode) return;
+    pureMode = next;
     if (pureMode) {
+      pureModePreviousFocus =
+        document.activeElement && document.activeElement !== document.body
+          ? document.activeElement
+          : null;
       if (activePanel) setActivePanel("");
       if (logOpen) setLogDrawerOpen(false);
     }
     dom.viewport.classList.toggle("pure-mode", pureMode);
     if (dom.btnPureMode) {
       dom.btnPureMode.classList.toggle("is-active", pureMode);
+    }
+    syncPureModeAccessibility();
+
+    if (pureMode) {
+      if (dom.btnExitPure && typeof dom.btnExitPure.focus === "function") {
+        dom.btnExitPure.focus({ preventScroll: true });
+      }
+    } else {
+      const target =
+        pureModePreviousFocus &&
+        document.contains(pureModePreviousFocus) &&
+        typeof pureModePreviousFocus.focus === "function"
+          ? pureModePreviousFocus
+          : dom.btnPureMode;
+      pureModePreviousFocus = null;
+      if (target && typeof target.focus === "function") {
+        target.focus({ preventScroll: true });
+      }
     }
   }
 
@@ -3636,6 +4070,7 @@
         return;
       }
       const blobUrl = URL.createObjectURL(file);
+      localBlobUrls.add(blobUrl);
       const isVid = isVideoPath(name);
       const target =
         isVid || /\.gif$/i.test(name) || chosenTarget === "bg"
@@ -3700,6 +4135,7 @@
         } else if (!dom.dropChoiceBar.classList.contains("is-hidden")) {
           dom.dropChoiceBar.classList.add("is-hidden");
           pendingDropPath = "";
+          pendingDropToken = "";
         }
         return;
       }
@@ -4060,6 +4496,9 @@
       appState.settings.hide_hero = dom.chkHideHero.checked;
       persistSettings(true);
       renderVisualStage();
+      if (!appState.settings.hide_hero && isOfficialTerraActive()) {
+        ensureOfficialVisualsLoaded();
+      }
     });
 
     // Settings Panel Controls
@@ -4107,20 +4546,27 @@
     // Native File-Dropped Quick Choice Banner
     dom.btnDropAsHero.addEventListener("click", () => {
       if (pendingDropPath) {
-        sendIpc({ type: "import_dropped_file", path: pendingDropPath, target: "hero" });
+        const payload = { type: "import_dropped_file", path: pendingDropPath, target: "hero" };
+        if (pendingDropToken) payload.drop_token = pendingDropToken;
+        sendIpc(payload);
       }
       pendingDropPath = "";
+      pendingDropToken = "";
       dom.dropChoiceBar.classList.add("is-hidden");
     });
     dom.btnDropAsBg.addEventListener("click", () => {
       if (pendingDropPath) {
-        sendIpc({ type: "import_dropped_file", path: pendingDropPath, target: "bg" });
+        const payload = { type: "import_dropped_file", path: pendingDropPath, target: "bg" };
+        if (pendingDropToken) payload.drop_token = pendingDropToken;
+        sendIpc(payload);
       }
       pendingDropPath = "";
+      pendingDropToken = "";
       dom.dropChoiceBar.classList.add("is-hidden");
     });
     dom.btnDropCancel.addEventListener("click", () => {
       pendingDropPath = "";
+      pendingDropToken = "";
       dom.dropChoiceBar.classList.add("is-hidden");
     });
 
@@ -4167,7 +4613,8 @@
         mockStore.settings.visual_mode = "builtin";
       }
 
-      const spineBase = params.get("spine_base");
+      const spineBaseRaw = params.get("spine_base");
+      const spineBase = spineBaseRaw ? sanitizeLocalMediaUrl(spineBaseRaw) : "";
       if (spineBase) {
         previewHints.spineBase = spineBase;
         mockStore.ak_client_assets_ready = true;
@@ -4175,7 +4622,8 @@
         appState.settings.visual_mode = "ak_spine";
       }
 
-      const homebgUrl = params.get("homebg_url");
+      const homebgUrlRaw = params.get("homebg_url");
+      const homebgUrl = homebgUrlRaw ? sanitizeLocalMediaUrl(homebgUrlRaw) : "";
       if (homebgUrl) {
         previewHints.homebgUrl = homebgUrl;
         mockStore.ak_client_assets_ready = true;
@@ -4185,7 +4633,8 @@
         }
       }
 
-      const voiceBase = params.get("voice_base");
+      const voiceBaseRaw = params.get("voice_base");
+      const voiceBase = voiceBaseRaw ? sanitizeLocalMediaUrl(voiceBaseRaw) : "";
       if (voiceBase) {
         previewHints.voiceBase = voiceBase;
       }
@@ -4446,6 +4895,7 @@
     setupParallax();
     setupDragAndDrop();
     applyQueryPreviewHints();
+    syncPureModeAccessibility();
     renderAll();
     renderLogList();
 

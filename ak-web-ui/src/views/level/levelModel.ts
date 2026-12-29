@@ -521,6 +521,38 @@ export function buildLevelPayload(lv: AkLevel): Record<string, unknown> {
   };
 }
 
+export const MAX_SPAWNS = 500;
+export const MAX_SPAWN_COUNT = 500;
+export const MAX_EXPANDED_SPAWNS = 5000;
+
+export function validateSpawnLimits(spawns: AkSpawn[]): { totalUnits: number; error: string | null } {
+  if (spawns.length > MAX_SPAWNS) {
+    return {
+      totalUnits: 0,
+      error: `波次出怪组数量 (${spawns.length}) 超过上限 (${MAX_SPAWNS})`,
+    };
+  }
+  let totalUnits = 0;
+  for (let i = 0; i < spawns.length; i++) {
+    const sp = spawns[i];
+    const count = Math.round(safeNum(sp.count, 1));
+    if (!Number.isFinite(count) || count < 1 || count > MAX_SPAWN_COUNT) {
+      return {
+        totalUnits,
+        error: `出怪组 ${sp.id || `#${i + 1}`} 数量 (${count}) 超出合法范围 (1–${MAX_SPAWN_COUNT})`,
+      };
+    }
+    totalUnits += count;
+    if (totalUnits > MAX_EXPANDED_SPAWNS) {
+      return {
+        totalUnits,
+        error: `总展开敌人数 (${totalUnits}) 超过上限 (${MAX_EXPANDED_SPAWNS})`,
+      };
+    }
+  }
+  return { totalUnits, error: null };
+}
+
 export function buildArksimV2(lv: AkLevel): Record<string, unknown> {
   const payload = buildLevelPayload(lv);
   const tiles = payload.tiles as TileKey[][];
@@ -532,6 +564,11 @@ export function buildArksimV2(lv: AkLevel): Record<string, unknown> {
   }>;
   const spawns = payload.spawns as AkSpawn[];
   const options = payload.options as AkLevel["options"];
+
+  const limitCheck = validateSpawnLimits(spawns);
+  if (limitCheck.error) {
+    throw new Error(`无法导出 arksim-v2：${limitCheck.error}`);
+  }
 
   const tileRows = tiles.map((row) =>
     row.map((tk) => TILE_META[tk]?.arksimChar || "r").join(""),

@@ -1,4 +1,5 @@
-import React, { useEffect } from "react";
+import React, { useEffect, useRef } from "react";
+import { createPortal } from "react-dom";
 import { X } from "lucide-react";
 
 /* ==========================================================================
@@ -665,6 +666,166 @@ export const EmptyState: React.FC<EmptyStateProps> = ({
 );
 
 /* ==========================================================================
+   Overlay Stack, Focus Trap & Background Inert Manager (Modal + Palette)
+   ========================================================================== */
+
+interface OverlayEntry {
+  id: symbol;
+  getContainer: () => HTMLElement | null;
+  onEscape: () => void;
+}
+
+const FOCUSABLE_SELECTOR = [
+  "a[href]",
+  "button:not([disabled])",
+  "textarea:not([disabled])",
+  "input:not([disabled])",
+  "select:not([disabled])",
+  '[tabindex]:not([tabindex="-1"])',
+].join(",");
+
+const overlayStack: OverlayEntry[] = [];
+let globalOverlayListenerAttached = false;
+
+function getFocusableElements(container: HTMLElement): HTMLElement[] {
+  return Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
+    (el) => !el.hasAttribute("inert") && el.offsetParent !== null,
+  );
+}
+
+function syncOverlayInertState(): void {
+  const rootEl = document.getElementById("root");
+  if (rootEl) {
+    if (overlayStack.length > 0) {
+      rootEl.setAttribute("inert", "");
+      rootEl.setAttribute("aria-hidden", "true");
+    } else {
+      rootEl.removeAttribute("inert");
+      rootEl.removeAttribute("aria-hidden");
+    }
+  }
+  overlayStack.forEach((entry, idx) => {
+    const el = entry.getContainer();
+    if (!el) return;
+    const isTop = idx === overlayStack.length - 1;
+    if (isTop) {
+      el.removeAttribute("inert");
+      el.removeAttribute("aria-hidden");
+    } else {
+      el.setAttribute("inert", "");
+      el.setAttribute("aria-hidden", "true");
+    }
+  });
+}
+
+function handleOverlayKeyDown(e: KeyboardEvent): void {
+  if (overlayStack.length === 0) return;
+  if (e.isComposing || e.keyCode === 229) return;
+  const top = overlayStack[overlayStack.length - 1];
+  if (!top) return;
+
+  if (e.key === "Escape") {
+    e.preventDefault();
+    e.stopPropagation();
+    e.stopImmediatePropagation();
+    top.onEscape();
+    return;
+  }
+
+  if (e.key === "Tab") {
+    const container = top.getContainer();
+    if (!container) return;
+    const focusables = getFocusableElements(container);
+    if (focusables.length === 0) {
+      e.preventDefault();
+      container.focus();
+      return;
+    }
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    const active = document.activeElement as HTMLElement | null;
+    if (!active || !container.contains(active)) {
+      e.preventDefault();
+      (e.shiftKey ? last : first).focus();
+      return;
+    }
+    if (e.shiftKey && active === first) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && active === last) {
+      e.preventDefault();
+      first.focus();
+    }
+  }
+}
+
+function handleOverlayFocusIn(e: FocusEvent): void {
+  if (overlayStack.length === 0) return;
+  const top = overlayStack[overlayStack.length - 1];
+  const container = top?.getContainer();
+  if (!container) return;
+  const target = e.target as Node | null;
+  if (target && container.contains(target)) return;
+  const focusables = getFocusableElements(container);
+  (focusables[0] ?? container).focus();
+}
+
+function ensureOverlayListeners(): void {
+  if (globalOverlayListenerAttached || typeof window === "undefined") return;
+  window.addEventListener("keydown", handleOverlayKeyDown, true);
+  document.addEventListener("focusin", handleOverlayFocusIn, true);
+  globalOverlayListenerAttached = true;
+}
+
+export function useOverlayDialog(
+  open: boolean,
+  containerRef: React.RefObject<HTMLElement | null>,
+  onEscape: () => void,
+  autoFocus = true,
+): void {
+  const onEscapeRef = useRef(onEscape);
+  onEscapeRef.current = onEscape;
+
+  useEffect(() => {
+    if (!open) return;
+    ensureOverlayListeners();
+    const prevFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const entry: OverlayEntry = {
+      id: Symbol("overlay"),
+      getContainer: () => containerRef.current,
+      onEscape: () => onEscapeRef.current(),
+    };
+    overlayStack.push(entry);
+    syncOverlayInertState();
+
+    const rafId = window.requestAnimationFrame(() => {
+      syncOverlayInertState();
+      if (!autoFocus) return;
+      const container = containerRef.current;
+      if (!container) return;
+      const active = document.activeElement;
+      if (active && container.contains(active)) return;
+      const focusables = getFocusableElements(container);
+      (focusables[0] ?? container).focus();
+    });
+
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      const idx = overlayStack.findIndex((item) => item.id === entry.id);
+      if (idx >= 0) overlayStack.splice(idx, 1);
+      syncOverlayInertState();
+      if (prevFocus && prevFocus.isConnected && overlayStack.length === 0) {
+        try {
+          prevFocus.focus();
+        } catch {
+          // Ignore focus restoration errors
+        }
+      }
+    };
+  }, [open, containerRef, autoFocus]);
+}
+
+/* ==========================================================================
    Modal — Sharp Architectural Overlay Dialog
    ========================================================================== */
 
@@ -687,18 +848,12 @@ export const Modal: React.FC<ModalProps> = ({
   footer,
   children,
 }) => {
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [open, onClose]);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  useOverlayDialog(open, dialogRef, onClose, true);
 
   if (!open) return null;
 
-  return (
+  const content = (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[var(--bg-overlay)] backdrop-blur-[2px]"
       onMouseDown={(e) => {
@@ -706,7 +861,12 @@ export const Modal: React.FC<ModalProps> = ({
       }}
     >
       <div
-        className={`ak-panel ak-reticle w-full ${widthClass} max-h-[85vh] flex flex-col overflow-hidden`}
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-label={title}
+        tabIndex={-1}
+        className={`ak-panel ak-reticle w-full ${widthClass} max-h-[85vh] flex flex-col overflow-hidden outline-none`}
       >
         <div className="flex items-center justify-between gap-3 px-4 py-3 border-b border-[var(--border-default)] bg-[var(--bg-elevated)]">
           <div className="flex items-center gap-2 min-w-0">
@@ -738,4 +898,6 @@ export const Modal: React.FC<ModalProps> = ({
       </div>
     </div>
   );
+
+  return typeof document !== "undefined" ? createPortal(content, document.body) : content;
 };

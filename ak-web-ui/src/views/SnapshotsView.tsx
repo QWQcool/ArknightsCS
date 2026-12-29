@@ -10,6 +10,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { api, fmtTime, qp } from "../api/client";
+import { toDisplayFloorNum } from "../api/directorApi";
 import {
   branchSnapshot,
   getSnapshotTree,
@@ -81,20 +82,67 @@ function synthesizeFallbackTree(playerId: string, list: Rlv2SnapshotItem[]): Sna
   const chronological = [...list].sort(
     (a, b) => (a.created_at ?? 0) - (b.created_at ?? 0) || a.id.localeCompare(b.id),
   );
-  const nodes: SnapshotTreeNode[] = chronological.map((s, idx) => ({
+  const byId = new Map<string, Rlv2SnapshotItem>(chronological.map((s) => [s.id, s]));
+  const parentMap = new Map<string, string | null>();
+  const childrenMap = new Map<string, string[]>();
+
+  for (const s of chronological) {
+    childrenMap.set(s.id, []);
+  }
+  for (const s of chronological) {
+    const pid =
+      s.parent_id && s.parent_id !== s.id && byId.has(s.parent_id) ? s.parent_id : null;
+    parentMap.set(s.id, pid);
+    if (pid) {
+      childrenMap.get(pid)?.push(s.id);
+    }
+  }
+
+  // Break any accidental cycles by detaching back-edges, compute depth & branch_index strictly from parent_id
+  const roots = chronological.filter((s) => !parentMap.get(s.id)).map((s) => s.id);
+  const depthMap = new Map<string, number>();
+  const branchMap = new Map<string, number>();
+  const visited = new Set<string>();
+  let nextBranch = 0;
+
+  const assignSubtree = (nodeId: string, depth: number, branch: number) => {
+    if (visited.has(nodeId)) return;
+    visited.add(nodeId);
+    depthMap.set(nodeId, depth);
+    branchMap.set(nodeId, branch);
+    const kids = (childrenMap.get(nodeId) ?? []).filter((cid) => !visited.has(cid));
+    childrenMap.set(nodeId, kids);
+    kids.forEach((cid, idx) => {
+      const childBranch = idx === 0 ? branch : nextBranch++;
+      assignSubtree(cid, depth + 1, childBranch);
+    });
+  };
+
+  roots.forEach((rid) => {
+    assignSubtree(rid, 0, nextBranch++);
+  });
+  for (const s of chronological) {
+    if (!visited.has(s.id)) {
+      parentMap.set(s.id, null);
+      roots.push(s.id);
+      assignSubtree(s.id, 0, nextBranch++);
+    }
+  }
+
+  const nodes: SnapshotTreeNode[] = chronological.map((s) => ({
     ...s,
-    parent_id: s.parent_id ?? (idx > 0 ? chronological[idx - 1].id : null),
-    children: idx < chronological.length - 1 ? [chronological[idx + 1].id] : [],
-    depth: idx,
-    branch_index: 0,
-    is_head: idx === chronological.length - 1,
+    parent_id: parentMap.get(s.id) ?? null,
+    children: childrenMap.get(s.id) ?? [],
+    depth: depthMap.get(s.id) ?? 0,
+    branch_index: branchMap.get(s.id) ?? 0,
+    is_head: false,
   }));
   return {
     ok: true,
     player_id: playerId,
-    head_id: nodes.length > 0 ? nodes[nodes.length - 1].id : null,
+    head_id: null,
     total: nodes.length,
-    roots: nodes.length > 0 ? [nodes[0].id] : [],
+    roots,
     nodes,
   };
 }
@@ -147,6 +195,7 @@ export default function SnapshotsView() {
       const flatList = listData.snapshots ?? [];
       setSnapshots(flatList);
 
+      const treeLoaded = Boolean(treeRes);
       const resolvedTree =
         treeRes && treeRes.nodes.length > 0
           ? treeRes
@@ -164,7 +213,7 @@ export default function SnapshotsView() {
       setTreeData(resolvedTree);
 
       if (!userPickedModeRef.current) {
-        setViewMode(resolvedTree.nodes.length >= 1 ? "tree" : "list");
+        setViewMode(treeLoaded && resolvedTree.nodes.length >= 1 ? "tree" : "list");
       }
 
       setSelectedNodeId((prev) => {
@@ -731,7 +780,7 @@ export default function SnapshotsView() {
                               fontSize="9.5"
                               fontFamily="var(--font-mono)"
                             >
-                              Z{node.zone ?? 0}
+                              Z{toDisplayFloorNum(node.zone) ?? 0}
                               {node.theme ? ` · ${truncateLabel(node.theme, 8)}` : ""}
                             </text>
 
@@ -872,7 +921,7 @@ export default function SnapshotsView() {
                       <div className="px-2.5 py-1.5 bg-[var(--bg-inset)] border border-[var(--border-subtle)] rounded-[2px]">
                         <div className="text-[10px] text-[var(--text-dim)]">当前楼层</div>
                         <div className="ak-mono font-semibold text-[var(--text-primary)]">
-                          第 {selectedNode.zone ?? 0} 层
+                          第 {toDisplayFloorNum(selectedNode.zone) ?? 0} 层
                         </div>
                       </div>
                       <div className="px-2.5 py-1.5 bg-[var(--bg-inset)] border border-[var(--border-subtle)] rounded-[2px]">
@@ -1018,7 +1067,7 @@ export default function SnapshotsView() {
                           {s.auto ? "AUTO" : "MANUAL"}
                         </Badge>
                         <Badge tone="neutral">
-                          {s.theme || "--"} · Z{s.zone ?? 0}
+                          {s.theme || "--"} · Z{toDisplayFloorNum(s.zone) ?? 0}
                         </Badge>
                       </div>
                       <div className="flex items-center gap-3 flex-wrap ak-mono text-[11px] text-[var(--text-muted)]">

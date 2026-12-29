@@ -16,7 +16,7 @@ import {
   Users,
   Zap,
 } from "lucide-react";
-import { fmtNum, fmtTime } from "../../api/client";
+import { ApiError, fmtNum, fmtTime } from "../../api/client";
 import {
   convertArchiveToPack,
   deleteDirectorArchive,
@@ -112,12 +112,20 @@ const MiniZoneSvg: React.FC<{ zone: StudioMapZone; themeMode: ThemeMode }> = ({
   const H = 136;
   const padX = 24;
   const padY = 20;
-  const stepX = (W - padX * 2) / Math.max(1, STUDIO_GRID_COLS - 1);
-  const stepY = (H - padY * 2) / Math.max(1, STUDIO_GRID_ROWS - 1);
+  const gridCols = Math.max(
+    STUDIO_GRID_COLS,
+    ...zone.nodes.map((n) => Math.max(0, n.x) + 1),
+  );
+  const gridRows = Math.max(
+    STUDIO_GRID_ROWS,
+    ...zone.nodes.map((n) => Math.max(0, n.y) + 1),
+  );
+  const stepX = (W - padX * 2) / Math.max(1, gridCols - 1);
+  const stepY = (H - padY * 2) / Math.max(1, gridRows - 1);
 
   const posOf = (x: number, y: number) => ({
-    cx: padX + Math.max(0, Math.min(STUDIO_GRID_COLS - 1, x)) * stepX,
-    cy: padY + Math.max(0, Math.min(STUDIO_GRID_ROWS - 1, y)) * stepY,
+    cx: padX + Math.max(0, Math.min(gridCols - 1, x)) * stepX,
+    cy: padY + Math.max(0, Math.min(gridRows - 1, y)) * stepY,
   });
 
   const nodeMap = useMemo(() => new Map(zone.nodes.map((n) => [n.id, n])), [zone.nodes]);
@@ -434,12 +442,20 @@ async function exportReportCardPng(
       const mPadX = 24;
       const mTop = 34;
       const mBot = 16;
-      const stepX = (zCardW - mPadX * 2) / Math.max(1, STUDIO_GRID_COLS - 1);
-      const stepY = (zCardH - mTop - mBot) / Math.max(1, STUDIO_GRID_ROWS - 1);
+      const zCols = Math.max(
+        STUDIO_GRID_COLS,
+        ...zone.nodes.map((n) => Math.max(0, n.x) + 1),
+      );
+      const zRows = Math.max(
+        STUDIO_GRID_ROWS,
+        ...zone.nodes.map((n) => Math.max(0, n.y) + 1),
+      );
+      const stepX = (zCardW - mPadX * 2) / Math.max(1, zCols - 1);
+      const stepY = (zCardH - mTop - mBot) / Math.max(1, zRows - 1);
       const nMap = new Map(zone.nodes.map((n) => [n.id, n]));
       const coord = (nx: number, ny: number) => ({
-        x: zx + mPadX + Math.max(0, Math.min(STUDIO_GRID_COLS - 1, nx)) * stepX,
-        y: zy + mTop + Math.max(0, Math.min(STUDIO_GRID_ROWS - 1, ny)) * stepY,
+        x: zx + mPadX + Math.max(0, Math.min(zCols - 1, nx)) * stepX,
+        y: zy + mTop + Math.max(0, Math.min(zRows - 1, ny)) * stepY,
       });
 
       // Draw Edges
@@ -693,18 +709,34 @@ export interface RunArchiveDrawerProps {
   themeMode: ThemeMode;
   playerId: string;
   refreshTick: number;
+  liveActive?: boolean;
+  existingPackIds?: string[];
   onArchivesCountChange?: (count: number) => void;
   onConvertedToPack: (packId: string) => void;
-  onReplayedLive?: () => void;
+  onReplayedLive?: (appliedToLive: boolean, fallbackPackId?: string) => void;
+  onRulesChanged?: () => void;
+}
+
+function makeDefaultArchivePackId(archiveId: string): string {
+  return `arch_${archiveId}`.slice(0, 64);
+}
+
+function makeUniqueArchivePackId(archiveId: string): string {
+  const suffix = Date.now().toString(36).slice(-5);
+  const prefix = `arch_${archiveId}`.slice(0, 64);
+  return `${prefix}_${suffix}`;
 }
 
 export const RunArchiveDrawer: React.FC<RunArchiveDrawerProps> = ({
   themeMode,
   playerId,
   refreshTick,
+  liveActive = false,
+  existingPackIds = [],
   onArchivesCountChange,
   onConvertedToPack,
   onReplayedLive,
+  onRulesChanged,
 }) => {
   const { toast } = useApp();
 
@@ -714,6 +746,11 @@ export const RunArchiveDrawer: React.FC<RunArchiveDrawerProps> = ({
   const [query, setQuery] = useState<string>("");
   const [busyId, setBusyId] = useState<string>("");
   const [replayOpenId, setReplayOpenId] = useState<string>("");
+  const [convertConflict, setConvertConflict] = useState<{
+    archive: DirectorArchiveSummary;
+    existingPackId: string;
+    newPackId: string;
+  } | null>(null);
 
   // Save current run modal
   const [saveOpen, setSaveOpen] = useState<boolean>(false);
@@ -819,40 +856,166 @@ export const RunArchiveDrawer: React.FC<RunArchiveDrawerProps> = ({
     }
   };
 
-  const handleConvertPack = async (archive: DirectorArchiveSummary) => {
+  const executeConvertPack = async (
+    archive: DirectorArchiveSummary,
+    opts?: { packId?: string; overwrite?: boolean },
+  ) => {
     setBusyId(`conv-${archive.id}`);
     try {
       const res = await convertArchiveToPack(archive.id, {
+        pack_id: opts?.packId,
         name: `${archive.title} (改编包)`,
         description: archive.note || `由种子档案 ${archive.seed || archive.id} 转换`,
+        overwrite: opts?.overwrite,
       });
+      setConvertConflict(null);
       toast(`已转为可编辑地图包: ${res.pack_id}`, "ok");
       if (res.pack_id) {
         onConvertedToPack(res.pack_id);
       }
     } catch (e: any) {
-      toast(`转换地图包失败: ${e.message}`, "err");
+      if (e instanceof ApiError && e.status === 409) {
+        const collisionId = opts?.packId || makeDefaultArchivePackId(archive.id);
+        setConvertConflict({
+          archive,
+          existingPackId: collisionId,
+          newPackId: makeUniqueArchivePackId(archive.id),
+        });
+        toast(`地图包 ID「${collisionId}」已存在，请选择另存为新副本或确认覆盖`, "warn");
+      } else {
+        toast(`转换地图包失败: ${e?.message || String(e)}`, "err");
+      }
     } finally {
       setBusyId("");
     }
   };
 
+  const handleConvertPack = async (archive: DirectorArchiveSummary) => {
+    const defaultPackId = makeDefaultArchivePackId(archive.id);
+    if (existingPackIds.includes(defaultPackId)) {
+      setConvertConflict({
+        archive,
+        existingPackId: defaultPackId,
+        newPackId: makeUniqueArchivePackId(archive.id),
+      });
+      return;
+    }
+    await executeConvertPack(archive);
+  };
+
   const handleReplay = async (archive: DirectorArchiveSummary, mode: "apply_map" | "set_seed_only") => {
+    const trimmedSeed = (archive.seed || "").trim();
+    if (mode === "set_seed_only" && !trimmedSeed) {
+      toast("该档案没有固定种子码，无法仅设为下局种子", "warn");
+      return;
+    }
+
+    let allowFallbackPack: boolean | undefined;
+    if (mode === "apply_map") {
+      if (!liveActive) {
+        const confirmed = window.confirm(
+          "当前未检测到进行中的肉鸽对局。继续执行将把该档案创建为持久化地图包，并设为下一局默认激活地图（会修改工坊规则）。是否确认继续？",
+        );
+        if (!confirmed) return;
+        allowFallbackPack = true;
+      } else {
+        allowFallbackPack = false;
+      }
+    }
+
     setBusyId(`rep-${archive.id}-${mode}`);
     try {
-      await replayDirectorArchive(archive.id, {
+      let res = await replayDirectorArchive(archive.id, {
         player_id: playerId || undefined,
         mode,
+        allow_fallback_pack: allowFallbackPack,
       });
+
+      // Handle live run having ended between UI check and server request
+      if (mode === "apply_map" && res?.applied_to_live === false && !res?.pack_id && !allowFallbackPack) {
+        const confirmed = window.confirm(
+          "服务端检测到当前玩家已无进行中对局。是否将该档案保存为持久化地图包并激活为下一局默认地图？",
+        );
+        if (confirmed) {
+          res = await replayDirectorArchive(archive.id, {
+            player_id: playerId || undefined,
+            mode: "apply_map",
+            allow_fallback_pack: true,
+          });
+        } else {
+          setReplayOpenId("");
+          toast("已取消持久化激活操作", "info");
+          return;
+        }
+      }
+
       setReplayOpenId("");
       if (mode === "apply_map") {
-        toast(`已将档案「${archive.title}」路线套用到当前对局！`, "ok");
-        onReplayedLive?.();
+        if (res?.applied_to_live) {
+          toast(`已将档案「${archive.title}」路线套用到当前进行中对局！`, "ok");
+          onReplayedLive?.(true);
+        } else if (res?.pack_id) {
+          toast(
+            `当前无进行中对局，已将档案保存为持久化地图包「${res.pack_id}」并设为下一局默认激活地图`,
+            "info",
+          );
+          onRulesChanged?.();
+          onReplayedLive?.(false, String(res.pack_id));
+        } else {
+          toast("当前无进行中对局，未改动实时对局状态", "warn");
+          onReplayedLive?.(false);
+        }
       } else {
-        toast(`已将种子「${archive.seed || archive.id}」设为下局固定种子`, "ok");
+        const effectiveSeed = String(res?.seed ?? trimmedSeed).trim();
+        if (!effectiveSeed) {
+          toast("该档案无可用种子码，未修改规则", "warn");
+        } else if (res?.applied_to_live) {
+          toast(`已将种子「${effectiveSeed}」设为下局固定种子并同步至当前对局`, "ok");
+          onRulesChanged?.();
+        } else {
+          toast(`已将种子「${effectiveSeed}」设为下局固定种子（未改动当前对局）`, "ok");
+          onRulesChanged?.();
+        }
       }
     } catch (e: any) {
-      toast(`重玩/复用失败: ${e.message}`, "err");
+      if (
+        mode === "apply_map" &&
+        !allowFallbackPack &&
+        e instanceof ApiError &&
+        (e.status === 409 || e.status === 400) &&
+        /active|live|fallback|confirm/i.test(e.message)
+      ) {
+        const confirmed = window.confirm(
+          `${e.message}\n\n是否确认将该档案保存为持久化地图包并激活为下一局默认地图？`,
+        );
+        if (confirmed) {
+          try {
+            const retryRes = await replayDirectorArchive(archive.id, {
+              player_id: playerId || undefined,
+              mode: "apply_map",
+              allow_fallback_pack: true,
+            });
+            setReplayOpenId("");
+            if (retryRes?.applied_to_live) {
+              toast(`已将档案「${archive.title}」路线套用到当前进行中对局！`, "ok");
+              onReplayedLive?.(true);
+            } else if (retryRes?.pack_id) {
+              toast(
+                `已将档案保存为持久化地图包「${retryRes.pack_id}」并设为下一局默认激活地图`,
+                "info",
+              );
+              onRulesChanged?.();
+              onReplayedLive?.(false, String(retryRes.pack_id));
+            }
+            return;
+          } catch (retryErr: any) {
+            toast(`持久化激活失败: ${retryErr?.message || String(retryErr)}`, "err");
+            return;
+          }
+        }
+        return;
+      }
+      toast(`重玩/复用失败: ${e?.message || String(e)}`, "err");
     } finally {
       setBusyId("");
     }
@@ -1079,7 +1242,9 @@ export const RunArchiveDrawer: React.FC<RunArchiveDrawerProps> = ({
                   {replayOpen && (
                     <div className="p-2 bg-[var(--bg-elevated)] border border-[var(--accent-cyan-border)] rounded-[2px] flex items-center justify-between gap-2 flex-wrap">
                       <span className="text-[11px] text-[var(--text-secondary)]">
-                        选择复用方式：
+                        {liveActive
+                          ? "选择复用方式（当前有进行中对局）："
+                          : "选择复用方式（当前无进行中对局，套用路线需确认持久化）："}
                       </span>
                       <div className="flex items-center gap-1.5 flex-wrap">
                         <Button
@@ -1087,13 +1252,24 @@ export const RunArchiveDrawer: React.FC<RunArchiveDrawerProps> = ({
                           size="xs"
                           loading={busyId === `rep-${item.id}-apply_map`}
                           onClick={() => void handleReplay(item, "apply_map")}
+                          title={
+                            liveActive
+                              ? "直接将本档案路线热注入到当前进行中的肉鸽对局"
+                              : "当前无进行中对局：确认后将生成持久化地图包并激活为下一局默认路线"
+                          }
                         >
                           <Zap size={11} />
-                          套用到当前对局
+                          {liveActive ? "套用到当前对局" : "持久化为下局地图包"}
                         </Button>
                         <Button
                           variant="secondary"
                           size="xs"
+                          disabled={!item.seed?.trim()}
+                          title={
+                            item.seed?.trim()
+                              ? "仅写入工坊规则 custom_seed，不影响当前进行中对局"
+                              : "该档案无固定种子码，无法仅复用种子"
+                          }
                           loading={busyId === `rep-${item.id}-set_seed_only`}
                           onClick={() => void handleReplay(item, "set_seed_only")}
                         >
@@ -1536,6 +1712,73 @@ export const RunArchiveDrawer: React.FC<RunArchiveDrawerProps> = ({
                 </div>
               )}
             </div>
+          </div>
+        )}
+      </Modal>
+
+      {/* Archive -> Pack ID Collision Resolution Modal (T4-P1-6) */}
+      <Modal
+        open={Boolean(convertConflict)}
+        onClose={() => setConvertConflict(null)}
+        title="地图包 ID 冲突确认"
+        code={convertConflict?.existingPackId}
+        widthClass="max-w-md"
+        footer={
+          <>
+            <Button variant="ghost" size="sm" onClick={() => setConvertConflict(null)}>
+              取消
+            </Button>
+            <Button
+              variant="danger"
+              size="sm"
+              loading={Boolean(convertConflict && busyId === `conv-${convertConflict.archive.id}`)}
+              onClick={() => {
+                if (!convertConflict) return;
+                void executeConvertPack(convertConflict.archive, {
+                  packId: convertConflict.existingPackId,
+                  overwrite: true,
+                });
+              }}
+            >
+              覆盖原包
+            </Button>
+            <Button
+              variant="primary"
+              size="sm"
+              chamfer
+              loading={Boolean(convertConflict && busyId === `conv-${convertConflict.archive.id}`)}
+              disabled={!convertConflict?.newPackId.trim()}
+              onClick={() => {
+                if (!convertConflict) return;
+                void executeConvertPack(convertConflict.archive, {
+                  packId: convertConflict.newPackId.trim(),
+                  overwrite: false,
+                });
+              }}
+            >
+              另存为新副本
+            </Button>
+          </>
+        }
+      >
+        {convertConflict && (
+          <div className="flex flex-col gap-3">
+            <p className="text-[12px] text-[var(--text-secondary)] m-0 leading-relaxed">
+              地图包 <span className="ak-mono text-[var(--accent-yellow)]">{convertConflict.existingPackId}</span>{" "}
+              已存在。直接覆盖会丢失该包此前的编辑内容；建议修改为唯一 ID 另存为新副本。
+            </p>
+            <Field label="新副本 Pack ID" hint="仅支持字母、数字、._-">
+              <Input
+                mono
+                value={convertConflict.newPackId}
+                onChange={(e) =>
+                  setConvertConflict((prev) =>
+                    prev ? { ...prev, newPackId: e.target.value } : null,
+                  )
+                }
+                placeholder="arch_xxx_copy"
+              />
+            </Field>
           </div>
         )}
       </Modal>

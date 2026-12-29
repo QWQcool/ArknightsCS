@@ -65,6 +65,12 @@ class GachaPullReq(BaseModel):
     apply_to_box: bool = False
 
 
+class GachaResetPityReq(BaseModel):
+    player_id: str | None = None
+    reset_pity_only: bool = True
+    reset_all: bool = False
+
+
 class PlayerCurrenciesReq(BaseModel):
     player_id: str | None = None
     diamond_shard: int | None = None
@@ -179,14 +185,25 @@ async def admin_gacha_pools(
     q: str = Query(default=""),
     rule_type: str = Query(default=""),
     limit: int = Query(default=80, ge=1, le=500),
+    player_id: str | None = Query(default=None),
 ):
-    return list_gacha_pools(q=q, rule_type=rule_type, limit=limit)
+    try:
+        pid, pd = await load_player_data(player_id)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return list_gacha_pools(
+        q=q,
+        rule_type=rule_type,
+        limit=limit,
+        player_data=pd,
+        player_id=pid,
+    )
 
 
 @router.post("/gacha/pull")
 async def admin_gacha_pull(req: GachaPullReq):
-    async with locked_player_data(req.player_id) as (pid, pd):
-        try:
+    try:
+        async with locked_player_data(req.player_id) as (pid, pd):
             res = simulate_gacha_pull(
                 pd,
                 pid,
@@ -196,18 +213,24 @@ async def admin_gacha_pull(req: GachaPullReq):
                 custom_up_5=req.custom_up_5,
                 apply_to_box=req.apply_to_box,
             )
-        except ValueError as e:
-            raise HTTPException(status_code=400, detail=str(e))
-        await pd.save()
-        return res
+            await pd.save()
+            return res
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
 
 @router.post("/gacha/reset-pity")
-async def admin_gacha_reset_pity(req: OptionalPlayerReq | None = None):
-    async with locked_player_data(req.player_id if req else None) as (_, pd):
-        res = reset_gacha_pity(pd)
-        await pd.save()
-        return res
+async def admin_gacha_reset_pity(req: GachaResetPityReq | None = None):
+    body = req or GachaResetPityReq()
+    pity_only = False if body.reset_all else bool(body.reset_pity_only)
+    try:
+        async with locked_player_data(body.player_id) as (pid, pd):
+            res = reset_gacha_pity(pd, reset_pity_only=pity_only)
+            await pd.save()
+            res["player_id"] = pid
+            return res
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
 
 @router.post("/player/currencies")

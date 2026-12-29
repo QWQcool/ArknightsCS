@@ -45,7 +45,43 @@ MAX_USERNAME_LENGTH = 64
 
 
 def get_username_by_token(token: str) -> str:
-    return urllib.parse.quote(token, safe="")[:MAX_USERNAME_LENGTH]
+    if not isinstance(token, str):
+        raise ValueError("Invalid player identifier: expected string")
+    if not token or not token.strip() or "\x00" in token:
+        raise ValueError(f"Invalid player identifier: {token!r}")
+    stripped = token.strip()
+    if stripped in (".", "..") or all(ch == "." for ch in stripped):
+        raise ValueError(f"Invalid player identifier: {token!r}")
+    quoted = urllib.parse.quote(token, safe="")[:MAX_USERNAME_LENGTH]
+    if (
+        not quoted
+        or quoted in (".", "..")
+        or all(ch == "." for ch in quoted)
+        or quoted.endswith((".", " "))
+        or "/" in quoted
+        or "\\" in quoted
+    ):
+        raise ValueError(f"Invalid player identifier: {token!r}")
+    return quoted
+
+
+def resolve_player_subdir(root: str | Path, username: str) -> Path:
+    if (
+        not isinstance(username, str)
+        or not username
+        or username in (".", "..")
+        or all(ch == "." for ch in username)
+        or username.endswith((".", " "))
+        or "/" in username
+        or "\\" in username
+        or "\x00" in username
+    ):
+        raise ValueError(f"Invalid player directory segment: {username!r}")
+    root_resolved = Path(root).resolve()
+    candidate = (root_resolved / username).resolve()
+    if candidate.parent != root_resolved:
+        raise ValueError(f"Player directory escapes save root: {username!r}")
+    return candidate
 
 
 def encode_stage_id(stage_id: str) -> str:

@@ -228,6 +228,10 @@ export default function ModSandboxView() {
   const [activeMods, setActiveMods] = useState<Record<string, OpModParams>>({});
   const [activeRev, setActiveRev] = useState<number>(0);
   const [modLoaderEnabled, setModLoaderEnabled] = useState<boolean>(false);
+  const [importFeedback, setImportFeedback] = useState<{
+    tone: "ok" | "warn" | "danger";
+    text: string;
+  } | null>(null);
   const [abPacks, setAbPacks] = useState<string[]>([]);
   const [modJsonText, setModJsonText] = useState<string>("");
   const [importReplace, setImportReplace] = useState<boolean>(false);
@@ -347,7 +351,13 @@ export default function ModSandboxView() {
             };
           }),
         );
-        setTopoNote(typeof data.note === "string" ? data.note : "");
+        const noteText =
+          typeof data.official_zip_note === "string" && data.official_zip_note.trim()
+            ? data.official_zip_note
+            : typeof data.note === "string"
+              ? data.note
+              : "";
+        setTopoNote(noteText);
       } catch (e) {
         if (!silent) toast(`加载拓扑状态失败: ${e instanceof Error ? e.message : String(e)}`, "err");
       }
@@ -534,18 +544,73 @@ export default function ModSandboxView() {
       toast(`JSON 解析失败: ${e instanceof Error ? e.message : String(e)}`, "err");
       return;
     }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      toast("魔改 JSON 必须为对象格式（如 {\"mods\": {...}}）", "err");
+      return;
+    }
     const obj = parsed as Record<string, unknown>;
-    const mods = obj && typeof obj === "object" && obj.mods && typeof obj.mods === "object" ? obj.mods : obj;
+    const modsCandidate =
+      "mods" in obj ? obj.mods : obj;
+    if (!modsCandidate || typeof modsCandidate !== "object" || Array.isArray(modsCandidate)) {
+      toast("魔改 JSON 的 mods 字段必须为干员 ID 映射对象", "err");
+      return;
+    }
+    const mods = modsCandidate as Record<string, unknown>;
+    const entryCount = Object.keys(mods).length;
+    if (importReplace && entryCount === 0) {
+      const ok = window.confirm(
+        "当前导入的 mods 为空且已勾选「替换全部现有魔改」，确认清空全部现有干员魔改吗？",
+      );
+      if (!ok) return;
+    }
     setBusy("import-mods");
+    setImportFeedback(null);
     try {
-      await api("/api/admin/mods/import", {
+      const res = await api<{
+        ok?: boolean;
+        imported?: number;
+        skipped?: string[] | number;
+        count?: number;
+      }>("/api/admin/mods/import", {
         method: "POST",
-        body: { mods, replace: importReplace },
+        body: {
+          mods,
+          replace: importReplace,
+          allow_empty: importReplace && entryCount === 0,
+        },
       });
-      toast("已导入魔改方案", "ok");
+      const importedCount = Number(res.imported ?? 0);
+      const skippedList = Array.isArray(res.skipped) ? res.skipped.map(String) : [];
+      const skippedCount = Array.isArray(res.skipped)
+        ? skippedList.length
+        : Math.max(0, Number(res.skipped ?? 0));
+      const skippedPreview =
+        skippedList.length > 0
+          ? `：${skippedList.slice(0, 5).join(", ")}${skippedList.length > 5 ? ` 等 ${skippedList.length} 项` : ""}`
+          : "";
+
+      if (importedCount === 0 && entryCount > 0) {
+        const msg = `导入未生效：已导入 0 项，跳过 ${skippedCount} 项${skippedPreview}`;
+        setImportFeedback({ tone: "danger", text: msg });
+        toast(msg, "err");
+      } else if (skippedCount > 0) {
+        const msg = `部分导入完成：已导入 ${importedCount} 项，跳过 ${skippedCount} 项${skippedPreview}`;
+        setImportFeedback({ tone: "warn", text: msg });
+        toast(msg, "warn");
+      } else if (importedCount === 0 && entryCount === 0 && importReplace) {
+        const msg = "已确认空替换：已导入 0 项，跳过 0 项（当前生效魔改已清空）";
+        setImportFeedback({ tone: "ok", text: msg });
+        toast(msg, "ok");
+      } else {
+        const msg = `导入完成：已导入 ${importedCount} 项，跳过 0 项`;
+        setImportFeedback({ tone: "ok", text: msg });
+        toast(msg, "ok");
+      }
       await Promise.all([loadActiveMods(true), searchModOps(opQuery, true)]);
     } catch (e) {
-      toast(`导入魔改失败: ${e instanceof Error ? e.message : String(e)}`, "err");
+      const msg = `导入魔改失败: ${e instanceof Error ? e.message : String(e)}`;
+      setImportFeedback({ tone: "danger", text: msg });
+      toast(msg, "err");
     } finally {
       setBusy("");
     }
@@ -1297,10 +1362,13 @@ export default function ModSandboxView() {
                   <Upload size={12} />
                   导入魔改 JSON
                 </Button>
-                <Button variant="ghost" size="xs" onClick={() => setModJsonText("")}>
+                <Button variant="ghost" size="xs" onClick={() => { setModJsonText(""); setImportFeedback(null); }}>
                   清空
                 </Button>
               </div>
+              {importFeedback && (
+                <Banner tone={importFeedback.tone}>{importFeedback.text}</Banner>
+              )}
             </div>
           </div>
         </div>

@@ -10,9 +10,16 @@ import re
 import time
 from typing import Any
 
-from ..const.filepath import CHARACTER_TABLE, RES_EXCEL_DIRPATH
+from ..const.filepath import (
+    CHARACTER_TABLE,
+    CHARWORD_TABLE,
+    CHAR_PATCH_TABLE,
+    RES_EXCEL_DIRPATH,
+    SKIN_TABLE,
+    UNIEQUIP_TABLE,
+)
 from ..util.const_json_loader import const_json_loader
-from .snapshots import _atomic_write_json, replace_overlay_dict
+from .snapshots import _atomic_write_json, is_rlv2_active, replace_overlay_dict
 
 STUDIO_CHARS_DIR = Path("save/studio/custom_chars")
 SKILL_TABLE = RES_EXCEL_DIRPATH + "skill_table.json"
@@ -24,7 +31,7 @@ BUILTIN_CHAR_IDS: tuple[str, ...] = (
 
 _SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
 _SAFE_PNG_RE = re.compile(r"^[A-Za-z0-9_.-]+\.png$")
-_SAFE_SKILL_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{2,80}$")
+_SAFE_SKILL_ID_RE = re.compile(r"^[A-Za-z0-9_.\[\]-]{2,80}$")
 
 _DEFAULT_BASE_STATS: dict[str, Any] = {
     "max_hp": 2200,
@@ -138,6 +145,56 @@ def _clamp_via_mod_sandbox(raw: dict[str, Any]) -> dict[str, Any]:
     return _clamp_stats(raw)
 
 
+def _parse_skill_entries(
+    raw_skills: Any,
+    *,
+    field_name: str = "grafted_skills",
+) -> tuple[list[str], list[str]]:
+    """Parse skill ID entries (str or {skill_id/skillId}) and report malformed entries."""
+    if not isinstance(raw_skills, list):
+        return [], [f"{field_name} must be a list"]
+    skill_ids: list[str] = []
+    errors: list[str] = []
+    for idx, entry in enumerate(raw_skills):
+        if isinstance(entry, str):
+            sid = entry.strip()
+            if not sid:
+                errors.append(f"{field_name}[{idx}] must be a non-empty skill_id string")
+                continue
+        elif isinstance(entry, dict):
+            raw_sid = entry.get("skill_id") if "skill_id" in entry else entry.get("skillId")
+            if not isinstance(raw_sid, str) or not raw_sid.strip():
+                errors.append(
+                    f"{field_name}[{idx}] dict must contain non-empty string 'skill_id'"
+                )
+                continue
+            sid = raw_sid.strip()
+        else:
+            errors.append(
+                f"{field_name}[{idx}] must be a skill_id string or dict with 'skill_id'"
+            )
+            continue
+        skill_ids.append(sid)
+    return skill_ids, errors
+
+
+def validate_custom_char_catalog_refs(profile: dict[str, Any]) -> list[str]:
+    """Validate base_char_id and grafted_skills against loaded game catalog tables."""
+    errors: list[str] = []
+    base_char_id = str(profile.get("base_char_id") or "").strip()
+    if CHARACTER_TABLE in const_json_loader:
+        ct = const_json_loader[CHARACTER_TABLE]
+        if base_char_id not in ct:
+            errors.append(f"Unknown base_char_id: {base_char_id}")
+    grafted_skills = list(profile.get("grafted_skills") or [])
+    if SKILL_TABLE in const_json_loader and grafted_skills:
+        st = const_json_loader[SKILL_TABLE]
+        missing = [sid for sid in grafted_skills if sid not in st]
+        if missing:
+            errors.append(f"Unknown grafted_skills: {missing}")
+    return errors
+
+
 def validate_custom_char_pack(data: dict[str, Any]) -> dict[str, Any]:
     """Validate and normalize an akchar/v1 custom operator profile."""
     if not isinstance(data, dict):
@@ -163,26 +220,15 @@ def validate_custom_char_pack(data: dict[str, Any]) -> dict[str, Any]:
         if not _SAFE_PNG_RE.fullmatch(illust_png):
             raise ValueError(f"illust_png must match ^[A-Za-z0-9_.-]+\\.png$: {illust_png!r}")
 
-    raw_skills = data.get("grafted_skills") or []
-    if not isinstance(raw_skills, list):
-        raise ValueError("grafted_skills must be a list")
-    grafted_skills: list[str] = []
-    for idx, entry in enumerate(raw_skills):
-        if isinstance(entry, str):
-            sid = entry.strip()
-        elif isinstance(entry, dict):
-            raw_sid = entry.get("skill_id") if "skill_id" in entry else entry.get("skillId")
-            if not isinstance(raw_sid, str) or not raw_sid.strip():
-                raise ValueError(
-                    f"grafted_skills[{idx}] dict must contain non-empty string 'skill_id'"
-                )
-            sid = raw_sid.strip()
-        else:
-            raise ValueError(
-                f"grafted_skills[{idx}] must be a skill_id string or dict with 'skill_id'"
-            )
-        if sid:
-            grafted_skills.append(sid)
+    raw_skills = data.get("grafted_skills")
+    if raw_skills is None:
+        raw_skills = []
+    grafted_skills, skill_errors = _parse_skill_entries(raw_skills, field_name="grafted_skills")
+    if skill_errors:
+        raise ValueError(skill_errors[0])
+    for sid in grafted_skills:
+        if ".." in sid or not _SAFE_SKILL_ID_RE.fullmatch(sid):
+            raise ValueError(f"Invalid grafted skill id: {sid!r}")
     if len(grafted_skills) > 3:
         raise ValueError("grafted_skills supports at most 3 skills")
 
@@ -407,16 +453,9 @@ def save_custom_char(data: dict[str, Any]) -> dict[str, Any]:
     if normalized["id"] in BUILTIN_CHAR_IDS:
         raise ValueError(f"Cannot overwrite built-in custom char: {normalized['id']}")
 
-    if CHARACTER_TABLE in const_json_loader:
-        ct = const_json_loader[CHARACTER_TABLE]
-        if normalized["base_char_id"] not in ct:
-            raise ValueError(f"Unknown base_char_id: {normalized['base_char_id']}")
-
-    if SKILL_TABLE in const_json_loader and normalized["grafted_skills"]:
-        st = const_json_loader[SKILL_TABLE]
-        missing = [sid for sid in normalized["grafted_skills"] if sid not in st]
-        if missing:
-            raise ValueError(f"Unknown grafted_skills: {missing}")
+    ref_errors = validate_custom_char_catalog_refs(normalized)
+    if ref_errors:
+        raise ValueError("; ".join(ref_errors))
 
     normalized["builtin"] = False
     normalized["updated_at"] = int(time.time())
@@ -523,6 +562,145 @@ def _alloc_next_troop_inst_id(player_data: Any) -> int:
     return new_inst
 
 
+def _build_fresh_box_char_obj(
+    char_id: str,
+    inst_id: int,
+    max_ev: int,
+    max_lvl: int,
+) -> dict[str, Any]:
+    """Construct a box operator entry strictly from its own character catalog template."""
+    skin_id = f"{char_id}#{'2' if max_ev >= 2 else '1'}"
+    voice_lan = "CN_MANDARIN"
+    skills: list[dict[str, Any]] = []
+    equips: dict[str, dict[str, int]] = {}
+    current_equip: str | None = None
+    char_obj: dict[str, Any] = {
+        "instId": inst_id,
+        "charId": char_id,
+        "favorPoint": 25570,
+        "potentialRank": 5,
+        "mainSkillLvl": 7,
+        "skin": skin_id,
+        "level": max_lvl,
+        "exp": 0,
+        "evolvePhase": max_ev,
+        "defaultSkillIndex": -1,
+        "gainTime": int(time.time()),
+        "skills": [],
+        "voiceLan": voice_lan,
+        "currentEquip": None,
+        "equip": {},
+        "starMark": 0,
+    }
+
+    if CHARACTER_TABLE not in const_json_loader:
+        return char_obj
+    ct = const_json_loader[CHARACTER_TABLE]
+    if char_id not in ct:
+        return char_obj
+
+    c_def = ct[char_id].copy() if hasattr(ct[char_id], "copy") else ct[char_id]
+    if not isinstance(c_def, dict):
+        return char_obj
+
+    skin_table = (
+        const_json_loader[SKIN_TABLE].copy() if SKIN_TABLE in const_json_loader else {}
+    )
+    evolve_map = (skin_table.get("buildinEvolveMap") or {}).get(char_id) or {}
+    if isinstance(evolve_map, dict) and evolve_map:
+        picked_skin = evolve_map.get(str(max_ev)) or evolve_map.get("0")
+        if not picked_skin:
+            picked_skin = next((str(v) for v in evolve_map.values() if v), None)
+        if picked_skin:
+            skin_id = str(picked_skin)
+
+    if CHARWORD_TABLE in const_json_loader:
+        cw = const_json_loader[CHARWORD_TABLE].copy()
+        default_voice = (cw.get("charDefaultTypeDict") or {}).get(char_id)
+        if default_voice:
+            voice_lan = str(default_voice)
+
+    for s in c_def.get("skills") or []:
+        if not isinstance(s, dict) or not s.get("skillId"):
+            continue
+        skills.append(
+            {
+                "skillId": str(s["skillId"]),
+                "unlock": 1,
+                "state": 0,
+                "specializeLevel": 3,
+                "completeUpgradeTime": -1,
+            }
+        )
+
+    char_equip_map: dict[str, Any] = {}
+    if UNIEQUIP_TABLE in const_json_loader:
+        ut = const_json_loader[UNIEQUIP_TABLE].copy()
+        char_equip_map = ut.get("charEquip") or {}
+        if char_id in char_equip_map:
+            for eq_id in char_equip_map[char_id]:
+                equips[str(eq_id)] = {"hide": 0, "locked": 0, "level": 0}
+                if str(eq_id).startswith("uniequip_001_") and current_equip is None:
+                    current_equip = str(eq_id)
+
+    char_obj["skin"] = skin_id
+    char_obj["voiceLan"] = voice_lan
+    char_obj["skills"] = skills
+    char_obj["defaultSkillIndex"] = 0 if skills else -1
+    char_obj["equip"] = equips
+    char_obj["currentEquip"] = current_equip
+
+    if CHAR_PATCH_TABLE in const_json_loader:
+        patch_table = const_json_loader[CHAR_PATCH_TABLE].copy()
+        patch_infos = patch_table.get("infos") or {}
+        if char_id in patch_infos:
+            patch_chars = patch_table.get("patchChars") or {}
+            buildin_patch_map = (skin_table.get("buildinPatchMap") or {}).get(char_id) or {}
+            tmpl: dict[str, Any] = {
+                char_id: {
+                    "skinId": char_obj["skin"],
+                    "defaultSkillIndex": char_obj["defaultSkillIndex"],
+                    "skills": deepcopy(char_obj["skills"]),
+                    "currentEquip": char_obj["currentEquip"],
+                    "equip": deepcopy(char_obj["equip"]),
+                }
+            }
+            for tmpl_id in patch_infos[char_id].get("tmplIds") or []:
+                if tmpl_id == char_id or tmpl_id not in patch_chars:
+                    continue
+                t_skills = [
+                    {
+                        "skillId": str(s["skillId"]),
+                        "unlock": 1,
+                        "state": 0,
+                        "specializeLevel": 3,
+                        "completeUpgradeTime": -1,
+                    }
+                    for s in (patch_chars[tmpl_id].get("skills") or [])
+                    if isinstance(s, dict) and s.get("skillId")
+                ]
+                t_equips = {
+                    str(eq_id): {"hide": 0, "locked": 0, "level": 0}
+                    for eq_id in char_equip_map.get(tmpl_id, [])
+                }
+                tmpl[tmpl_id] = {
+                    "skinId": buildin_patch_map.get(tmpl_id),
+                    "defaultSkillIndex": 0 if t_skills else -1,
+                    "skills": t_skills,
+                    "currentEquip": None,
+                    "equip": t_equips,
+                }
+            char_obj["currentTmpl"] = char_id
+            char_obj["tmpl"] = tmpl
+            char_obj["skin"] = None
+            char_obj["defaultSkillIndex"] = -1
+            char_obj["skills"] = []
+            char_obj["currentEquip"] = None
+            char_obj["equip"] = {}
+
+    return char_obj
+
+
 def apply_custom_char(
     profile_id: str,
     player_data: Any = None,
@@ -533,6 +711,9 @@ def apply_custom_char(
 ) -> dict[str, Any]:
     """Apply a custom char profile across operator mods, illust overrides, box, and rlv2."""
     profile = get_custom_char(profile_id)
+    ref_errors = validate_custom_char_catalog_refs(profile)
+    if ref_errors:
+        raise ValueError("; ".join(ref_errors))
     base_char_id = profile["base_char_id"]
     illust_png = str(profile.get("illust_png") or "").strip()
     grafted_skills = list(profile.get("grafted_skills") or [])
@@ -541,9 +722,8 @@ def apply_custom_char(
     # Pre-validate rlv2 injection precondition before mutating mods or illust config
     if inject_rlv2 and not inject_box and player_data is not None:
         cur_check = player_data["rlv2"]["current"]
-        game_check = cur_check["game"] if cur_check is not None and "game" in cur_check else None
-        game_check_dict = game_check.copy() if hasattr(game_check, "copy") else (game_check or {})
-        if isinstance(game_check_dict, dict) and game_check_dict:
+        cur_check_plain = cur_check.copy() if hasattr(cur_check, "copy") else cur_check
+        if is_rlv2_active(cur_check_plain):
             found_key, _ = _find_troop_char_by_char_id(
                 player_data["troop"]["chars"], base_char_id
             )
@@ -592,38 +772,7 @@ def apply_custom_char(
         else:
             new_inst_id = _alloc_next_troop_inst_id(player_data)
             char_key = str(new_inst_id)
-            # Copy an existing operator entry as template if absent from box.
-            sample_obj: dict[str, Any] | None = None
-            for _, candidate in (
-                troop_chars.items() if isinstance(troop_chars, dict) else troop_chars
-            ):
-                cand_copy = candidate.copy() if hasattr(candidate, "copy") else candidate
-                if isinstance(cand_copy, dict):
-                    sample_obj = deepcopy(cand_copy)
-                    break
-            char_obj = sample_obj or {
-                "instId": new_inst_id,
-                "charId": base_char_id,
-                "favorPoint": 25570,
-                "potentialRank": 5,
-                "mainSkillLvl": 7,
-                "skin": f"{base_char_id}#1",
-                "level": max_lvl,
-                "exp": 0,
-                "evolvePhase": max_ev,
-                "defaultSkillIndex": 0,
-                "gainTime": int(time.time()),
-                "skills": [],
-                "voiceLan": "CN_MANDARIN",
-                "currentEquip": None,
-                "equip": {},
-                "starMark": 0,
-            }
-            char_obj["instId"] = new_inst_id
-            char_obj["charId"] = base_char_id
-            char_obj["skin"] = f"{base_char_id}#{'2' if max_ev >= 2 else '1'}"
-            char_obj["currentEquip"] = None
-            char_obj["equip"] = {}
+            char_obj = _build_fresh_box_char_obj(base_char_id, new_inst_id, max_ev, max_lvl)
             player_data["troop"]["curCharInstId"] = new_inst_id + 1
 
         char_obj["evolvePhase"] = max_ev
@@ -633,11 +782,12 @@ def apply_custom_char(
         char_obj["potentialRank"] = 5
         if grafted_skills:
             grafted_list = _build_grafted_skills_list(grafted_skills)
-            char_obj["skills"] = grafted_list
-            char_obj["defaultSkillIndex"] = 0
             if isinstance(char_obj.get("tmpl"), dict) and char_obj.get("currentTmpl") in char_obj["tmpl"]:
                 char_obj["tmpl"][char_obj["currentTmpl"]]["skills"] = deepcopy(grafted_list)
                 char_obj["tmpl"][char_obj["currentTmpl"]]["defaultSkillIndex"] = 0
+            else:
+                char_obj["skills"] = grafted_list
+                char_obj["defaultSkillIndex"] = 0
         troop_chars[char_key] = char_obj
         box_injected = True
 
@@ -645,9 +795,8 @@ def apply_custom_char(
     rlv2_inst_id: str | None = None
     if inject_rlv2 and player_data is not None:
         cur = player_data["rlv2"]["current"]
-        game = cur["game"] if cur is not None and "game" in cur else None
-        game_dict = game.copy() if hasattr(game, "copy") else (game or {})
-        if isinstance(game_dict, dict) and game_dict:
+        cur_plain = cur.copy() if hasattr(cur, "copy") else cur
+        if is_rlv2_active(cur_plain):
             from ..bp.bp_rlv2 import build_special_rlv2_char_obj
 
             found_key, _ = _find_troop_char_by_char_id(
@@ -726,9 +875,21 @@ def _load_base_char_stats_safe(
             return fallback, True
         return (
             {
-                "max_hp": int(attr_data.get("maxHp") or fallback["max_hp"]),
-                "atk": int(attr_data.get("atk") or fallback["atk"]),
-                "def": int(attr_data.get("def") or fallback["def"]),
+                "max_hp": int(
+                    attr_data["maxHp"]
+                    if attr_data.get("maxHp") is not None
+                    else fallback["max_hp"]
+                ),
+                "atk": int(
+                    attr_data["atk"]
+                    if attr_data.get("atk") is not None
+                    else fallback["atk"]
+                ),
+                "def": int(
+                    attr_data["def"]
+                    if attr_data.get("def") is not None
+                    else fallback["def"]
+                ),
                 "magic_res": float(
                     attr_data.get("magicResistance")
                     if attr_data.get("magicResistance") is not None
@@ -766,7 +927,17 @@ def _load_base_char_stats_safe(
         return fallback, None
 
 
-def _parse_combo_num(raw: Any, label: str, errors: list[str]) -> float | None:
+_MAX_COMBO_MULT = 1e6
+_MAX_COMBO_ABS = 1e9
+
+
+def _parse_combo_num(
+    raw: Any,
+    label: str,
+    errors: list[str],
+    *,
+    max_abs: float = _MAX_COMBO_ABS,
+) -> float | None:
     if isinstance(raw, bool):
         errors.append(f"参数 {label} 必须为数值")
         return None
@@ -778,7 +949,24 @@ def _parse_combo_num(raw: Any, label: str, errors: list[str]) -> float | None:
     if not math.isfinite(val):
         errors.append(f"参数 {label} 不能为 NaN 或无穷大")
         return None
+    if abs(val) > max_abs:
+        errors.append(f"参数 {label} 超出安全数值上限 ({max_abs:g})")
+        return None
     return val
+
+
+def _safe_combo_int(val: float, label: str, errors: list[str]) -> int | None:
+    if not math.isfinite(val) or abs(val) > 1e12:
+        errors.append(f"计算结果 {label} 溢出安全整数范围")
+        return None
+    return int(round(val))
+
+
+def _safe_combo_float(val: float, digits: int, label: str, errors: list[str]) -> float | None:
+    if not math.isfinite(val) or abs(val) > 1e12:
+        errors.append(f"计算结果 {label} 溢出安全数值范围")
+        return None
+    return round(val, digits)
 
 
 def validate_custom_char_combo(payload: dict[str, Any]) -> dict[str, Any]:
@@ -812,51 +1000,67 @@ def validate_custom_char_combo(payload: dict[str, Any]) -> dict[str, Any]:
 
     # 1. Apply optional multiplier/delta modifiers (compatible with akchar/v1 stats)
     if "hp_mult" in stats_in and stats_in["hp_mult"] is not None:
-        v = _parse_combo_num(stats_in["hp_mult"], "hp_mult", errors)
+        v = _parse_combo_num(stats_in["hp_mult"], "hp_mult", errors, max_abs=_MAX_COMBO_MULT)
         if v is not None:
             if v <= 0:
                 errors.append("生命倍率 hp_mult 必须大于 0")
             else:
-                effective["max_hp"] = int(round(effective["max_hp"] * v))
+                res = _safe_combo_int(effective["max_hp"] * v, "max_hp", errors)
+                if res is not None:
+                    effective["max_hp"] = res
     if "atk_mult" in stats_in and stats_in["atk_mult"] is not None:
-        v = _parse_combo_num(stats_in["atk_mult"], "atk_mult", errors)
+        v = _parse_combo_num(stats_in["atk_mult"], "atk_mult", errors, max_abs=_MAX_COMBO_MULT)
         if v is not None:
             if v <= 0:
                 errors.append("攻击倍率 atk_mult 必须大于 0")
             else:
-                effective["atk"] = int(round(effective["atk"] * v))
+                res = _safe_combo_int(effective["atk"] * v, "atk", errors)
+                if res is not None:
+                    effective["atk"] = res
     if "def_mult" in stats_in and stats_in["def_mult"] is not None:
-        v = _parse_combo_num(stats_in["def_mult"], "def_mult", errors)
+        v = _parse_combo_num(stats_in["def_mult"], "def_mult", errors, max_abs=_MAX_COMBO_MULT)
         if v is not None:
             if v < 0:
                 errors.append("防御倍率 def_mult 不能为负数")
             else:
-                effective["def"] = int(round(effective["def"] * v))
+                res = _safe_combo_int(effective["def"] * v, "def", errors)
+                if res is not None:
+                    effective["def"] = res
     if "res_add" in stats_in and stats_in["res_add"] is not None:
         v = _parse_combo_num(stats_in["res_add"], "res_add", errors)
         if v is not None:
-            effective["magic_res"] = round(effective["magic_res"] + v, 2)
+            res_f = _safe_combo_float(effective["magic_res"] + v, 2, "magic_res", errors)
+            if res_f is not None:
+                effective["magic_res"] = res_f
     if "cost_delta" in stats_in and stats_in["cost_delta"] is not None:
         v = _parse_combo_num(stats_in["cost_delta"], "cost_delta", errors)
         if v is not None:
-            effective["cost"] = max(0, int(round(effective["cost"] + v)))
+            res = _safe_combo_int(effective["cost"] + v, "cost", errors)
+            if res is not None:
+                effective["cost"] = max(0, res)
     if "block_add" in stats_in and stats_in["block_add"] is not None:
         v = _parse_combo_num(stats_in["block_add"], "block_add", errors)
         if v is not None:
-            effective["block_cnt"] = int(round(effective["block_cnt"] + v))
+            res = _safe_combo_int(effective["block_cnt"] + v, "block_cnt", errors)
+            if res is not None:
+                effective["block_cnt"] = res
     if "atk_speed_add" in stats_in and stats_in["atk_speed_add"] is not None:
         v = _parse_combo_num(stats_in["atk_speed_add"], "atk_speed_add", errors)
         if v is not None:
-            effective["attack_speed"] = round(effective["attack_speed"] + v, 2)
+            res_f = _safe_combo_float(effective["attack_speed"] + v, 2, "attack_speed", errors)
+            if res_f is not None:
+                effective["attack_speed"] = res_f
     if "respawn_mult" in stats_in and stats_in["respawn_mult"] is not None:
-        v = _parse_combo_num(stats_in["respawn_mult"], "respawn_mult", errors)
+        v = _parse_combo_num(stats_in["respawn_mult"], "respawn_mult", errors, max_abs=_MAX_COMBO_MULT)
         if v is not None:
             if v <= 0:
                 errors.append("再部署倍率 respawn_mult 必须大于 0")
             else:
-                effective["respawn_time"] = int(round(effective["respawn_time"] * v))
+                res = _safe_combo_int(effective["respawn_time"] * v, "respawn_time", errors)
+                if res is not None:
+                    effective["respawn_time"] = res
     if "sp_cost_mult" in stats_in and stats_in["sp_cost_mult"] is not None:
-        v = _parse_combo_num(stats_in["sp_cost_mult"], "sp_cost_mult", errors)
+        v = _parse_combo_num(stats_in["sp_cost_mult"], "sp_cost_mult", errors, max_abs=_MAX_COMBO_MULT)
         if v is not None:
             if v <= 0:
                 errors.append("技力消耗倍率 sp_cost_mult 必须大于 0")
@@ -865,7 +1069,9 @@ def validate_custom_char_combo(payload: dict[str, Any]) -> dict[str, Any]:
     if "init_sp_add" in stats_in and stats_in["init_sp_add"] is not None:
         v = _parse_combo_num(stats_in["init_sp_add"], "init_sp_add", errors)
         if v is not None:
-            init_sp_add = int(round(v))
+            res = _safe_combo_int(v, "init_sp_add", errors)
+            if res is not None:
+                init_sp_add = res
 
     # 2. Apply direct absolute stat overrides
     int_stat_keys = ("max_hp", "atk", "def", "cost", "block_cnt", "respawn_time")
@@ -874,12 +1080,16 @@ def validate_custom_char_combo(payload: dict[str, Any]) -> dict[str, Any]:
         if k in stats_in and stats_in[k] is not None:
             v = _parse_combo_num(stats_in[k], k, errors)
             if v is not None:
-                effective[k] = int(round(v))
+                res = _safe_combo_int(v, k, errors)
+                if res is not None:
+                    effective[k] = res
     for k in float_stat_keys:
         if k in stats_in and stats_in[k] is not None:
             v = _parse_combo_num(stats_in[k], k, errors)
             if v is not None:
-                effective[k] = round(v, 4)
+                res_f = _safe_combo_float(v, 4, k, errors)
+                if res_f is not None:
+                    effective[k] = res_f
 
     # 3. Stat sanity errors & balance warnings
     if effective["max_hp"] <= 0:
@@ -942,24 +1152,9 @@ def validate_custom_char_combo(payload: dict[str, Any]) -> dict[str, Any]:
     )
     skill_ids: list[str] = []
     if raw_skills is not None:
-        if not isinstance(raw_skills, list):
-            errors.append("skills 必须为列表")
-        else:
-            for idx, entry in enumerate(raw_skills):
-                if isinstance(entry, str):
-                    sid = entry.strip()
-                elif isinstance(entry, dict):
-                    raw_sid = (
-                        entry.get("skill_id")
-                        if "skill_id" in entry
-                        else entry.get("skillId")
-                    )
-                    sid = str(raw_sid or "").strip() if isinstance(raw_sid, str) else ""
-                else:
-                    errors.append(f"skills[{idx}] 必须为字符串或包含 skill_id 的对象")
-                    continue
-                if sid:
-                    skill_ids.append(sid)
+        parsed_ids, skill_parse_errors = _parse_skill_entries(raw_skills, field_name="skills")
+        skill_ids.extend(parsed_ids)
+        errors.extend(skill_parse_errors)
 
     if len(skill_ids) > 3:
         errors.append(f"最多支持装配 3 个技能（当前 {len(skill_ids)} 个）")

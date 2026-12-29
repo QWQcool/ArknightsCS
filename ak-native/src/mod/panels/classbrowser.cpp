@@ -10,6 +10,7 @@
 //     想看值就加进 Watch，由 Worker 线程刷新。
 // ============================================================================
 #include "panels/panels.h"
+#include "mod_state.h"
 #include "core/log.h"
 #include "core/reflect.h"
 #include "core/taskbus.h"
@@ -93,7 +94,9 @@ static void DrawFieldRow(FieldInfo *f, Il2CppClass *owner, const ArkClassEntry *
         ImGui::TextDisabled("0x%04zX", off);
 
     ImGui::TableNextColumn();
-    if (ImGui::SmallButton("监视"))
+    const AkConfig *cfg = ak::mod::GetConfig();
+    const bool readOnly = (cfg && cfg->standalone_mode != 0);
+    if (!readOnly && ImGui::SmallButton("监视"))
     {
         Il2CppObject *inst = nullptr;
         if (!isStatic)
@@ -161,14 +164,19 @@ static void DrawClassDetail(const ArkClassEntry *e)
     }
 
     // 跳到「对象」页：类浏览器只能看类型，要改值必须先拿到**活实例**。
-    // 这个按钮把当前类交给对象页，省得在那边再搜一遍。
-    if (ImGui::SmallButton("→ 对象（枚举实例）"))
+    // 官服独立模式只读，隐藏对象页写入口。
+    const AkConfig *cfg = ak::mod::GetConfig();
+    const bool readOnly = (cfg && cfg->standalone_mode != 0);
+    if (!readOnly)
     {
-        ArkSelSetClass(e->klass);
-        ArkObjRequestEnum();
+        if (ImGui::SmallButton("→ 对象（枚举实例）"))
+        {
+            ArkSelSetClass(e->klass);
+            ArkObjRequestEnum();
+        }
+        ImGui::SameLine();
+        ImGui::TextDisabled("到「对象」页枚举它当前的活实例、展开字段树");
     }
-    ImGui::SameLine();
-    ImGui::TextDisabled("到「对象」页枚举它当前的活实例、展开字段树");
 
     if (api.il2cpp_class_instance_size)
         ImGui::TextDisabled("实例大小 %d 字节", api.il2cpp_class_instance_size(e->klass));

@@ -17,10 +17,22 @@ export type StudioNodeType =
   | "REST"
   | "ENCOUNTER"
   | "TREASURE"
+  | "ENTERTAINMENT"
+  | "UNKNOWN"
   | "WISH"
   | "SACRIFICE"
+  | "EXPEDITION"
   | "BATTLE_SHOP"
-  | "PORTAL";
+  | "PORTAL"
+  | "MISSION"
+  | "STORY"
+  | "STORY_HIDDEN"
+  | "ALCHEMY"
+  | "DUEL"
+  | "SPECIAL_ZONE"
+  | "STASHED_RECRUIT"
+  | "FINAL"
+  | "ENTRANCE";
 
 export interface StudioNodeTypeMeta {
   key: StudioNodeType;
@@ -108,6 +120,26 @@ export const STUDIO_NODE_TYPES: Record<StudioNodeType, StudioNodeTypeMeta> = {
     strokeDark: "#ffd24c",
     strokeLight: "#a16207",
   },
+  ENTERTAINMENT: {
+    key: "ENTERTAINMENT",
+    short: "娱乐",
+    label: "ENTERTAINMENT · 娱乐 (游乐/演出)",
+    color: "#fb923c",
+    fillDark: "#2c180a",
+    fillLight: "#ffedd5",
+    strokeDark: "#fb923c",
+    strokeLight: "#c2410c",
+  },
+  UNKNOWN: {
+    key: "UNKNOWN",
+    short: "未知",
+    label: "UNKNOWN · 未知节点",
+    color: "#94a3b8",
+    fillDark: "#181d26",
+    fillLight: "#e2e8f0",
+    strokeDark: "#94a3b8",
+    strokeLight: "#475569",
+  },
   WISH: {
     key: "WISH",
     short: "祈愿",
@@ -127,6 +159,16 @@ export const STUDIO_NODE_TYPES: Record<StudioNodeType, StudioNodeTypeMeta> = {
     fillLight: "#ffe4e6",
     strokeDark: "#fb7185",
     strokeLight: "#be123c",
+  },
+  EXPEDITION: {
+    key: "EXPEDITION",
+    short: "远征",
+    label: "EXPEDITION · 远征 (先行一步)",
+    color: "#34d399",
+    fillDark: "#0b241d",
+    fillLight: "#d1fae5",
+    strokeDark: "#34d399",
+    strokeLight: "#047857",
   },
   BATTLE_SHOP: {
     key: "BATTLE_SHOP",
@@ -148,6 +190,98 @@ export const STUDIO_NODE_TYPES: Record<StudioNodeType, StudioNodeTypeMeta> = {
     strokeDark: "#60a5fa",
     strokeLight: "#1d4ed8",
   },
+  MISSION: {
+    key: "MISSION",
+    short: "委托",
+    label: "MISSION · 委托 (任务节点)",
+    color: "#38bdf8",
+    fillDark: "#0b2030",
+    fillLight: "#e0f2fe",
+    strokeDark: "#38bdf8",
+    strokeLight: "#0369a1",
+  },
+  STORY: {
+    key: "STORY",
+    short: "剧情",
+    label: "STORY · 剧情 (叙事节点)",
+    color: "#c084fc",
+    fillDark: "#211233",
+    fillLight: "#f3e8ff",
+    strokeDark: "#c084fc",
+    strokeLight: "#7e22ce",
+  },
+  STORY_HIDDEN: {
+    key: "STORY_HIDDEN",
+    short: "隐剧",
+    label: "STORY_HIDDEN · 隐藏剧情",
+    color: "#e879f9",
+    fillDark: "#2a1130",
+    fillLight: "#fae8ff",
+    strokeDark: "#e879f9",
+    strokeLight: "#a21caf",
+  },
+  ALCHEMY: {
+    key: "ALCHEMY",
+    short: "炼金",
+    label: "ALCHEMY · 炼金 (合成/调和)",
+    color: "#a3e635",
+    fillDark: "#1c280a",
+    fillLight: "#ecfccb",
+    strokeDark: "#a3e635",
+    strokeLight: "#4d7c0f",
+  },
+  DUEL: {
+    key: "DUEL",
+    short: "决斗",
+    label: "DUEL · 决斗 (单挑/切磋)",
+    color: "#f97316",
+    fillDark: "#2e1508",
+    fillLight: "#ffedd5",
+    strokeDark: "#f97316",
+    strokeLight: "#c2410c",
+    isElite: true,
+  },
+  SPECIAL_ZONE: {
+    key: "SPECIAL_ZONE",
+    short: "特区",
+    label: "SPECIAL_ZONE · 特殊区域",
+    color: "#818cf8",
+    fillDark: "#151833",
+    fillLight: "#e0e7ff",
+    strokeDark: "#818cf8",
+    strokeLight: "#4338ca",
+  },
+  STASHED_RECRUIT: {
+    key: "STASHED_RECRUIT",
+    short: "预招",
+    label: "STASHED_RECRUIT · 预备招募",
+    color: "#22d3ee",
+    fillDark: "#08242b",
+    fillLight: "#cffafe",
+    strokeDark: "#22d3ee",
+    strokeLight: "#0e7490",
+  },
+  FINAL: {
+    key: "FINAL",
+    short: "终局",
+    label: "FINAL · 终局 (最终决战)",
+    color: "#facc15",
+    fillDark: "#3b0a14",
+    fillLight: "#881337",
+    strokeDark: "#facc15",
+    strokeLight: "#be123c",
+    isBoss: true,
+  },
+  ENTRANCE: {
+    key: "ENTRANCE",
+    short: "入口",
+    label: "ENTRANCE · 入口 (起始点)",
+    color: "#4ade80",
+    fillDark: "#0b2616",
+    fillLight: "#dcfce7",
+    strokeDark: "#4ade80",
+    strokeLight: "#15803d",
+  },
 };
 
 export const STUDIO_NODE_TYPE_LIST: StudioNodeTypeMeta[] = Object.values(STUDIO_NODE_TYPES);
@@ -160,10 +294,30 @@ export const STUDIO_NODE_TYPE_INT_TO_NAME: Record<number, StudioNodeType> = {
   16: "REST",
   32: "ENCOUNTER",
   64: "TREASURE",
+  128: "ENTERTAINMENT",
+  256: "UNKNOWN",
   512: "WISH",
   1024: "SACRIFICE",
+  2048: "EXPEDITION",
   4096: "BATTLE_SHOP",
   8192: "PORTAL",
+  16384: "MISSION",
+  32768: "STORY",
+  65536: "STORY_HIDDEN",
+  131072: "ALCHEMY",
+  262144: "DUEL",
+  524288: "SPECIAL_ZONE",
+  1048576: "STASHED_RECRUIT",
+  8388608: "FINAL",
+  268435456: "ENTRANCE",
+};
+
+const STUDIO_NODE_TYPE_ALIASES: Record<string, StudioNodeType> = {
+  BATTLE_NORMAL: "BATTLE",
+  BATTLE_ELITE: "ELITE",
+  BATTLE_BOSS: "BOSS",
+  INCIDENT: "ENCOUNTER",
+  EVENT: "ENCOUNTER",
 };
 
 export const ROGUE_THEMES = [
@@ -182,6 +336,7 @@ export interface NodeCustomRewards {
   shield?: number;
   relics?: string[];
   tickets?: string[];
+  scrap?: string[];
   replace_default_rewards?: boolean;
 }
 
@@ -225,6 +380,8 @@ export interface StudioMapPack {
   theme: string;
   description: string;
   builtin: boolean;
+  seed?: string;
+  source_archive_id?: string;
   start_bonus: StudioStartBonus;
   zones: StudioMapZone[];
 }
@@ -282,9 +439,16 @@ export function gridToPx(x: number, y: number): { cx: number; cy: number } {
   };
 }
 
-export function pxToGrid(px: number, py: number): { x: number; y: number } {
-  const x = Math.max(0, Math.min(STUDIO_GRID_COLS - 1, Math.round((px - STUDIO_PAD_X) / STUDIO_STEP_X)));
-  const y = Math.max(0, Math.min(STUDIO_GRID_ROWS - 1, Math.round((py - STUDIO_PAD_Y) / STUDIO_STEP_Y)));
+export function pxToGrid(
+  px: number,
+  py: number,
+  maxCols = STUDIO_GRID_COLS,
+  maxRows = STUDIO_GRID_ROWS,
+): { x: number; y: number } {
+  const cols = Math.max(STUDIO_GRID_COLS, maxCols);
+  const rows = Math.max(STUDIO_GRID_ROWS, maxRows);
+  const x = Math.max(0, Math.min(cols - 1, Math.round((px - STUDIO_PAD_X) / STUDIO_STEP_X)));
+  const y = Math.max(0, Math.min(rows - 1, Math.round((py - STUDIO_PAD_Y) / STUDIO_STEP_Y)));
   return { x, y };
 }
 
@@ -305,6 +469,7 @@ export function normalizeNodeType(rawType: unknown): StudioNodeType {
   }
   const str = String(rawType ?? "BATTLE").trim().toUpperCase();
   if (str in STUDIO_NODE_TYPES) return str as StudioNodeType;
+  if (str in STUDIO_NODE_TYPE_ALIASES) return STUDIO_NODE_TYPE_ALIASES[str];
   if (/^\d+$/.test(str)) {
     const num = Number(str);
     if (STUDIO_NODE_TYPE_INT_TO_NAME[num]) return STUDIO_NODE_TYPE_INT_TO_NAME[num];
@@ -327,39 +492,53 @@ export function normalizeCustomRewards(raw: unknown): NodeCustomRewards | undefi
   if (!raw || typeof raw !== "object") return undefined;
   const r = raw as Record<string, unknown>;
   const gold = Math.max(0, Math.round(safeNum(r.gold, 0)));
-  const hope = Math.max(0, Math.round(safeNum(r.hope, 0)));
-  const hp = Math.max(0, Math.round(safeNum(r.hp, 0)));
-  const shield = Math.max(0, Math.round(safeNum(r.shield, 0)));
+  const hope = Math.round(safeNum(r.hope, 0));
+  const hp = Math.round(safeNum(r.hp, 0));
+  const shield = Math.round(safeNum(r.shield, 0));
   const relics = Array.isArray(r.relics)
-    ? [...new Set(r.relics.map((v) => String(v ?? "").trim()).filter(Boolean))]
+    ? r.relics.map((v) => String(v ?? "").trim()).filter(Boolean)
     : [];
   const tickets = Array.isArray(r.tickets)
-    ? [...new Set(r.tickets.map((v) => String(v ?? "").trim()).filter(Boolean))]
+    ? r.tickets.map((v) => String(v ?? "").trim()).filter(Boolean)
+    : [];
+  const scrap = Array.isArray(r.scrap)
+    ? r.scrap.map((v) => String(v ?? "").trim()).filter(Boolean)
     : [];
   const replace_default_rewards = Boolean(r.replace_default_rewards);
-  if (!gold && !hope && !hp && !shield && !relics.length && !tickets.length && !replace_default_rewards) {
+  if (
+    !gold &&
+    hope === 0 &&
+    hp === 0 &&
+    shield === 0 &&
+    !relics.length &&
+    !tickets.length &&
+    !scrap.length &&
+    !replace_default_rewards
+  ) {
     return undefined;
   }
-  return {
-    gold,
-    hope,
-    hp,
-    shield,
-    relics,
-    tickets,
-    replace_default_rewards,
-  };
+  const out: NodeCustomRewards = {};
+  if (gold > 0) out.gold = gold;
+  if (hope !== 0) out.hope = hope;
+  if (hp !== 0) out.hp = hp;
+  if (shield !== 0) out.shield = shield;
+  if (relics.length) out.relics = relics;
+  if (tickets.length) out.tickets = tickets;
+  if (scrap.length) out.scrap = scrap;
+  if (replace_default_rewards) out.replace_default_rewards = true;
+  return out;
 }
 
 export function hasCustomRewards(rewards?: NodeCustomRewards | null): boolean {
   if (!rewards) return false;
   return Boolean(
     (rewards.gold && rewards.gold > 0) ||
-      (rewards.hope && rewards.hope > 0) ||
-      (rewards.hp && rewards.hp > 0) ||
-      (rewards.shield && rewards.shield > 0) ||
+      (rewards.hope && rewards.hope !== 0) ||
+      (rewards.hp && rewards.hp !== 0) ||
+      (rewards.shield && rewards.shield !== 0) ||
       (Array.isArray(rewards.relics) && rewards.relics.length > 0) ||
       (Array.isArray(rewards.tickets) && rewards.tickets.length > 0) ||
+      (Array.isArray(rewards.scrap) && rewards.scrap.length > 0) ||
       rewards.replace_default_rewards,
   );
 }
@@ -377,8 +556,8 @@ export function normalizeStudioZone(z: any, fallbackIndex = 1): StudioMapZone {
 
   const coordToId = new Map<string, string>();
   const staged = zNodes.map((n: any) => {
-    const nx = Math.max(0, Math.min(STUDIO_GRID_COLS - 1, Math.round(safeNum(n?.x ?? n?.pos?.x, 0))));
-    const ny = Math.max(0, Math.min(STUDIO_GRID_ROWS - 1, Math.round(safeNum(n?.y ?? n?.pos?.y, 2))));
+    const nx = Math.max(0, Math.round(safeNum(n?.x ?? n?.pos?.x, 0)));
+    const ny = Math.max(0, Math.round(safeNum(n?.y ?? n?.pos?.y, 2)));
     const rawId = n?.id ?? n?.index ?? n?.node_id;
     const nid = rawId != null && String(rawId).trim() !== "" ? String(rawId).trim() : nodeIdFor(nx, ny);
     coordToId.set(`${nx},${ny}`, nid);
@@ -400,8 +579,8 @@ export function normalizeStudioZone(z: any, fallbackIndex = 1): StudioMapZone {
           if (e && typeof e === "object") {
             if (e.id != null && String(e.id) !== "") return String(e.id);
             if (e.x != null && e.y != null) {
-              const ex = Math.max(0, Math.min(STUDIO_GRID_COLS - 1, Math.round(safeNum(e.x, 0))));
-              const ey = Math.max(0, Math.min(STUDIO_GRID_ROWS - 1, Math.round(safeNum(e.y, 0))));
+              const ex = Math.max(0, Math.round(safeNum(e.x, 0)));
+              const ey = Math.max(0, Math.round(safeNum(e.y, 0)));
               return coordToId.get(`${ex},${ey}`) || nodeIdFor(ex, ey);
             }
             return "";
@@ -447,6 +626,9 @@ export function clonePack(raw: unknown): StudioMapPack {
   const zones: StudioMapZone[] = rawZones.length
     ? rawZones.map((z: any, idx: number) => normalizeStudioZone(z, idx + 1))
     : [{ zone_index: 1, name: "第 1 层", nodes: [] }];
+  const seed = src.seed != null ? String(src.seed).trim() : "";
+  const sourceArchiveId =
+    src.source_archive_id != null ? String(src.source_archive_id).trim() : "";
 
   return {
     id: String(src.id || ""),
@@ -454,12 +636,14 @@ export function clonePack(raw: unknown): StudioMapPack {
     theme: String(src.theme || "rogue_5"),
     description: String(src.description ?? src.desc ?? ""),
     builtin: Boolean(src.builtin ?? src.is_builtin),
+    seed: seed || undefined,
+    source_archive_id: sourceArchiveId || undefined,
     start_bonus: {
       ...bonus,
-      gold: Math.max(0, Math.round(safeNum(bonus.gold, 0))),
-      hope: Math.max(0, Math.round(safeNum(bonus.hope, 0))),
-      hp: Math.max(0, Math.round(safeNum(bonus.hp, 0))),
-      shield: Math.max(0, Math.round(safeNum(bonus.shield, 0))),
+      gold: Math.round(safeNum(bonus.gold, 0)),
+      hope: Math.round(safeNum(bonus.hope, 0)),
+      hp: Math.round(safeNum(bonus.hp, 0)),
+      shield: Math.round(safeNum(bonus.shield, 0)),
       relics: bonusRelics,
     },
     zones,
@@ -494,17 +678,17 @@ export function createStarterPack(): StudioMapPack {
 }
 
 export function buildPackPayload(p: StudioMapPack) {
-  return {
+  const outPack: Record<string, unknown> = {
     id: p.id.trim(),
     name: p.name.trim() || "未命名地图包",
     theme: p.theme || "rogue_5",
     description: p.description.trim(),
     start_bonus: {
       ...p.start_bonus,
-      gold: Math.max(0, Math.round(safeNum(p.start_bonus.gold, 0))),
-      hope: Math.max(0, Math.round(safeNum(p.start_bonus.hope, 0))),
-      hp: Math.max(0, Math.round(safeNum(p.start_bonus.hp, 0))),
-      shield: Math.max(0, Math.round(safeNum(p.start_bonus.shield, 0))),
+      gold: Math.round(safeNum(p.start_bonus.gold, 0)),
+      hope: Math.round(safeNum(p.start_bonus.hope, 0)),
+      hp: Math.round(safeNum(p.start_bonus.hp, 0)),
+      shield: Math.round(safeNum(p.start_bonus.shield, 0)),
       relics: Array.isArray(p.start_bonus.relics) ? p.start_bonus.relics.slice() : [],
     },
     zones: p.zones.map((z, idx) => ({
@@ -514,8 +698,8 @@ export function buildPackPayload(p: StudioMapPack) {
         const rewards = normalizeCustomRewards(n.custom_rewards);
         const out: Record<string, unknown> = {
           id: n.id,
-          x: n.x,
-          y: n.y,
+          x: Math.max(0, Math.round(safeNum(n.x, 0))),
+          y: Math.max(0, Math.round(safeNum(n.y, 0))),
           type: normalizeNodeType(n.type),
           zone_end: Boolean(n.zone_end),
           stage: n.stage || "",
@@ -530,6 +714,11 @@ export function buildPackPayload(p: StudioMapPack) {
       }),
     })),
   };
+  if (p.seed && p.seed.trim()) outPack.seed = p.seed.trim();
+  if (p.source_archive_id && p.source_archive_id.trim()) {
+    outPack.source_archive_id = p.source_archive_id.trim();
+  }
+  return outPack;
 }
 
 export interface AutoLayoutResult {
@@ -541,9 +730,9 @@ export interface AutoLayoutResult {
  * Topological longest-path layout with guaranteed unique grid coordinates in 8x5.
  */
 export function computeAutoLayout(nodesInput: StudioMapNode[]): AutoLayoutResult | { error: string } {
-  const maxSlots = STUDIO_GRID_COLS * STUDIO_GRID_ROWS;
-  if (nodesInput.length > maxSlots) {
-    return { error: `当前层节点数 (${nodesInput.length}) 超过网格容量 (${maxSlots})，无法自动排版` };
+  const maxNodes = 64;
+  if (nodesInput.length > maxNodes) {
+    return { error: `当前层节点数 (${nodesInput.length}) 超过单层上限 (${maxNodes})，无法自动排版` };
   }
   const nodes = nodesInput.map((n) => ({ ...n, next: [...n.next] }));
   const nodeMap = new Map(nodes.map((n) => [n.id, n]));
@@ -558,7 +747,7 @@ export function computeAutoLayout(nodesInput: StudioMapNode[]): AutoLayoutResult
   const queue = nodes.filter((n) => (inDeg.get(n.id) || 0) === 0).map((n) => n.id);
   if (!queue.length && nodes.length) queue.push(nodes[0].id);
 
-  const relaxLimit = nodes.length * 4;
+  const relaxLimit = Math.max(1, nodes.length * 4);
   let steps = 0;
   while (queue.length && steps < relaxLimit) {
     steps++;
@@ -568,7 +757,7 @@ export function computeAutoLayout(nodesInput: StudioMapNode[]): AutoLayoutResult
     const curD = depth.get(curId) || 0;
     cur.next.forEach((tid) => {
       if (!nodeMap.has(tid)) return;
-      const nextD = Math.min(STUDIO_GRID_COLS - 1, curD + 1);
+      const nextD = Math.min(15, curD + 1);
       if (nextD > (depth.get(tid) || 0)) {
         depth.set(tid, nextD);
         queue.push(tid);
@@ -576,9 +765,17 @@ export function computeAutoLayout(nodesInput: StudioMapNode[]): AutoLayoutResult
     });
   }
 
-  const cols: StudioMapNode[][] = Array.from({ length: STUDIO_GRID_COLS }, () => []);
+  const maxDepth = Math.max(0, ...Array.from(depth.values()));
+  const gridCols = Math.max(
+    STUDIO_GRID_COLS,
+    maxDepth + 1,
+    Math.ceil(nodes.length / STUDIO_GRID_ROWS),
+  );
+  const gridRows = Math.max(STUDIO_GRID_ROWS, ...nodes.map((n) => n.y + 1));
+
+  const cols: StudioMapNode[][] = Array.from({ length: gridCols }, () => []);
   nodes.forEach((n) => {
-    const col = Math.max(0, Math.min(STUDIO_GRID_COLS - 1, depth.get(n.id) || 0));
+    const col = Math.max(0, Math.min(gridCols - 1, depth.get(n.id) || 0));
     cols[col].push(n);
   });
 
@@ -595,16 +792,16 @@ export function computeAutoLayout(nodesInput: StudioMapNode[]): AutoLayoutResult
 
   const findFreeSlot = (prefX: number, prefRowOrder: number[]) => {
     const colOrder = [prefX];
-    for (let d = 1; d < STUDIO_GRID_COLS; d++) {
-      if (prefX + d < STUDIO_GRID_COLS) colOrder.push(prefX + d);
+    for (let d = 1; d < gridCols; d++) {
+      if (prefX + d < gridCols) colOrder.push(prefX + d);
       if (prefX - d >= 0) colOrder.push(prefX - d);
     }
     for (const cx of colOrder) {
       const rowsTry = cx === prefX ? prefRowOrder : [2, 1, 3, 0, 4];
       for (const cy of rowsTry) {
-        if (!occupied.has(`${cx},${cy}`)) return { x: cx, y: cy };
+        if (cy < gridRows && !occupied.has(`${cx},${cy}`)) return { x: cx, y: cy };
       }
-      for (let cy = 0; cy < STUDIO_GRID_ROWS; cy++) {
+      for (let cy = 0; cy < gridRows; cy++) {
         if (!occupied.has(`${cx},${cy}`)) return { x: cx, y: cy };
       }
     }
@@ -617,7 +814,7 @@ export function computeAutoLayout(nodesInput: StudioMapNode[]): AutoLayoutResult
     const preferred = rowOrders[colNodes.length] || [2, 1, 3, 0, 4];
     for (let idx = 0; idx < colNodes.length; idx++) {
       const n = colNodes[idx];
-      const startRow = preferred[idx] !== undefined ? preferred[idx] : idx % STUDIO_GRID_ROWS;
+      const startRow = preferred[idx] !== undefined ? preferred[idx] : idx % gridRows;
       const orderedRows = [startRow, ...preferred.filter((r) => r !== startRow)];
       const slot = findFreeSlot(x, orderedRows);
       if (!slot) return { error: "网格无足够空位完成自动排版" };

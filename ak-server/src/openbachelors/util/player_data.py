@@ -9,7 +9,7 @@ import logging
 import time
 
 from psycopg.types.json import Json
-from fastapi import Response
+from fastapi import HTTPException, Response
 import orjson
 from psycopg import sql
 
@@ -62,6 +62,7 @@ from .helper import (
     load_delta_json_obj,
     save_delta_json_obj,
     get_username_by_token,
+    resolve_player_subdir,
 )
 from .db_manager import IS_DB_READY, get_db_conn_or_pool, create_user_if_necessary
 from .log_helper import IS_DEBUG
@@ -1176,10 +1177,9 @@ class PlayerData(OverlayJson, SavableThing):
             else:
                 token = cls.DEFAULT_TOKEN
 
-        username = get_username_by_token(token)
-
         config = const_json_loader[CONFIG_JSON]
         if config["multi_user"]:
+            username = get_username_by_token(token)
             if IS_DB_READY:
                 await create_user_if_necessary(username)
 
@@ -1213,29 +1213,24 @@ class PlayerData(OverlayJson, SavableThing):
                 )
             else:
                 save_aggregator = None
+                sav_dir = resolve_player_subdir(MULTI_USER_SAV_DIRPATH, username)
+                extra_dir = resolve_player_subdir(MULTI_EXTRA_SAVE_DIRPATH, username)
+                replay_dir = resolve_player_subdir(MULTI_REPLAY_DIRPATH, username)
 
                 (
                     sav_delta_json,
                     sav_pending_delta_json,
                     extra_save,
                 ) = await asyncio.gather(
-                    FileBasedDeltaJson.create(
-                        os.path.join(MULTI_USER_SAV_DIRPATH, username, "delta.json")
-                    ),
-                    FileBasedDeltaJson.create(
-                        os.path.join(
-                            MULTI_USER_SAV_DIRPATH, username, "pending_delta.json"
-                        )
-                    ),
-                    ExtraSave.create(
-                        os.path.join(MULTI_EXTRA_SAVE_DIRPATH, username, "extra.json")
-                    ),
+                    FileBasedDeltaJson.create(str(sav_dir / "delta.json")),
+                    FileBasedDeltaJson.create(str(sav_dir / "pending_delta.json")),
+                    ExtraSave.create(str(extra_dir / "extra.json")),
                 )
 
-                battle_replay_manager = BattleReplayManager(
-                    os.path.join(MULTI_REPLAY_DIRPATH, username)
-                )
+                battle_replay_manager = BattleReplayManager(str(replay_dir))
         else:
+            if player_id is not None:
+                get_username_by_token(player_id)
             save_aggregator = None
 
             (
@@ -1349,9 +1344,15 @@ def player_data_decorator(func):
     @wraps(func)
     async def wrapper(*args, **kwargs):
         request = kwargs.get("request")
-        save_key = PlayerData.resolve_save_key(request=request)
+        try:
+            save_key = PlayerData.resolve_save_key(request=request)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         async with async_player_save_lock(save_key):
-            player_data = await PlayerData.create(request=request)
+            try:
+                player_data = await PlayerData.create(request=request)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
             json_response = await func(player_data, *args, **kwargs)
 
             if not isinstance(json_response, dict):

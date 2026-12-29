@@ -46,7 +46,31 @@ fn find_windows_kit_rc(arch_dir: &str) -> Option<PathBuf> {
     candidates.pop()
 }
 
+fn find_program_from_env(var_name: &str) -> Option<PathBuf> {
+    let raw = env::var_os(var_name)?;
+    if raw.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(&raw);
+    if path.is_file() {
+        return Some(path);
+    }
+    if let Some(name) = raw.to_str() {
+        if let Some(found) = find_program_on_path(&[name]) {
+            return Some(found);
+        }
+    }
+    println!(
+        "cargo:warning={} was set to {:?}, but no matching executable was found.",
+        var_name, raw
+    );
+    None
+}
+
 fn find_zig_in_workspace(manifest_dir: &Path) -> Option<PathBuf> {
+    if let Some(zig) = find_program_from_env("ZIG") {
+        return Some(zig);
+    }
     if let Some(zig) = find_program_on_path(&["zig.exe", "zig"]) {
         return Some(zig);
     }
@@ -60,6 +84,30 @@ fn find_zig_in_workspace(manifest_dir: &Path) -> Option<PathBuf> {
         }
     }
     None
+}
+
+fn gnu_windres_candidates(target_arch: &str) -> &'static [&'static str] {
+    match target_arch {
+        "x86_64" => &[
+            "x86_64-w64-mingw32-windres.exe",
+            "x86_64-w64-mingw32-windres",
+            "windres.exe",
+            "windres",
+        ],
+        "x86" => &[
+            "i686-w64-mingw32-windres.exe",
+            "i686-w64-mingw32-windres",
+            "windres.exe",
+            "windres",
+        ],
+        "aarch64" => &[
+            "aarch64-w64-mingw32-windres.exe",
+            "aarch64-w64-mingw32-windres",
+            "windres.exe",
+            "windres",
+        ],
+        _ => &["windres.exe", "windres"],
+    }
 }
 
 fn compile_rc_with_msvc_rc(rc_exe: &Path, assets_dir: &Path, rc_file: &Path, res_out: &Path) -> bool {
@@ -131,10 +179,25 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/app.rc");
     println!("cargo:rerun-if-changed=assets/app.ico");
     println!("cargo:rerun-if-changed=assets/app_icon_64.rgba");
+    for env_key in [
+        "WINDRES",
+        "RC",
+        "ZIG",
+        "PATH",
+        "WindowsSdkDir",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "AK_REQUIRE_RESOURCES",
+    ] {
+        println!("cargo:rerun-if-env-changed={env_key}");
+    }
 
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
+
+    let require_resources = env::var("AK_REQUIRE_RESOURCES").as_deref() == Ok("1")
+        || env::var("PROFILE").as_deref() == Ok("release");
 
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
@@ -143,25 +206,31 @@ fn main() {
     let ico_file = assets_dir.join("app.ico");
 
     if !rc_file.is_file() || !ico_file.is_file() {
-        println!(
-            "cargo:warning=skipping Windows icon resource embedding: missing {} or {}",
+        let msg = format!(
+            "missing Windows resource inputs: {} or {}",
             rc_file.display(),
             ico_file.display()
         );
+        if require_resources {
+            panic!("Required Windows resources cannot be embedded: {msg}");
+        }
+        println!("cargo:warning=skipping Windows icon resource embedding: {msg}");
         return;
     }
 
     let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
-    let arch_dir = match env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
-        Ok("x86") => "x86",
-        Ok("aarch64") => "arm64",
+    let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_else(|_| "x86_64".to_string());
+    let arch_dir = match target_arch.as_str() {
+        "x86" => "x86",
+        "aarch64" => "arm64",
         _ => "x64",
     };
 
     if target_env == "gnu" {
         let obj_out = out_dir.join("ak_companion_icon.o");
+        let windres_candidates = gnu_windres_candidates(&target_arch);
         if let Some(windres) =
-            find_program_on_path(&["x86_64-w64-mingw32-windres.exe", "windres.exe", "windres"])
+            find_program_from_env("WINDRES").or_else(|| find_program_on_path(windres_candidates))
         {
             if compile_rc_with_windres(&windres, &assets_dir, &rc_file, &obj_out) {
                 println!("cargo:rustc-link-arg-bins={}", obj_out.display());
@@ -172,8 +241,9 @@ fn main() {
 
     let res_out = out_dir.join("ak_companion_icon.res");
 
-    if let Some(rc_exe) =
-        find_program_on_path(&["rc.exe", "llvm-rc.exe"]).or_else(|| find_windows_kit_rc(arch_dir))
+    if let Some(rc_exe) = find_program_from_env("RC")
+        .or_else(|| find_program_on_path(&["rc.exe", "llvm-rc.exe", "llvm-rc"]))
+        .or_else(|| find_windows_kit_rc(arch_dir))
     {
         if compile_rc_with_msvc_rc(&rc_exe, &assets_dir, &rc_file, &res_out) {
             println!("cargo:rustc-link-arg-bins={}", res_out.display());
@@ -186,6 +256,12 @@ fn main() {
             println!("cargo:rustc-link-arg-bins={}", res_out.display());
             return;
         }
+    }
+
+    if require_resources {
+        panic!(
+            "No working Windows resource compiler (WINDRES / rc.exe / llvm-rc / zig rc) found for target {target_arch}-{target_env}; refusing to produce release binary without embedded PE icon & version resources."
+        );
     }
 
     println!(

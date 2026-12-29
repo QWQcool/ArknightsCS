@@ -465,6 +465,7 @@ def reset_all_operator_mods() -> dict[str, Any]:
 def import_operator_mods(
     mods_payload: dict[str, dict[str, Any]],
     replace: bool = False,
+    allow_empty: bool = False,
 ) -> dict[str, Any]:
     ct = const_json_loader[CHARACTER_TABLE]
     validated: dict[str, dict[str, Any]] = {}
@@ -478,6 +479,17 @@ def import_operator_mods(
             validated[cid] = clamp_mod_entry(raw_mod)
         except ValueError:
             skipped.append(str(cid))
+
+    if replace:
+        if skipped:
+            preview = ", ".join(skipped[:5])
+            raise ValueError(
+                f"Replacement import rejected because {len(skipped)} entries were invalid/skipped ({preview}); existing mods were preserved"
+            )
+        if not validated and not allow_empty:
+            raise ValueError(
+                "Replacement import rejected because no valid operator mods were provided (set allow_empty=true to clear all mods)"
+            )
 
     store = load_operator_mods()
     if replace:

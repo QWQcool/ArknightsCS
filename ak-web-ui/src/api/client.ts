@@ -37,6 +37,18 @@ export function formatApiErrorDetail(rawDetail: unknown, fallback = "Request fai
   return String(rawDetail);
 }
 
+export class ApiError extends Error {
+  status: number;
+  data: unknown;
+
+  constructor(message: string, status: number, data: unknown = null) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.data = data;
+  }
+}
+
 export async function api<T = any>(path: string, opts: ApiOptions = {}): Promise<T> {
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
@@ -53,17 +65,17 @@ export async function api<T = any>(path: string, opts: ApiOptions = {}): Promise
 
   const resp = await fetch(path, fetchOpts);
   const contentType = resp.headers.get("content-type") || "";
+  const rawText = await resp.text().catch(() => "");
   let data: any = null;
-  let textFallback = "";
+  let parseFailed = false;
 
-  if (contentType.includes("application/json")) {
-    data = await resp.json().catch(() => null);
+  if (resp.status === 204 || rawText.length === 0) {
+    data = {};
   } else {
-    textFallback = await resp.text().catch(() => "");
     try {
-      data = textFallback ? JSON.parse(textFallback) : {};
+      data = JSON.parse(rawText);
     } catch {
-      data = null;
+      parseFailed = true;
     }
   }
 
@@ -71,9 +83,16 @@ export async function api<T = any>(path: string, opts: ApiOptions = {}): Promise
     const rawDetail =
       data && typeof data === "object"
         ? (data.detail ?? data.error ?? data.message)
-        : textFallback || undefined;
+        : rawText || undefined;
     const detail = formatApiErrorDetail(rawDetail, `HTTP ${resp.status}`);
-    throw new Error(detail);
+    throw new ApiError(detail, resp.status, data);
+  }
+
+  if (parseFailed) {
+    const preview = rawText.trim().slice(0, 120);
+    throw new Error(
+      `服务端返回了非法的 JSON 响应 (${contentType || "unknown"})${preview ? `: ${preview}` : ""}`,
+    );
   }
 
   return (data ?? {}) as T;

@@ -21,8 +21,10 @@ import {
   buildStoryPayload,
   cloneStory,
   createStarterStory,
+  deleteStoryScene,
   nextChoiceId,
   nextSceneId,
+  renameStoryScene,
   type StoryChoiceDraft,
   type StoryEffectDraft,
   type StoryPackDraft,
@@ -59,6 +61,8 @@ export default function StudioStoryView() {
   const dirtyRef = useRef<boolean>(false);
   const originalIdRef = useRef<string>("");
   const storyIdRef = useRef<string>("");
+  const draftRevRef = useRef<number>(0);
+  const pendingRenameRef = useRef<{ idx: number; oldSid: string } | null>(null);
 
   dirtyRef.current = dirty;
   originalIdRef.current = originalId;
@@ -130,6 +134,8 @@ export default function StudioStoryView() {
 
   const hydrateStory = useCallback(
     (raw: unknown, persistedId: string, isDirty = false) => {
+      draftRevRef.current += 1;
+      pendingRenameRef.current = null;
       const cloned = cloneStory(raw);
       setStory(cloned);
       setOriginalId(persistedId);
@@ -146,7 +152,7 @@ export default function StudioStoryView() {
   );
 
   const loadStories = useCallback(
-    async (silent = false, selectId = "", forceReload = false) => {
+    async (silent = false, selectId = "", forceReload = false, expectedRev?: number) => {
       setLoadingList(true);
       try {
         const data = await api<any>("/api/admin/studio/stories");
@@ -156,6 +162,10 @@ export default function StudioStoryView() {
         setStories(list);
         if (data.active_story_id !== undefined) {
           setActiveStoryId(String(data.active_story_id || ""));
+        }
+
+        if (expectedRev !== undefined && draftRevRef.current !== expectedRev) {
+          return;
         }
 
         if (!selectId && dirtyRef.current) {
@@ -177,6 +187,9 @@ export default function StudioStoryView() {
             } catch {
               // Fallback
             }
+          }
+          if (expectedRev !== undefined && draftRevRef.current !== expectedRev) {
+            return;
           }
           hydrateStory(chosen, String(chosen.id || ""), false);
         }
@@ -237,14 +250,19 @@ export default function StudioStoryView() {
       toast("剧情至少需要 1 个场景", "err");
       return;
     }
+    const savedRev = draftRevRef.current;
     setSaving(true);
     try {
       const res = await api<any>("/api/admin/studio/stories", { method: "POST", body: payload });
       const savedId = String((res.story && res.story.id) || res.id || payload.id);
       setOriginalId(savedId);
-      setDirty(false);
       toast(`已保存剧情包: ${savedId}`, "ok");
-      await loadStories(true, savedId, true);
+      if (draftRevRef.current === savedRev) {
+        setDirty(false);
+        await loadStories(true, savedId, true, savedRev);
+      } else {
+        await loadStories(true, "", false, savedRev);
+      }
     } catch (e: any) {
       toast(`保存剧情失败: ${e.message}`, "err");
     } finally {
@@ -271,6 +289,8 @@ export default function StudioStoryView() {
         method: "DELETE",
       });
       toast(`已删除剧情包: ${originalId}`, "ok");
+      draftRevRef.current += 1;
+      pendingRenameRef.current = null;
       setOriginalId("");
       setDirty(false);
       await loadStories(true, "", true);
@@ -340,24 +360,50 @@ export default function StudioStoryView() {
 
   // Scene & Choice mutators
   const updateStoryMeta = (patch: Partial<StoryPackDraft>) => {
+    draftRevRef.current += 1;
     setStory((prev) => ({ ...prev, ...patch }));
     setDirty(true);
   };
 
   const updateCurrentScene = (updater: (sc: StorySceneDraft) => StorySceneDraft) => {
+    draftRevRef.current += 1;
     setStory((prev) => {
       const safeIdx = Math.max(0, Math.min(prev.scenes.length - 1, selectedSceneIdx));
-      const oldSid = prev.scenes[safeIdx]?.scene_id;
-      const scenes = prev.scenes.map((sc, idx) => (idx === safeIdx ? updater(sc) : sc));
-      const newSid = scenes[safeIdx]?.scene_id;
-      let entry = prev.entry_scene_id;
-      if (oldSid && newSid && oldSid !== newSid && entry === oldSid) {
-        entry = newSid;
+      const oldSid = prev.scenes[safeIdx]?.scene_id || "";
+      const updatedScene = updater(prev.scenes[safeIdx]);
+      const nextScenes = prev.scenes.map((sc, idx) => (idx === safeIdx ? updatedScene : sc));
+      if (oldSid !== updatedScene.scene_id) {
+        return renameStoryScene({ ...prev, scenes: nextScenes }, safeIdx, updatedScene.scene_id, oldSid);
       }
-      return { ...prev, entry_scene_id: entry, scenes };
+      return { ...prev, scenes: nextScenes };
     });
     setDirty(true);
   };
+
+  const handleRenameCurrentScene = (nextRawId: string) => {
+    draftRevRef.current += 1;
+    setStory((prev) => {
+      const safeIdx = Math.max(0, Math.min(prev.scenes.length - 1, selectedSceneIdx));
+      const curSid = prev.scenes[safeIdx]?.scene_id || "";
+      if (nextRawId.trim() === "") {
+        if (curSid.trim() && (!pendingRenameRef.current || pendingRenameRef.current.idx !== safeIdx)) {
+          pendingRenameRef.current = { idx: safeIdx, oldSid: curSid.trim() };
+        }
+        return renameStoryScene(prev, safeIdx, nextRawId);
+      }
+      const prevRef =
+        pendingRenameRef.current && pendingRenameRef.current.idx === safeIdx
+          ? pendingRenameRef.current.oldSid
+          : curSid;
+      pendingRenameRef.current = null;
+      return renameStoryScene(prev, safeIdx, nextRawId, prevRef);
+    });
+    setDirty(true);
+  };
+
+  useEffect(() => {
+    pendingRenameRef.current = null;
+  }, [selectedSceneIdx]);
 
   const handleAddScene = () => {
     const sid = nextSceneId(story.scenes);
@@ -379,6 +425,7 @@ export default function StudioStoryView() {
       ],
     };
     const nextIdx = story.scenes.length;
+    draftRevRef.current += 1;
     setStory((prev) => ({
       ...prev,
       entry_scene_id: prev.entry_scene_id || sid,
@@ -394,15 +441,19 @@ export default function StudioStoryView() {
       toast("剧情包至少需要保留 1 个场景", "err");
       return;
     }
-    const removedSid = currentScene?.scene_id;
-    const nextScenes = story.scenes.filter((_, idx) => idx !== selectedSceneIdx);
-    const nextIdx = Math.max(0, Math.min(nextScenes.length - 1, selectedSceneIdx));
-    const nextEntry =
-      story.entry_scene_id === removedSid ? nextScenes[0]?.scene_id || "" : story.entry_scene_id;
-    setStory((prev) => ({ ...prev, entry_scene_id: nextEntry, scenes: nextScenes }));
+    const { story: nextStory, removedSid, clearedRefs } = deleteStoryScene(story, selectedSceneIdx);
+    const nextIdx = Math.max(0, Math.min(nextStory.scenes.length - 1, selectedSceneIdx));
+    draftRevRef.current += 1;
+    pendingRenameRef.current = null;
+    setStory(nextStory);
     setSelectedSceneIdx(nextIdx);
     setDirty(true);
-    toast(`已删除场景 ${removedSid || ""}`, "ok");
+    toast(
+      clearedRefs > 0
+        ? `已删除场景 ${removedSid || ""}（并清空 ${clearedRefs} 处引用跳转）`
+        : `已删除场景 ${removedSid || ""}`,
+      "ok",
+    );
   };
 
   const handleInsertVar = (token: string) => {
@@ -768,7 +819,7 @@ export default function StudioStoryView() {
                     mono
                     compact
                     value={currentScene.scene_id}
-                    onChange={(e) => updateCurrentScene((sc) => ({ ...sc, scene_id: e.target.value }))}
+                    onChange={(e) => handleRenameCurrentScene(e.target.value)}
                   />
                 </Field>
                 <Field label="载体场景 ID (carrier_scene_id)" hint="可选" htmlFor="studio-scene-carrier">

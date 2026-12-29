@@ -292,7 +292,7 @@ export function buildStoryPayload(st: StoryPackDraft) {
           label: ch.label || "",
           desc: ch.desc || "",
           hint: ch.hint || "",
-          next_scene_id: ch.next_scene_id || "",
+          next_scene_id: (ch.next_scene_id || "").trim(),
           cond,
           effects,
         };
@@ -341,6 +341,76 @@ export function interpolateSegments(
     out.push({ text: raw.slice(last) });
   }
   return out;
+}
+
+export function renameStoryScene(
+  story: StoryPackDraft,
+  sceneIdx: number,
+  nextRawId: string,
+  previousRefId?: string,
+): StoryPackDraft {
+  const safeIdx = Math.max(0, Math.min(story.scenes.length - 1, sceneIdx));
+  const target = story.scenes[safeIdx];
+  if (!target) return story;
+
+  const fromId = String(previousRefId ?? target.scene_id ?? "").trim();
+  const toId = String(nextRawId ?? "").trim();
+  const shouldRewriteRefs = Boolean(fromId && toId && fromId !== toId);
+
+  const scenes = story.scenes.map((sc, idx) => {
+    const updatedSceneId = idx === safeIdx ? nextRawId : sc.scene_id;
+    const updatedChoices = shouldRewriteRefs
+      ? sc.choices.map((ch) =>
+          (ch.next_scene_id || "").trim() === fromId
+            ? { ...ch, next_scene_id: toId }
+            : ch,
+        )
+      : sc.choices;
+    return {
+      ...sc,
+      scene_id: updatedSceneId,
+      choices: updatedChoices,
+    };
+  });
+
+  let entry = story.entry_scene_id;
+  if (shouldRewriteRefs && (entry || "").trim() === fromId) {
+    entry = toId;
+  }
+  return { ...story, entry_scene_id: entry, scenes };
+}
+
+export function deleteStoryScene(
+  story: StoryPackDraft,
+  sceneIdx: number,
+): { story: StoryPackDraft; removedSid: string; clearedRefs: number } {
+  const safeIdx = Math.max(0, Math.min(story.scenes.length - 1, sceneIdx));
+  const removedSid = String(story.scenes[safeIdx]?.scene_id || "").trim();
+  let clearedRefs = 0;
+
+  const nextScenes = story.scenes
+    .filter((_, idx) => idx !== safeIdx)
+    .map((sc) => ({
+      ...sc,
+      choices: sc.choices.map((ch) => {
+        if (removedSid && (ch.next_scene_id || "").trim() === removedSid) {
+          clearedRefs += 1;
+          return { ...ch, next_scene_id: "" };
+        }
+        return ch;
+      }),
+    }));
+
+  const nextEntry =
+    removedSid && (story.entry_scene_id || "").trim() === removedSid
+      ? nextScenes[0]?.scene_id || ""
+      : story.entry_scene_id;
+
+  return {
+    story: { ...story, entry_scene_id: nextEntry, scenes: nextScenes },
+    removedSid,
+    clearedRefs,
+  };
 }
 
 export function formatEffectSummary(ef: StoryEffectDraft): { label: string; tone: "emerald" | "crimson" | "cyan" | "amber" | "neutral" } {

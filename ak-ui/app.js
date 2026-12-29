@@ -1,11 +1,41 @@
 // ArknightsCS PRTS Tactical Combat Console, SideRail & Transparent HUD
 // Works identically on Official Standalone & Private Server via ak_mod.dll local bridge.
 
+function isLoopbackHost(hostname) {
+  const h = String(hostname || "").toLowerCase();
+  return (
+    h === "127.0.0.1" ||
+    h === "localhost" ||
+    h === "[::1]" ||
+    h === "::1" ||
+    h === "aklauncher.localhost"
+  );
+}
+
+function buildLoopbackOrigin(port) {
+  const proto = "http:";
+  const sep = "//";
+  return `${proto}${sep}127.0.0.1:${port}`;
+}
+
+function sanitizeLoopbackOrigin(raw) {
+  const s = String(raw || "").trim();
+  if (!s || s.startsWith("//")) return "";
+  try {
+    const u = new URL(s, window.location.origin);
+    if (u.protocol === "http:" && isLoopbackHost(u.hostname)) {
+      return u.origin;
+    }
+  } catch (_) {}
+  return "";
+}
+
 const params = new URLSearchParams(window.location.search);
 const VIEW_MODE = ["console", "rail", "hud"].includes(params.get("view"))
   ? params.get("view")
   : "console";
-const BRIDGE_BASE = (params.get("bridge") || "").replace(/\/+$/, "");
+const rawBridgeParam = params.get("bridge");
+const BRIDGE_BASE = rawBridgeParam ? sanitizeLoopbackOrigin(rawBridgeParam) : "";
 const IS_COMPANION = Boolean(
   (window.ipc && typeof window.ipc.postMessage === "function") ||
   (window.chrome && window.chrome.webview)
@@ -15,6 +45,8 @@ document.body.dataset.view = VIEW_MODE;
 
 const state = {
   connected: false,
+  stale: false,
+  lastSnapshotAt: 0,
   demoMode: false,
   snapshot: null,
   tab: "live",         // console tabs: live | trainer | history | settings
@@ -25,12 +57,14 @@ const state = {
   selectedRowId: null,
   theme: localStorage.getItem("ak_ui_theme") || "rhodes",
   adminOnline: false,
-  adminUrl: "http://127.0.0.1:8444",
+  adminUrl: buildLoopbackOrigin(8444),
   // History
   historyList: [],
   historySearch: "",
   selectedHistId: null,
+  loadedHistId: null,
   selectedHistDoc: null,
+  selectedHistLoading: false,
   // Companion native window controls
   hudOpacity: Number(localStorage.getItem("ak_hud_opacity") || "88"),
   hudLocked: false,
@@ -48,6 +82,11 @@ function esc(str) {
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;");
+}
+
+function safeInt(val, fallback = 0) {
+  const n = Number(val);
+  return Number.isFinite(n) ? Math.trunc(n) : fallback;
 }
 
 function fmtCompact(val) {
@@ -103,19 +142,35 @@ function postNative(msg) {
   } catch (_) {}
 }
 
+function getBridgeToken() {
+  const meta = document.querySelector('meta[name="ak-bridge-token"]');
+  return (meta && meta.getAttribute("content")) || "";
+}
+
 async function apiFetch(path, opts = {}) {
-  const resp = await fetch(`${BRIDGE_BASE}${path}`, opts);
+  const method = String(opts.method || "GET").toUpperCase();
+  const headers = Object.assign({}, opts.headers || {});
+  if (method === "POST" || method === "DELETE") {
+    const token = getBridgeToken();
+    if (token) {
+      headers["X-Ak-Bridge-Token"] = token;
+    }
+  }
+  const resp = await fetch(`${BRIDGE_BASE}${path}`, Object.assign({}, opts, { headers }));
   if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
   return resp.json();
 }
 
+let toastTimer = 0;
 function toast(msg) {
   state.lastToast = msg;
-  render();
-  setTimeout(() => {
+  render({ source: "toast" });
+  if (toastTimer) clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => {
+    toastTimer = 0;
     if (state.lastToast === msg) {
       state.lastToast = "";
-      render();
+      render({ source: "toast" });
     }
   }, 2400);
 }
@@ -137,7 +192,7 @@ function buildDemoSnapshot() {
   return {
     schema: 1,
     mode: "standalone",
-    admin_url: "http://127.0.0.1:8444",
+    admin_url: buildLoopbackOrigin(8444),
     in_battle: true,
     is_paused: false,
     last_victory: true,
@@ -542,19 +597,48 @@ function getActiveSnap() {
   return state.snapshot;
 }
 
-// ==================== CONSOLE VIEW ====================
-function renderConsole() {
-  const snap = getActiveSnap();
-  const isStandalone = !snap || snap.mode === "standalone";
+function getEffectiveStatus(snap) {
+  if (state.demoMode) {
+    const inBattle = Boolean(snap && snap.in_battle);
+    const isPaused = Boolean(snap && snap.is_paused);
+    return {
+      offline: false,
+      inBattle,
+      isPaused,
+      cls: !inBattle ? "dim" : isPaused ? "warn" : "ok",
+      consoleTxt: !inBattle ? "待命 / 结算" : isPaused ? "已暂停" : "战斗中",
+      hudTxt: !inBattle ? "结算" : isPaused ? "暂停" : "战斗中",
+    };
+  }
+  if (!state.connected || state.stale) {
+    return {
+      offline: true,
+      inBattle: false,
+      isPaused: false,
+      cls: "bad",
+      consoleTxt: state.snapshot ? "连接断开 · 数据已过期" : "未连接",
+      hudTxt: "离线",
+    };
+  }
   const inBattle = Boolean(snap && snap.in_battle);
   const isPaused = Boolean(snap && snap.is_paused);
-  const statusCls = !inBattle ? "dim" : isPaused ? "warn" : "ok";
-  const statusTxt = !inBattle ? "待命 / 结算" : isPaused ? "已暂停" : "战斗中";
-  const team = (snap && snap.team) || {};
+  return {
+    offline: false,
+    inBattle,
+    isPaused,
+    cls: !inBattle ? "dim" : isPaused ? "warn" : "ok",
+    consoleTxt: !inBattle ? "待命 / 结算" : isPaused ? "已暂停" : "战斗中",
+    hudTxt: !inBattle ? "结算" : isPaused ? "暂停" : "战斗中",
+  };
+}
+
+// ==================== CONSOLE VIEW ====================
+function renderConsoleTopbar(snap) {
+  const isStandalone = !snap || snap.mode === "standalone";
+  const st = getEffectiveStatus(snap);
+  const safeAdminUrl = sanitizeLoopbackOrigin(state.adminUrl);
 
   return `
-  <div class="console-shell">
-    <header class="topbar">
       <div class="brand">
         <div class="brand-mark">
           <svg width="16" height="16" viewBox="0 0 32 32"><path fill="currentColor" d="M16 2L3 28h6.2l6.8-13.6L22.8 28H29L16 2zm0 16.2L12.6 25h6.8L16 18.2z"/></svg>
@@ -566,18 +650,18 @@ function renderConsole() {
       </div>
 
       <div class="topbar-mid">
-        <span class="badge ${state.connected ? "ok" : "warn"}">
-          <span class="dot ${state.connected ? "ok" : "warn"}"></span>
-          ${state.connected ? "桥接已连" : state.demoMode ? "预览数据" : "等待游戏"}
+        <span class="badge ${state.connected && !state.stale ? "ok" : "warn"}">
+          <span class="dot ${state.connected && !state.stale ? "ok" : st.offline && !state.demoMode ? "bad" : "warn"}"></span>
+          ${state.connected && !state.stale ? "桥接已连" : state.demoMode ? "预览数据" : state.snapshot ? "桥接断开" : "等待游戏"}
         </span>
         <span class="badge ${isStandalone ? "accent" : "ok"}">
           ${isStandalone ? "官服 Standalone" : "私服 Full"}
         </span>
         <span class="badge">
-          <span class="dot ${statusCls}"></span>
-          ${statusTxt} · <span class="mono">${fmtTime(snap ? snap.duration_sec : 0)}</span>
+          <span class="dot ${st.cls}"></span>
+          ${st.consoleTxt} · <span class="mono">${st.offline ? "--" : fmtTime(snap ? snap.duration_sec : 0)}</span>
         </span>
-        ${snap && snap.stage_id ? `<span class="badge mono">${esc(snap.stage_id)}</span>` : ""}
+        ${snap && snap.stage_id && !st.offline ? `<span class="badge mono">${esc(snap.stage_id)}</span>` : ""}
       </div>
 
       <div class="topbar-right">
@@ -591,11 +675,12 @@ function renderConsole() {
           <a class="btn sm" href="?view=rail" target="_blank" style="text-decoration:none">侧栏视图</a>
           <a class="btn sm" href="?view=hud" target="_blank" style="text-decoration:none">HUD 视图</a>
         `}
-        ${state.adminOnline ? `<a class="btn sm primary" href="${esc(state.adminUrl)}" target="_blank" style="text-decoration:none">私服 Web-GM</a>` : ""}
-      </div>
-    </header>
+        ${state.adminOnline && safeAdminUrl ? `<a class="btn sm primary" href="${esc(safeAdminUrl)}" target="_blank" style="text-decoration:none">私服 Web-GM</a>` : ""}
+      </div>`;
+}
 
-    <nav class="nav-bar">
+function renderConsoleNavbar() {
+  return `
       <div class="nav-tabs">
         <button class="nav-tab ${state.tab === "live" ? "active" : ""}" data-tab="live">实时战况</button>
         <button class="nav-tab ${state.tab === "trainer" ? "active" : ""}" data-tab="trainer">战斗修改器</button>
@@ -603,22 +688,13 @@ function renderConsole() {
         <button class="nav-tab ${state.tab === "settings" ? "active" : ""}" data-tab="settings">外观与小窗</button>
       </div>
       <div style="display:flex;align-items:center;gap:8px">
-        ${state.lastToast ? `<span class="badge accent">${esc(state.lastToast)}</span>` : ""}
+        <span class="badge accent" data-slot="toast" style="${state.lastToast ? "" : "display:none"}">${esc(state.lastToast)}</span>
         <div class="pill-group">
           <button data-set-theme="rhodes" class="${state.theme === "rhodes" ? "active" : ""}">罗德岛</button>
           <button data-set-theme="lonetrail" class="${state.theme === "lonetrail" ? "active" : ""}">孤星</button>
           <button data-set-theme="babel" class="${state.theme === "babel" ? "active" : ""}">巴别塔</button>
         </div>
-      </div>
-    </nav>
-
-    <main class="main-scroll">
-      ${state.tab === "live" ? renderLiveTab(snap, team) : ""}
-      ${state.tab === "trainer" ? renderTrainerTab(snap) : ""}
-      ${state.tab === "history" ? renderHistoryTab() : ""}
-      ${state.tab === "settings" ? renderSettingsTab(snap) : ""}
-    </main>
-  </div>`;
+      </div>`;
 }
 
 function renderLiveTab(snap, team) {
@@ -671,7 +747,7 @@ function renderLiveTab(snap, team) {
               <button class="btn xs" data-action="export-live-png">导出战报图 PNG</button>
             </div>
           </div>
-          <div class="card-body" style="padding:10px 12px">
+          <div class="card-body" style="padding:10px 12px" data-slot="live-chart">
             ${renderTimelineChart(snap ? snap.timeline : [], state.category, false)}
           </div>
         </section>
@@ -779,7 +855,7 @@ function renderInspectorBody(op, snap) {
         </div>
         ${op.is_token && op.owner_id !== op.source_id ? `<div style="font-size:11px;color:var(--text-sub)">归属干员: ${esc(op.owner_name)}</div>` : ""}
         <div class="mono" style="font-size:11px;color:var(--text-dim);margin-top:4px">
-          命中 ${op.hits} · 在场 ${op.active_sec.toFixed(1)}s / 全场 ${dur.toFixed(1)}s
+          命中 ${safeInt(op.hits, 0)} · 在场 ${op.active_sec.toFixed(1)}s / 全场 ${dur.toFixed(1)}s
         </div>
       </div>
     </div>
@@ -847,15 +923,20 @@ const TRAINER_GROUPS = [
 
 function renderTrainerTab(snap) {
   const tr = (snap && snap.trainer) || {};
+  const activeHooks = safeInt(tr.active_hooks, 0);
+  const totalHooks = safeInt(tr.total_hooks, 0);
+  const dmgMult = Number.isFinite(Number(tr.damage_mult)) ? Number(tr.damage_mult) : 1;
+  const spdMult = Number.isFinite(Number(tr.speed_mult)) ? Number(tr.speed_mult) : 1;
   return `
+    <div data-trainer-root="1">
     <div class="card" style="margin-bottom:12px">
       <div class="card-header">
         <div class="card-title">战斗修改器总控（官服 Standalone / 私服通用）</div>
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-          <span class="badge ${tr.hooks_installed ? "ok" : "warn"} mono">
-            IL2CPP Hooks ${tr.active_hooks || 0}/${tr.total_hooks || 0}
+          <span class="badge ${tr.hooks_installed ? "ok" : "warn"} mono" data-slot="trainer-hooks-badge">
+            IL2CPP Hooks ${activeHooks}/${totalHooks}
           </span>
-          <button class="btn sm ${tr.enabled ? "primary" : ""}" data-trainer-toggle="enabled">
+          <button class="btn sm ${tr.enabled ? "primary" : ""}" data-trainer-toggle="enabled" data-slot="trainer-enabled-btn">
             ${tr.enabled ? "修改器：已启用" : "修改器：已暂停"}
           </button>
           <button class="btn sm danger" data-trainer-cmd="kill_all_enemies">清场秒杀全敌</button>
@@ -868,16 +949,16 @@ function renderTrainerTab(snap) {
         <div class="slider-row">
           <div style="display:flex;justify-content:space-between">
             <span>伤害倍率</span>
-            <strong class="mono" style="color:var(--accent)">${(Number(tr.damage_mult) || 1).toFixed(1)}x</strong>
+            <strong class="mono" style="color:var(--accent)" data-trainer-slider-val="damage_mult">${dmgMult.toFixed(1)}x</strong>
           </div>
-          <input type="range" min="0.5" max="20" step="0.5" value="${Number(tr.damage_mult) || 1}" data-trainer-slider="damage_mult"/>
+          <input type="range" min="0.5" max="20" step="0.5" value="${dmgMult}" data-trainer-slider="damage_mult"/>
         </div>
         <div class="slider-row">
           <div style="display:flex;justify-content:space-between">
             <span>战斗倍速</span>
-            <strong class="mono" style="color:var(--accent)">${(Number(tr.speed_mult) || 1).toFixed(2)}x</strong>
+            <strong class="mono" style="color:var(--accent)" data-trainer-slider-val="speed_mult">${spdMult.toFixed(2)}x</strong>
           </div>
-          <input type="range" min="0.5" max="6" step="0.25" value="${Number(tr.speed_mult) || 1}" data-trainer-slider="speed_mult"/>
+          <input type="range" min="0.5" max="6" step="0.25" value="${spdMult}" data-trainer-slider="speed_mult"/>
         </div>
       </div>
     </div>
@@ -891,62 +972,93 @@ function renderTrainerTab(snap) {
               ${g.items.map(([k, label]) => `
                 <div class="toggle-row" data-trainer-toggle="${k}">
                   <span>${label}</span>
-                  <span class="switch ${tr[k] ? "on" : ""}"></span>
+                  <span class="switch ${tr[k] ? "on" : ""}" data-trainer-switch="${k}"></span>
                 </div>`).join("")}
             </div>
           </div>
         </section>`).join("")}
+    </div>
     </div>`;
 }
 
+function patchTrainerTab(container, snap) {
+  const tr = (snap && snap.trainer) || {};
+  const badge = container.querySelector('[data-slot="trainer-hooks-badge"]');
+  if (badge) {
+    badge.className = `badge ${tr.hooks_installed ? "ok" : "warn"} mono`;
+    badge.textContent = `IL2CPP Hooks ${safeInt(tr.active_hooks, 0)}/${safeInt(tr.total_hooks, 0)}`;
+  }
+  const enBtn = container.querySelector('[data-slot="trainer-enabled-btn"]');
+  if (enBtn) {
+    enBtn.classList.toggle("primary", Boolean(tr.enabled));
+    enBtn.textContent = tr.enabled ? "修改器：已启用" : "修改器：已暂停";
+  }
+  container.querySelectorAll("[data-trainer-switch]").forEach((sw) => {
+    const key = sw.dataset.trainerSwitch;
+    sw.classList.toggle("on", Boolean(tr[key]));
+  });
+  const sliderSpecs = [
+    ["damage_mult", 1, (v) => `${v.toFixed(1)}x`],
+    ["speed_mult", 1, (v) => `${v.toFixed(2)}x`],
+  ];
+  for (const [key, defVal, fmt] of sliderSpecs) {
+    const input = container.querySelector(`input[data-trainer-slider="${key}"]`);
+    const label = container.querySelector(`[data-trainer-slider-val="${key}"]`);
+    // Preserve actively dragged/focused slider until user commits
+    if (activeSliderKeys.has(key) || (input && document.activeElement === input)) {
+      continue;
+    }
+    const v = Number.isFinite(Number(tr[key])) ? Number(tr[key]) : defVal;
+    if (input) input.value = String(v);
+    if (label) label.textContent = fmt(v);
+  }
+}
+
 // ==================== HISTORY TAB ====================
-function renderHistoryTab() {
+function getFilteredHistory() {
   const kw = state.historySearch.trim().toLowerCase();
-  const list = state.historyList.filter((r) => {
+  return state.historyList.filter((r) => {
     if (!kw) return true;
     return (r.stage_id || "").toLowerCase().includes(kw) || (r.top_op || "").toLowerCase().includes(kw);
   });
+}
+
+function renderHistoryListItems(list) {
+  if (list.length === 0) {
+    return `<div class="empty-state">暂无本地记录（每次战斗结束自动落盘至 %LOCALAPPDATA%\\ArknightsCS\\battle_history）</div>`;
+  }
+  return list.map((r) => `
+    <div class="hist-item ${state.selectedHistId === r.id ? "selected" : ""}" data-select-hist="${esc(r.id)}">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:3px">
+        <strong class="mono">${esc(r.stage_id)}</strong>
+        <span class="badge ${r.victory ? "ok" : "bad"}" style="padding:0 6px">${r.victory ? "胜利" : "结束"}</span>
+      </div>
+      <div class="mono" style="font-size:11px;color:var(--text-sub);display:flex;justify-content:space-between">
+        <span>${fmtDate(r.saved_at)} · ${fmtTime(r.duration_sec)}</span>
+        <span>${fmtCompact(r.total_dmg)} · ${fmtCompact(r.dps_full)}/s</span>
+      </div>
+      ${r.top_op ? `<div style="font-size:11px;color:var(--text-dim);margin-top:2px">MVP: ${esc(r.top_op)} (${safeInt(r.op_count, 0)}名干员)</div>` : ""}
+    </div>`).join("");
+}
+
+function renderHistoryDetailInner() {
   const doc = state.selectedHistDoc;
-  const agg = doc ? computeRows(doc, state.category, "full", state.mergeSummons) : null;
+  const loadedId = state.loadedHistId;
+  const ready = Boolean(doc && loadedId && !state.selectedHistLoading);
+  const agg = ready ? computeRows(doc, state.category, "full", state.mergeSummons) : null;
 
   return `
-    <div class="history-layout">
-      <section class="card">
         <div class="card-header">
-          <div class="card-title">本地离线战绩 (${list.length})</div>
-          <button class="btn xs" data-action="refresh-history">刷新</button>
-        </div>
-        <div class="card-body">
-          <input class="input" placeholder="筛选关卡或干员名..." value="${esc(state.historySearch)}" data-history-search="1" style="margin-bottom:8px"/>
-          <div class="hist-list">
-            ${list.length === 0 ? `<div class="empty-state">暂无本地记录（每次战斗结束自动落盘至 %LOCALAPPDATA%\\ArknightsCS\\battle_history）</div>` : list.map((r) => `
-              <div class="hist-item ${state.selectedHistId === r.id ? "selected" : ""}" data-select-hist="${esc(r.id)}">
-                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:3px">
-                  <strong class="mono">${esc(r.stage_id)}</strong>
-                  <span class="badge ${r.victory ? "ok" : "bad"}" style="padding:0 6px">${r.victory ? "胜利" : "结束"}</span>
-                </div>
-                <div class="mono" style="font-size:11px;color:var(--text-sub);display:flex;justify-content:space-between">
-                  <span>${fmtDate(r.saved_at)} · ${fmtTime(r.duration_sec)}</span>
-                  <span>${fmtCompact(r.total_dmg)} · ${fmtCompact(r.dps_full)}/s</span>
-                </div>
-                ${r.top_op ? `<div style="font-size:11px;color:var(--text-dim);margin-top:2px">MVP: ${esc(r.top_op)} (${r.op_count || 0}名干员)</div>` : ""}
-              </div>`).join("")}
-          </div>
-        </div>
-      </section>
-
-      <section class="card">
-        <div class="card-header">
-          <div class="card-title">${doc ? `战报详情 // ${esc(doc.stage_id)}` : "战报复盘"}</div>
-          ${doc ? `
+          <div class="card-title">${state.selectedHistLoading ? "正在加载战报详情..." : ready ? `战报详情 // ${esc(doc.stage_id)}` : "战报复盘"}</div>
+          ${ready ? `
             <div style="display:flex;gap:6px">
-              <button class="btn xs primary" data-action="export-hist-png">导出长图 PNG</button>
-              <button class="btn xs" data-action="export-hist-json">导出 JSON</button>
-              <button class="btn xs danger" data-action="delete-hist">删除</button>
+              <button class="btn xs primary" data-action="export-hist-png" data-hist-id="${esc(loadedId)}">导出长图 PNG</button>
+              <button class="btn xs" data-action="export-hist-json" data-hist-id="${esc(loadedId)}">导出 JSON</button>
+              <button class="btn xs danger" data-action="delete-hist" data-hist-id="${esc(loadedId)}">删除</button>
             </div>` : ""}
         </div>
         <div class="card-body">
-          ${!doc ? `<div class="empty-state">请从左侧选择一场历史战绩进行复盘</div>` : `
+          ${state.selectedHistLoading ? `<div class="empty-state">正在读取战报详情...</div>` : !ready ? `<div class="empty-state">请从左侧选择一场历史战绩进行复盘</div>` : `
             <div style="margin-bottom:10px">${renderTimelineChart(doc.timeline || [], "damage", false)}</div>
             <div class="op-list">
               ${agg.rows.map((op, i) => {
@@ -970,16 +1082,59 @@ function renderHistoryTab() {
                 </div>`;
               }).join("")}
             </div>`}
+        </div>`;
+}
+
+function renderHistoryTab() {
+  const list = getFilteredHistory();
+  return `
+    <div class="history-layout" data-history-root="1">
+      <section class="card">
+        <div class="card-header">
+          <div class="card-title">本地离线战绩 (<span data-slot="hist-count">${list.length}</span>)</div>
+          <button class="btn xs" data-action="refresh-history">刷新</button>
+        </div>
+        <div class="card-body">
+          <input class="input" placeholder="筛选关卡或干员名..." value="${esc(state.historySearch)}" data-history-search="1" style="margin-bottom:8px"/>
+          <div class="hist-list" data-slot="hist-list">
+            ${renderHistoryListItems(list)}
+          </div>
         </div>
       </section>
+
+      <section class="card" data-slot="hist-detail">
+        ${renderHistoryDetailInner()}
+      </section>
     </div>`;
+}
+
+function patchHistoryList(container) {
+  const list = getFilteredHistory();
+  const countEl = container.querySelector('[data-slot="hist-count"]');
+  if (countEl) countEl.textContent = String(list.length);
+  const listEl = container.querySelector('[data-slot="hist-list"]');
+  if (listEl) {
+    const prevTop = listEl.scrollTop;
+    listEl.innerHTML = renderHistoryListItems(list);
+    listEl.scrollTop = prevTop;
+  }
+}
+
+function patchHistoryDetail(container) {
+  container.querySelectorAll(".hist-item").forEach((item) => {
+    item.classList.toggle("selected", item.dataset.selectHist === state.selectedHistId);
+  });
+  const detailEl = container.querySelector('[data-slot="hist-detail"]');
+  if (detailEl) {
+    detailEl.innerHTML = renderHistoryDetailInner();
+  }
 }
 
 // ==================== SETTINGS TAB ====================
 function renderSettingsTab(snap) {
   const hudVis = Boolean(snap && snap.hud_visible);
   return `
-    <div class="stack-col">
+    <div class="stack-col" data-settings-root="1">
       <section class="card">
         <div class="card-header"><div class="card-title">界面皮肤主题（实时无闪烁热切）</div></div>
         <div class="card-body">
@@ -1009,14 +1164,14 @@ function renderSettingsTab(snap) {
                 <div>游戏内 ImGui 迷你 HUD (F6)</div>
                 <div style="font-size:11px;color:var(--text-dim)">使用外置透明 HUD / 副屏时可关闭内嵌 HUD</div>
               </div>
-              <span class="switch ${hudVis ? "on" : ""}"></span>
+              <span class="switch ${hudVis ? "on" : ""}" data-slot="ingame-hud-switch"></span>
             </div>
             <div class="toggle-row" data-native="toggle_hud_lock">
               <div>
                 <div>锁定外置 HUD 鼠标穿透 (Ctrl+Shift+L)</div>
                 <div style="font-size:11px;color:var(--text-dim)">${IS_COMPANION ? "锁定后点击直接穿透到下方游戏窗口" : "需通过 ak-companion.exe 伴侣壳运行"}</div>
               </div>
-              <span class="switch ${state.hudLocked ? "on" : ""}"></span>
+              <span class="switch ${state.hudLocked ? "on" : ""}" data-slot="hud-lock-switch"></span>
             </div>
           </div>
 
@@ -1024,7 +1179,7 @@ function renderSettingsTab(snap) {
             <div class="slider-row">
               <div style="display:flex;justify-content:space-between">
                 <span>外置 HUD 透明度</span>
-                <strong class="mono">${state.hudOpacity}%</strong>
+                <strong class="mono" data-slot="hud-opacity-val">${state.hudOpacity}%</strong>
               </div>
               <input type="range" min="35" max="100" step="1" value="${state.hudOpacity}" data-hud-opacity="1"/>
             </div>
@@ -1041,27 +1196,34 @@ function renderSettingsTab(snap) {
     </div>`;
 }
 
-// ==================== SIDERAIL VIEW (?view=rail) ====================
-function renderSideRail() {
-  const snap = getActiveSnap();
-  const team = (snap && snap.team) || {};
-  const inBattle = Boolean(snap && snap.in_battle);
-  const isPaused = Boolean(snap && snap.is_paused);
-  const statusCls = !inBattle ? "dim" : isPaused ? "warn" : "ok";
-  const { rows, teamPrimary, teamRecentRate } = computeRows(snap, state.category, state.rateMode, state.mergeSummons);
-  const maxBar = Math.max(1, ...rows.map((r) => state.rateMode === "recent5s" ? r.primary_rate : r.primary_total));
-  const shareDenom = state.rateMode === "recent5s" ? Math.max(0.01, teamRecentRate) : Math.max(0.01, teamPrimary);
-  const enemies = (snap && snap.enemies) || [];
-  const tr = (snap && snap.trainer) || {};
+function patchSettingsTab(container, snap) {
+  const hudVis = Boolean(snap && snap.hud_visible);
+  container.querySelectorAll(".theme-card[data-set-theme]").forEach((card) => {
+    card.classList.toggle("active", card.dataset.setTheme === state.theme);
+  });
+  const hudSw = container.querySelector('[data-slot="ingame-hud-switch"]');
+  if (hudSw) hudSw.classList.toggle("on", hudVis);
+  const lockSw = container.querySelector('[data-slot="hud-lock-switch"]');
+  if (lockSw) lockSw.classList.toggle("on", Boolean(state.hudLocked));
+  container.querySelectorAll("button[data-rail-side]").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.railSide === state.railSide);
+  });
+  const opInput = container.querySelector("input[data-hud-opacity]");
+  const opVal = container.querySelector('[data-slot="hud-opacity-val"]');
+  if (!activeHudOpacityDragging && (!opInput || document.activeElement !== opInput)) {
+    if (opInput) opInput.value = String(state.hudOpacity);
+    if (opVal) opVal.textContent = `${state.hudOpacity}%`;
+  }
+}
 
+// ==================== SIDERAIL VIEW (?view=rail) ====================
+function renderSideRailHeader(snap, team, st) {
   return `
-  <div class="rail-shell">
-    <div class="rail-header">
       <div class="rail-top-row">
         <div style="display:flex;align-items:center;gap:6px">
-          <span class="dot ${statusCls}"></span>
-          <strong class="mono" style="font-size:13px">${fmtTime(snap ? snap.duration_sec : 0)}</strong>
-          <span class="mono" style="color:var(--accent);font-weight:700">${fmtCompact(team.dps_5s)}/s</span>
+          <span class="dot ${st.cls}"></span>
+          <strong class="mono" style="font-size:13px">${st.offline ? "离线" : fmtTime(snap ? snap.duration_sec : 0)}</strong>
+          <span class="mono" style="color:${st.offline ? "var(--text-dim)" : "var(--accent)"};font-weight:700">${st.offline ? "--/s" : `${fmtCompact(team.dps_5s)}/s`}</span>
         </div>
         <div style="display:flex;gap:4px">
           <button class="btn xs" data-action="reset-dps" title="清零">清零</button>
@@ -1072,22 +1234,34 @@ function renderSideRail() {
         </div>
       </div>
       <div style="font-size:10px;color:var(--text-dim);display:flex;justify-content:space-between">
-        <span>${snap && snap.stage_id ? esc(snap.stage_id) : "等待战斗"}</span>
-        <span>${snap && snap.mode === "standalone" ? "官服" : "私服"}</span>
-      </div>
-    </div>
+        <span>${st.offline ? "桥接已断开 · 正在重连" : snap && snap.stage_id ? esc(snap.stage_id) : "等待战斗"}</span>
+        <span>${st.offline ? "离线" : snap && snap.mode === "standalone" ? "官服" : "私服"}</span>
+      </div>`;
+}
 
-    <div class="rail-tabs">
+function renderSideRailTabs(enemies) {
+  return `
       <button class="btn xs ${state.railTab === "dps" ? "active" : ""}" data-rail-tab="dps">输出</button>
       <button class="btn xs ${state.railTab === "enemies" ? "active" : ""}" data-rail-tab="enemies">敌情 (${enemies.length})</button>
-      <button class="btn xs ${state.railTab === "trainer" ? "active" : ""}" data-rail-tab="trainer">修改器</button>
-    </div>
+      <button class="btn xs ${state.railTab === "trainer" ? "active" : ""}" data-rail-tab="trainer">修改器</button>`;
+}
 
-    <div class="rail-body">
-      ${state.railTab === "dps" ? `
+function renderSideRailBody(snap, st) {
+  const { rows, teamPrimary, teamRecentRate } = computeRows(snap, state.category, state.rateMode, state.mergeSummons);
+  const maxBar = Math.max(1, ...rows.map((r) => state.rateMode === "recent5s" ? r.primary_rate : r.primary_total));
+  const shareDenom = state.rateMode === "recent5s" ? Math.max(0.01, teamRecentRate) : Math.max(0.01, teamPrimary);
+  const enemies = (snap && snap.enemies) || [];
+  const tr = (snap && snap.trainer) || {};
+  const offlineBanner = st.offline
+    ? `<div class="offline-banner">桥接连接已断开，当前显示为过期快照或等待重连...</div>`
+    : "";
+
+  if (state.railTab === "dps") {
+    return `
+        ${offlineBanner}
         <div style="margin-bottom:8px">${renderFilterPills(true)}</div>
-        <div style="margin-bottom:8px">${renderTimelineChart(snap ? snap.timeline : [], state.category, true)}</div>
-        ${rows.length === 0 ? `<div class="empty-state">等待战斗伤害...</div>` : rows.slice(0, 12).map((op, i) => {
+        <div style="margin-bottom:8px" data-slot="rail-chart">${renderTimelineChart(snap ? snap.timeline : [], state.category, true)}</div>
+        ${rows.length === 0 ? `<div class="empty-state">${st.offline ? "等待桥接重连..." : "等待战斗伤害..."}</div>` : rows.slice(0, 12).map((op, i) => {
           const barVal = state.rateMode === "recent5s" ? op.primary_rate : op.primary_total;
           const share = Math.min(100, (barVal / shareDenom) * 100);
           return `
@@ -1099,12 +1273,14 @@ function renderSideRail() {
             ${renderStackedBar(op, barVal / maxBar, state.category)}
             <span class="mono" style="font-size:11px;text-align:right;white-space:nowrap">${fmtCompact(op.primary_rate)}/s <span style="color:var(--text-dim)">${share.toFixed(0)}%</span></span>
           </div>`;
-        }).join("")}
-      ` : ""}
+        }).join("")}`;
+  }
 
-      ${state.railTab === "enemies" ? `
+  if (state.railTab === "enemies") {
+    return `
+        ${offlineBanner}
         <div class="enemy-list" style="max-height:none">
-          ${enemies.length === 0 ? `<div class="empty-state">无存活敌人</div>` : enemies.map((e) => {
+          ${enemies.length === 0 ? `<div class="empty-state">${st.offline ? "桥接已断开" : "无存活敌人"}</div>` : enemies.map((e) => {
             const pct = e.max_hp > 0 ? Math.min(100, (e.hp / e.max_hp) * 100) : 0;
             return `<div class="enemy-row ${e.is_boss ? "boss" : ""}">
               <div class="enemy-head">
@@ -1114,58 +1290,51 @@ function renderSideRail() {
               <div class="enemy-bar"><span style="width:${pct.toFixed(1)}%"></span></div>
             </div>`;
           }).join("")}
-        </div>
-      ` : ""}
+        </div>`;
+  }
 
-      ${state.railTab === "trainer" ? `
-        <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-bottom:8px">
-          <button class="btn xs danger" data-trainer-cmd="kill_all_enemies">清场全敌</button>
-          <button class="btn xs primary" data-trainer-cmd="win_battle">直接胜利</button>
-        </div>
-        <div class="toggle-list">
-          ${[
-            ["enabled", "修改器总开关"],
-            ["zero_cost", "零费部署"],
-            ["zero_deploy_cnt", "无部署上限"],
-            ["zero_cooldown", "零再部署CD"],
-            ["no_sp", "无限技力"],
-            ["auto_skill", "自动开技能"],
-            ["instant_kill", "一击秒杀"],
-            ["god_mode", "我方无敌"],
-            ["global_range", "全图射程"],
-            ["true_aoe", "真群攻"],
-          ].map(([k, lbl]) => `
-            <div class="toggle-row" style="padding:5px 7px" data-trainer-toggle="${k}">
-              <span style="font-size:12px">${lbl}</span>
-              <span class="switch ${tr[k] ? "on" : ""}"></span>
-            </div>`).join("")}
-        </div>
-      ` : ""}
-    </div>
-  </div>`;
+  return `
+        ${offlineBanner}
+        <div data-rail-trainer-root="1">
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-bottom:8px">
+            <button class="btn xs danger" data-trainer-cmd="kill_all_enemies">清场全敌</button>
+            <button class="btn xs primary" data-trainer-cmd="win_battle">直接胜利</button>
+          </div>
+          <div class="toggle-list">
+            ${[
+              ["enabled", "修改器总开关"],
+              ["zero_cost", "零费部署"],
+              ["zero_deploy_cnt", "无部署上限"],
+              ["zero_cooldown", "零再部署CD"],
+              ["no_sp", "无限技力"],
+              ["auto_skill", "自动开技能"],
+              ["instant_kill", "一击秒杀"],
+              ["god_mode", "我方无敌"],
+              ["global_range", "全图射程"],
+              ["true_aoe", "真群攻"],
+            ].map(([k, lbl]) => `
+              <div class="toggle-row" style="padding:5px 7px" data-trainer-toggle="${k}">
+                <span style="font-size:12px">${lbl}</span>
+                <span class="switch ${tr[k] ? "on" : ""}" data-trainer-switch="${k}"></span>
+              </div>`).join("")}
+          </div>
+        </div>`;
 }
 
 // ==================== TRANSPARENT HUD VIEW (?view=hud) ====================
-function renderHud() {
-  const snap = getActiveSnap();
+function renderHudInner(snap, st) {
   const team = (snap && snap.team) || {};
-  const inBattle = Boolean(snap && snap.in_battle);
-  const isPaused = Boolean(snap && snap.is_paused);
-  const statusCls = !inBattle ? "dim" : isPaused ? "warn" : "ok";
-  const statusTxt = !inBattle ? "结算" : isPaused ? "暂停" : "战斗中";
   const { rows, teamPrimary, teamRecentRate } = computeRows(snap, state.category, state.rateMode, state.mergeSummons);
   const maxBar = Math.max(1, ...rows.map((r) => state.rateMode === "recent5s" ? r.primary_rate : r.primary_total));
   const shareDenom = state.rateMode === "recent5s" ? Math.max(0.01, teamRecentRate) : Math.max(0.01, teamPrimary);
 
   return `
-  <div class="hud-root">
-    <div class="hud-card" style="opacity:${(state.hudOpacity / 100).toFixed(2)}">
       <div class="hud-header" data-drag-region="1">
         <div style="display:flex;align-items:center;gap:6px;pointer-events:none">
-          <span class="dot ${statusCls}"></span>
-          <span style="font-size:12px;font-weight:700">${statusTxt}</span>
-          <span class="mono" style="font-size:12px;color:var(--text-sub)">${fmtTime(snap ? snap.duration_sec : 0)}</span>
-          <span class="mono" style="font-size:12px;font-weight:800;color:var(--accent)">${fmtCompact(state.rateMode === "recent5s" ? team.dps_5s : team.dps_full)}/s</span>
+          <span class="dot ${st.cls}"></span>
+          <span style="font-size:12px;font-weight:700">${st.hudTxt}</span>
+          <span class="mono" style="font-size:12px;color:var(--text-sub)">${st.offline ? "--" : fmtTime(snap ? snap.duration_sec : 0)}</span>
+          <span class="mono" style="font-size:12px;font-weight:800;color:${st.offline ? "var(--text-dim)" : "var(--accent)"}">${st.offline ? "--/s" : `${fmtCompact(state.rateMode === "recent5s" ? team.dps_5s : team.dps_full)}/s`}</span>
         </div>
         <div style="display:flex;gap:3px">
           <button class="btn xs" data-action="cycle-rate">${state.rateMode === "full" ? "全场" : state.rateMode === "active" ? "在场" : "近5s"}</button>
@@ -1175,11 +1344,12 @@ function renderHud() {
         </div>
       </div>
 
-      ${rows.length === 0 ? `<div style="font-size:11px;color:var(--text-dim);padding:6px 2px">等待战斗数据... (可拖拽顶部栏移至窗外/副屏)</div>` : rows.slice(0, 8).map((op, i) => {
+      ${st.offline ? `<div style="font-size:11px;color:var(--warn);padding:4px 2px">桥接已断开，正在重连...${rows.length > 0 ? "（以下为上次过期快照）" : ""}</div>` : ""}
+      ${rows.length === 0 ? `<div style="font-size:11px;color:var(--text-dim);padding:6px 2px">${st.offline ? "等待游戏桥接上线..." : "等待战斗数据... (可拖拽顶部栏移至窗外/副屏)"}</div>` : rows.slice(0, 8).map((op, i) => {
         const barVal = state.rateMode === "recent5s" ? op.primary_rate : op.primary_total;
         const share = Math.min(100, (barVal / shareDenom) * 100);
         return `
-        <div class="hud-row">
+        <div class="hud-row" style="${st.offline ? "opacity:0.55" : ""}">
           <span class="mono" style="font-size:10px;color:var(--text-dim)">${i + 1}</span>
           <span style="font-size:12px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">
             ${op.is_token ? `<span class="tok-tag">召</span>` : ""}${esc(op.display_name)}
@@ -1189,55 +1359,258 @@ function renderHud() {
             <b>${fmtCompact(op.primary_rate)}/s</b> <span style="color:var(--text-sub)">${fmtCompact(op.primary_total)}</span> <span style="color:var(--text-dim)">${share.toFixed(0)}%</span>
           </span>
         </div>`;
-      }).join("")}
-    </div>
-  </div>`;
+      }).join("")}`;
 }
 
-// ==================== RENDER & EVENTS ====================
-function render() {
+// ==================== PERSISTENT MOUNT & INCREMENTAL RENDER ====================
+let mountedView = "";
+let mountedConsoleTab = "";
+let mountedRailTab = "";
+const activeSliderKeys = new Set();
+let activeHudOpacityDragging = false;
+
+function render(opts = {}) {
   const root = document.getElementById("app");
   if (!root) return;
-  if (VIEW_MODE === "hud") root.innerHTML = renderHud();
-  else if (VIEW_MODE === "rail") root.innerHTML = renderSideRail();
-  else root.innerHTML = renderConsole();
+  const source = opts.source || "full";
+  const snap = getActiveSnap();
+  const team = (snap && snap.team) || {};
+  const st = getEffectiveStatus(snap);
+
+  if (VIEW_MODE === "hud") {
+    if (mountedView !== "hud" || !root.querySelector(".hud-root")) {
+      root.innerHTML = `<div class="hud-root"><div class="hud-card" data-slot="hud-card"></div></div>`;
+      mountedView = "hud";
+    }
+    const card = root.querySelector('[data-slot="hud-card"]');
+    if (card) {
+      card.style.opacity = (state.hudOpacity / 100).toFixed(2);
+      card.classList.toggle("is-offline", Boolean(st.offline));
+      if (source !== "opacity") {
+        card.innerHTML = renderHudInner(snap, st);
+      }
+    }
+    return;
+  }
+
+  if (VIEW_MODE === "rail") {
+    if (mountedView !== "rail" || !root.querySelector(".rail-shell")) {
+      root.innerHTML = `
+        <div class="rail-shell">
+          <div class="rail-header" data-slot="rail-header"></div>
+          <div class="rail-tabs" data-slot="rail-tabs"></div>
+          <div class="rail-body" data-slot="rail-body"></div>
+        </div>`;
+      mountedView = "rail";
+      mountedRailTab = "";
+    }
+    const hdr = root.querySelector('[data-slot="rail-header"]');
+    const tabs = root.querySelector('[data-slot="rail-tabs"]');
+    const body = root.querySelector('[data-slot="rail-body"]');
+    if (source === "chart" && state.railTab === "dps") {
+      const chartSlot = root.querySelector('[data-slot="rail-chart"]');
+      if (chartSlot) {
+        chartSlot.innerHTML = renderTimelineChart(snap ? snap.timeline : [], state.category, true);
+      }
+      return;
+    }
+    if (hdr) hdr.innerHTML = renderSideRailHeader(snap, team, st);
+    if (tabs) tabs.innerHTML = renderSideRailTabs((snap && snap.enemies) || []);
+    if (body) {
+      if (
+        state.railTab === "trainer" &&
+        mountedRailTab === "trainer" &&
+        body.querySelector("[data-rail-trainer-root]") &&
+        source === "snapshot"
+      ) {
+        const tr = (snap && snap.trainer) || {};
+        body.querySelectorAll("[data-trainer-switch]").forEach((sw) => {
+          sw.classList.toggle("on", Boolean(tr[sw.dataset.trainerSwitch]));
+        });
+      } else {
+        const prevScroll = mountedRailTab === state.railTab ? body.scrollTop : 0;
+        body.innerHTML = renderSideRailBody(snap, st);
+        body.scrollTop = prevScroll;
+        mountedRailTab = state.railTab;
+      }
+    }
+    return;
+  }
+
+  // Console View
+  if (mountedView !== "console" || !root.querySelector(".console-shell")) {
+    root.innerHTML = `
+      <div class="console-shell">
+        <header class="topbar" data-slot="topbar"></header>
+        <nav class="nav-bar" data-slot="navbar"></nav>
+        <main class="main-scroll" data-slot="main"></main>
+      </div>`;
+    mountedView = "console";
+    mountedConsoleTab = "";
+  }
+
+  if (source === "toast") {
+    const toastSlot = root.querySelector('[data-slot="toast"]');
+    if (toastSlot) {
+      toastSlot.textContent = state.lastToast || "";
+      toastSlot.style.display = state.lastToast ? "" : "none";
+    }
+    return;
+  }
+
+  const topbar = root.querySelector('[data-slot="topbar"]');
+  const navbar = root.querySelector('[data-slot="navbar"]');
+  const mainEl = root.querySelector('[data-slot="main"]');
+
+  if (source === "chart" && state.tab === "live" && mountedConsoleTab === "live") {
+    const chartSlot = root.querySelector('[data-slot="live-chart"]');
+    if (chartSlot) {
+      chartSlot.innerHTML = renderTimelineChart(snap ? snap.timeline : [], state.category, false);
+    }
+    return;
+  }
+
+  if (source === "history-filter" && state.tab === "history" && mountedConsoleTab === "history") {
+    if (mainEl) patchHistoryList(mainEl);
+    return;
+  }
+
+  if (source === "history-detail" && state.tab === "history" && mountedConsoleTab === "history") {
+    if (mainEl) patchHistoryDetail(mainEl);
+    return;
+  }
+
+  if (topbar) topbar.innerHTML = renderConsoleTopbar(snap);
+  if (navbar && source !== "snapshot") navbar.innerHTML = renderConsoleNavbar();
+  if (!mainEl) return;
+
+  if (state.tab === "live") {
+    const keepScroll = mountedConsoleTab === "live";
+    const mainScroll = keepScroll ? mainEl.scrollTop : 0;
+    const prevOpList = keepScroll ? mainEl.querySelector(".op-list") : null;
+    const opScroll = prevOpList ? prevOpList.scrollTop : 0;
+    const prevEnemyList = keepScroll ? mainEl.querySelector(".enemy-list") : null;
+    const enemyScroll = prevEnemyList ? prevEnemyList.scrollTop : 0;
+
+    mainEl.innerHTML = renderLiveTab(snap, team);
+    mountedConsoleTab = "live";
+    mainEl.scrollTop = mainScroll;
+    const nextOpList = mainEl.querySelector(".op-list");
+    if (nextOpList && opScroll) nextOpList.scrollTop = opScroll;
+    const nextEnemyList = mainEl.querySelector(".enemy-list");
+    if (nextEnemyList && enemyScroll) nextEnemyList.scrollTop = enemyScroll;
+  } else if (state.tab === "trainer") {
+    if (mountedConsoleTab !== "trainer" || !mainEl.querySelector("[data-trainer-root]")) {
+      mainEl.innerHTML = renderTrainerTab(snap);
+      mainEl.scrollTop = 0;
+      mountedConsoleTab = "trainer";
+    } else {
+      patchTrainerTab(mainEl, snap);
+    }
+  } else if (state.tab === "history") {
+    if (mountedConsoleTab !== "history" || !mainEl.querySelector("[data-history-root]")) {
+      mainEl.innerHTML = renderHistoryTab();
+      mainEl.scrollTop = 0;
+      mountedConsoleTab = "history";
+    } else if (source !== "snapshot") {
+      patchHistoryList(mainEl);
+      patchHistoryDetail(mainEl);
+    }
+  } else if (state.tab === "settings") {
+    if (mountedConsoleTab !== "settings" || !mainEl.querySelector("[data-settings-root]")) {
+      mainEl.innerHTML = renderSettingsTab(snap);
+      mainEl.scrollTop = 0;
+      mountedConsoleTab = "settings";
+    } else {
+      patchSettingsTab(mainEl, snap);
+    }
+  }
 }
+
+let historyLoadGen = 0;
 
 async function refreshHistory() {
   try {
     const res = await apiFetch("/api/live/history");
     state.historyList = Array.isArray(res.records) ? res.records : [];
+    if (state.selectedHistId && !state.historyList.some((r) => r.id === state.selectedHistId)) {
+      historyLoadGen += 1;
+      state.selectedHistId = null;
+      state.loadedHistId = null;
+      state.selectedHistDoc = null;
+      state.selectedHistLoading = false;
+    }
     if (state.historyList.length && !state.selectedHistId) {
       await selectHistory(state.historyList[0].id);
+      return;
     }
-    render();
+    render({ source: "history-filter" });
+    render({ source: "history-detail" });
   } catch (_) {}
 }
 
 async function selectHistory(id) {
+  const reqGen = ++historyLoadGen;
   state.selectedHistId = id;
+  state.loadedHistId = null;
+  state.selectedHistDoc = null;
+  state.selectedHistLoading = true;
+  render({ source: "history-detail" });
   try {
-    state.selectedHistDoc = await apiFetch(`/api/live/history/${encodeURIComponent(id)}`);
+    const doc = await apiFetch(`/api/live/history/${encodeURIComponent(id)}`);
+    if (reqGen !== historyLoadGen) return;
+    state.selectedHistDoc = doc;
+    state.loadedHistId = id;
   } catch (_) {
+    if (reqGen !== historyLoadGen) return;
     state.selectedHistDoc = null;
+    state.loadedHistId = null;
+    toast("战报详情加载失败");
+  } finally {
+    if (reqGen === historyLoadGen) {
+      state.selectedHistLoading = false;
+      render({ source: "history-detail" });
+    }
   }
-  render();
 }
 
 async function probeAdminServer(url) {
-  if (!url) return;
+  const safeOrigin = sanitizeLoopbackOrigin(url);
+  if (!safeOrigin) {
+    state.adminOnline = false;
+    return;
+  }
   try {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 1200);
-    const r = await fetch(`${url.replace(/\/+$/, "")}/api/admin/status`, { signal: ctrl.signal });
+    const r = await fetch(`${safeOrigin}/api/admin/status`, { signal: ctrl.signal });
     clearTimeout(timer);
     if (r.ok) {
+      state.adminUrl = safeOrigin;
       state.adminOnline = true;
-      render();
+      render({ source: "snapshot" });
+    } else {
+      state.adminOnline = false;
     }
   } catch (_) {
     state.adminOnline = false;
   }
+}
+
+// Cross-pane companion sync channel (keeps newly opened HUD panes in lock sync within a session)
+const companionChannel =
+  typeof BroadcastChannel !== "undefined" ? new BroadcastChannel("ak_ui_companion") : null;
+if (companionChannel) {
+  companionChannel.addEventListener("message", (evt) => {
+    const msg = evt.data;
+    if (!msg || typeof msg !== "object") return;
+    if (msg.type === "hud_lock_state") {
+      state.hudLocked = Boolean(msg.locked);
+      render();
+    } else if (msg.type === "request_state" && VIEW_MODE === "console") {
+      companionChannel.postMessage({ type: "hud_lock_state", locked: state.hudLocked });
+    }
+  });
 }
 
 document.addEventListener("click", async (e) => {
@@ -1293,6 +1666,9 @@ document.addEventListener("click", async (e) => {
   if (el.dataset.native) {
     if (el.dataset.native === "toggle_hud_lock") {
       state.hudLocked = !state.hudLocked;
+      if (companionChannel) {
+        companionChannel.postMessage({ type: "hud_lock_state", locked: state.hudLocked });
+      }
     }
     postNative({ type: el.dataset.native, locked: state.hudLocked });
     render();
@@ -1311,13 +1687,17 @@ document.addEventListener("click", async (e) => {
       return;
     }
     try {
-      await apiFetch("/api/live/trainer/state", {
+      const res = await apiFetch("/api/live/trainer/state", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ [key]: !cur }),
       });
+      if (res && res.ok === false) {
+        toast(res.error || res.message || "修改器开关被拒绝");
+        return;
+      }
       if (state.snapshot && state.snapshot.trainer) state.snapshot.trainer[key] = !cur;
-      render();
+      render({ source: "snapshot" });
     } catch (_) {
       toast("修改器同步失败");
     }
@@ -1330,11 +1710,15 @@ document.addEventListener("click", async (e) => {
       return;
     }
     try {
-      await apiFetch("/api/live/trainer/command", {
+      const res = await apiFetch("/api/live/trainer/command", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ command: cmd }),
       });
+      if (res && res.ok === false) {
+        toast(res.error || res.message || `指令被拒绝: ${cmd}`);
+        return;
+      }
       toast(`已发送指令: ${cmd}`);
     } catch (_) {
       toast("发送指令失败");
@@ -1351,10 +1735,25 @@ document.addEventListener("click", async (e) => {
       state.rateMode = order[(order.indexOf(state.rateMode) + 1) % order.length];
       render();
     } else if (act === "reset-dps") {
-      if (!state.demoMode) {
-        try { await apiFetch("/api/live/dps/reset", { method: "POST" }); toast("已清空本局统计"); } catch (_) {}
+      if (state.demoMode) {
+        toast("预览模式下不重置实机统计");
+        return;
+      }
+      try {
+        const res = await apiFetch("/api/live/dps/reset", { method: "POST" });
+        if (res && res.ok === false) {
+          toast(res.error || res.message || "清零统计被拒绝");
+          return;
+        }
+        toast("已清空本局统计");
+      } catch (_) {
+        toast("清零统计失败");
       }
     } else if (act === "toggle-ingame-hud") {
+      if (state.demoMode) {
+        toast("预览模式下不修改实机 HUD");
+        return;
+      }
       const cur = Boolean(state.snapshot && state.snapshot.hud_visible);
       try {
         const r = await apiFetch("/api/live/dps/hud", {
@@ -1362,73 +1761,139 @@ document.addEventListener("click", async (e) => {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ visible: !cur }),
         });
-        if (state.snapshot) state.snapshot.hud_visible = r.visible;
-        render();
-      } catch (_) {}
+        if (r && r.ok === false) {
+          toast(r.error || r.message || "HUD 状态切换被拒绝");
+          return;
+        }
+        if (state.snapshot) state.snapshot.hud_visible = Boolean(r.visible);
+        render({ source: "snapshot" });
+      } catch (_) {
+        toast("HUD 状态同步失败");
+      }
     } else if (act === "export-live-png") {
       exportReportPng(getActiveSnap());
     } else if (act === "refresh-history") {
       refreshHistory();
-    } else if (act === "export-hist-png" && state.selectedHistDoc) {
-      exportReportPng(state.selectedHistDoc);
-    } else if (act === "export-hist-json" && state.selectedHistDoc) {
-      const blob = new Blob([JSON.stringify(state.selectedHistDoc, null, 2)], { type: "application/json" });
-      const a = document.createElement("a");
-      a.href = URL.createObjectURL(blob);
-      a.download = `${state.selectedHistId || "battle"}.json`;
-      a.click();
-    } else if (act === "delete-hist" && state.selectedHistId) {
+    } else if (act === "export-hist-png") {
+      const targetId = el.dataset.histId || state.loadedHistId;
+      if (!state.selectedHistLoading && state.selectedHistDoc && targetId && targetId === state.loadedHistId) {
+        exportReportPng(state.selectedHistDoc);
+      }
+    } else if (act === "export-hist-json") {
+      const targetId = el.dataset.histId || state.loadedHistId;
+      if (!state.selectedHistLoading && state.selectedHistDoc && targetId && targetId === state.loadedHistId) {
+        const blob = new Blob([JSON.stringify(state.selectedHistDoc, null, 2)], { type: "application/json" });
+        const blobUrl = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = blobUrl;
+        a.download = `${targetId}.json`;
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
+      }
+    } else if (act === "delete-hist") {
+      const targetId = el.dataset.histId || state.loadedHistId;
+      if (state.selectedHistLoading || !targetId || targetId !== state.loadedHistId) {
+        return;
+      }
+      historyLoadGen += 1;
       try {
-        await apiFetch(`/api/live/history/${encodeURIComponent(state.selectedHistId)}`, { method: "DELETE" });
+        const res = await apiFetch(`/api/live/history/${encodeURIComponent(targetId)}`, { method: "DELETE" });
+        if (res && res.ok === false) {
+          toast(res.error || res.message || "删除历史记录失败");
+          return;
+        }
         state.selectedHistId = null;
+        state.loadedHistId = null;
         state.selectedHistDoc = null;
+        state.selectedHistLoading = false;
         await refreshHistory();
         toast("已删除历史记录");
-      } catch (_) {}
+      } catch (_) {
+        toast("删除历史记录失败");
+      }
     }
   }
 });
 
-document.addEventListener("input", async (e) => {
+document.addEventListener("pointerdown", (e) => {
   const el = e.target;
+  if (el && el.dataset && el.dataset.trainerSlider) {
+    activeSliderKeys.add(el.dataset.trainerSlider);
+  } else if (el && el.dataset && el.dataset.hudOpacity) {
+    activeHudOpacityDragging = true;
+  }
+});
+
+const clearActiveSliderDrag = () => {
+  activeSliderKeys.clear();
+  activeHudOpacityDragging = false;
+};
+window.addEventListener("pointerup", clearActiveSliderDrag);
+window.addEventListener("pointercancel", clearActiveSliderDrag);
+window.addEventListener("blur", clearActiveSliderDrag);
+
+document.addEventListener("input", (e) => {
+  const el = e.target;
+  if (!el || !el.dataset) return;
   if (el.dataset.historySearch) {
     state.historySearch = el.value;
-    render();
+    render({ source: "history-filter" });
   } else if (el.dataset.hudOpacity) {
     state.hudOpacity = Number(el.value);
     localStorage.setItem("ak_hud_opacity", String(state.hudOpacity));
     postNative({ type: "set_hud_opacity", opacity: state.hudOpacity });
-    render();
+    const valEl = document.querySelector('[data-slot="hud-opacity-val"]');
+    if (valEl) valEl.textContent = `${state.hudOpacity}%`;
+    if (VIEW_MODE === "hud") render({ source: "opacity" });
   } else if (el.dataset.trainerSlider) {
     const key = el.dataset.trainerSlider;
     const val = Number(el.value);
+    activeSliderKeys.add(key);
     if (state.snapshot && state.snapshot.trainer) state.snapshot.trainer[key] = val;
-    render();
+    const label = document.querySelector(`[data-trainer-slider-val="${key}"]`);
+    if (label && Number.isFinite(val)) {
+      label.textContent = key === "damage_mult" ? `${val.toFixed(1)}x` : `${val.toFixed(2)}x`;
+    }
   }
 });
 
 document.addEventListener("change", async (e) => {
   const el = e.target;
-  if (el.dataset.trainerSlider && !state.demoMode) {
+  if (!el || !el.dataset) return;
+  if (el.dataset.hudOpacity) {
+    activeHudOpacityDragging = false;
+    return;
+  }
+  if (el.dataset.trainerSlider) {
     const key = el.dataset.trainerSlider;
     const val = Number(el.value);
+    activeSliderKeys.delete(key);
+    if (state.demoMode) {
+      toast("预览模式下不修改实机数值");
+      return;
+    }
     try {
-      await apiFetch("/api/live/trainer/state", {
+      const res = await apiFetch("/api/live/trainer/state", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ [key]: val }),
       });
-    } catch (_) {}
+      if (res && res.ok === false) {
+        toast(res.error || res.message || "修改器数值被拒绝");
+      }
+    } catch (_) {
+      toast("修改器数值同步失败");
+    }
   }
 });
 
-// Chart hover crosshair
+// Chart hover crosshair (updates only chart slot so inputs/scroll stay mounted)
 document.addEventListener("mousemove", (e) => {
   const wrap = e.target.closest("[data-chart-pts]");
   if (!wrap) {
     if (state.hoverChartIdx !== null) {
       state.hoverChartIdx = null;
-      render();
+      render({ source: "chart" });
     }
     return;
   }
@@ -1439,7 +1904,7 @@ document.addEventListener("mousemove", (e) => {
   const idx = Math.round(ratio * (n - 1));
   if (idx !== state.hoverChartIdx) {
     state.hoverChartIdx = idx;
-    render();
+    render({ source: "chart" });
   }
 });
 
@@ -1456,13 +1921,19 @@ function handleNativeBroadcast(msg) {
   if (msg.type === "hud_lock_state") {
     state.hudLocked = Boolean(msg.locked);
     render();
+  } else if (msg.type === "companion_state") {
+    const comp = msg.companion && typeof msg.companion === "object" ? msg.companion : msg;
+    if (typeof comp.hud_locked === "boolean") {
+      state.hudLocked = comp.hud_locked;
+      render();
+    }
   } else if (msg.type === "theme_sync" && msg.theme) {
     state.theme = msg.theme;
     document.documentElement.dataset.theme = state.theme;
     render();
   } else if (msg.type === "hud_opacity" && typeof msg.opacity === "number") {
     state.hudOpacity = msg.opacity;
-    render();
+    render({ source: VIEW_MODE === "hud" ? "opacity" : "snapshot" });
   }
 }
 window.addEventListener("ak-native-msg", (evt) => handleNativeBroadcast(evt.detail));
@@ -1470,41 +1941,97 @@ if (window.chrome && window.chrome.webview) {
   window.chrome.webview.addEventListener("message", (evt) => handleNativeBroadcast(evt.data));
 }
 
-// ==================== SSE STREAM + AUTO RECONNECT ====================
+// ==================== SSE STREAM + HEARTBEAT + AUTO RECONNECT ====================
 let sse = null;
 let probedAdmin = false;
+let heartbeatTimer = 0;
+let reconnectTimer = 0;
+const HEARTBEAT_TIMEOUT_MS = 4500;
+
+function clearHeartbeatWatchdog() {
+  if (heartbeatTimer) {
+    clearTimeout(heartbeatTimer);
+    heartbeatTimer = 0;
+  }
+}
+
+function scheduleReconnect(delayMs) {
+  if (reconnectTimer) clearTimeout(reconnectTimer);
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = 0;
+    connectStream();
+  }, delayMs);
+}
+
+function markStreamDisconnected(delayMs) {
+  clearHeartbeatWatchdog();
+  state.connected = false;
+  state.stale = true;
+  probedAdmin = false;
+  state.adminOnline = false;
+  if (sse) {
+    try { sse.close(); } catch (_) {}
+    sse = null;
+  }
+  render({ source: "snapshot" });
+  scheduleReconnect(delayMs);
+}
+
+function resetHeartbeatWatchdog() {
+  clearHeartbeatWatchdog();
+  heartbeatTimer = setTimeout(() => {
+    heartbeatTimer = 0;
+    markStreamDisconnected(1800);
+  }, HEARTBEAT_TIMEOUT_MS);
+}
 
 function connectStream() {
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = 0;
+  }
+  clearHeartbeatWatchdog();
   if (sse) {
     try { sse.close(); } catch (_) {}
     sse = null;
   }
   try {
     sse = new EventSource(`${BRIDGE_BASE}/api/live/stream`);
+    resetHeartbeatWatchdog();
     sse.addEventListener("snapshot", (ev) => {
       try {
         const snap = JSON.parse(ev.data);
+        const wasOffline = !state.connected || state.stale;
         state.connected = true;
+        state.stale = false;
+        state.lastSnapshotAt = Date.now();
         state.snapshot = snap;
-        if (!probedAdmin && snap.mode === "full" && snap.admin_url) {
-          probedAdmin = true;
-          state.adminUrl = snap.admin_url;
-          probeAdminServer(snap.admin_url);
+        resetHeartbeatWatchdog();
+        if (wasOffline) {
+          probedAdmin = false;
+          state.adminOnline = false;
         }
-        if (!state.demoMode) render();
+        if (!probedAdmin && snap.mode === "full" && snap.admin_url) {
+          const safeAdmin = sanitizeLoopbackOrigin(snap.admin_url);
+          probedAdmin = true;
+          if (safeAdmin) {
+            state.adminUrl = safeAdmin;
+            probeAdminServer(safeAdmin);
+          }
+        }
+        if (!state.demoMode) render({ source: "snapshot" });
       } catch (_) {}
     });
     sse.onerror = () => {
-      state.connected = false;
-      try { sse.close(); } catch (_) {}
-      sse = null;
-      render();
-      setTimeout(connectStream, 1800);
+      markStreamDisconnected(1800);
     };
   } catch (_) {
-    setTimeout(connectStream, 2000);
+    markStreamDisconnected(2000);
   }
 }
 
 render();
+if (companionChannel && VIEW_MODE !== "console") {
+  companionChannel.postMessage({ type: "request_state" });
+}
 connectStream();

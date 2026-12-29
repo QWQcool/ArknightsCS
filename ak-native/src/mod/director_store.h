@@ -30,6 +30,7 @@ struct LiveRunSnapshot {
     bool                       fetched = false;
     bool                       active = false;
     bool                       loading = false;
+    uint64_t                   player_gen = 0;
     std::string                player_id;
     std::string                theme;
     std::string                mode;
@@ -63,6 +64,7 @@ void Shutdown();
 
 // Thread-safe snapshot getter for ImGui render thread
 LiveRunSnapshot GetSnapshot();
+void            ResetForPlayerSwitch();
 void            ClearStatus();
 
 // Async Admin API operations (safe to call from ImGui render thread)

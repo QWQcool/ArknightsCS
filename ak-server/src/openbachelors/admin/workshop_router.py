@@ -86,24 +86,27 @@ class IllustTransformUpdateReq(BaseModel):
 
 @router.get("/slots")
 async def admin_slots_list(player_id: str | None = Query(default=None)):
-    pid = resolve_actual_player_id(player_id)
+    try:
+        pid = resolve_actual_player_id(player_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
     return {"ok": True, "player_id": pid, "slots": list_profile_slots(pid)}
 
 
 @router.post("/slots")
 async def admin_slots_create(req: SlotCreateReq):
-    async with locked_player_data(req.player_id) as (pid, pd):
-        try:
+    try:
+        async with locked_player_data(req.player_id) as (pid, pd):
             slot = create_profile_slot(pid, pd, name=req.name, note=req.note)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
-        return {"ok": True, "player_id": pid, "slot": slot}
+            return {"ok": True, "player_id": pid, "slot": slot}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 @router.post("/slots/preset")
 async def admin_slots_preset(req: SlotPresetReq):
-    pid = resolve_actual_player_id(req.player_id)
     try:
+        pid = resolve_actual_player_id(req.player_id)
         slot = create_preset_slot(pid, preset=req.preset, name=req.name)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
@@ -133,8 +136,8 @@ async def admin_slots_delete(
     slot_id: str,
     player_id: str | None = Query(default=None),
 ):
-    pid = resolve_actual_player_id(player_id)
     try:
+        pid = resolve_actual_player_id(player_id)
         deleted = delete_profile_slot(pid, slot_id)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))

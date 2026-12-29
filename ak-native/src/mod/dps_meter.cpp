@@ -504,58 +504,130 @@ bool UnboxFpOrFloat(Il2CppObject *boxed, int32_t valSize, double &outVal)
     return false;
 }
 
-// Lightweight safe snapshot of List<T> / ListPool wrapper returned by UnitManager
+// Safe snapshot of List<T>, DoubleBufferedList<T>, ListSet<T>, ValueType ListEnumerable<T>, or IEnumerable
 void SnapshotObjectList(Il2CppObject *listObj, std::vector<Il2CppObject *> &out, int maxItems = 256)
 {
     out.clear();
-    if (!listObj || !ir::Api().il2cpp_object_get_class)
+    if (!listObj || maxItems <= 0)
         return;
 
-    Il2CppObject *cur = listObj;
-    Il2CppClass *cls = ir::Api().il2cpp_object_get_class(cur);
-    if (!cls) return;
+    Il2CppApi &api = ir::Api();
+    if (!api.il2cpp_object_get_class)
+        return;
 
-    auto findCountItem = [&](Il2CppClass *c, MethodInfo *&miCnt, MethodInfo *&miItem) {
-        miCnt = FindConcreteMethodInHierarchy(c, "get_Count", 0);
-        if (!miCnt) miCnt = FindConcreteMethodInHierarchy(c, "get_count", 0);
-        miItem = FindConcreteMethodInHierarchy(c, "get_Item", 1);
-    };
+    Il2CppObject *curObj = listObj;
+    Il2CppClass *curCls = api.il2cpp_object_get_class(curObj);
+    if (!curCls)
+        return;
 
-    MethodInfo *miCnt = nullptr, *miItem = nullptr;
-    findCountItem(cls, miCnt, miItem);
-    if (!miCnt || !miItem)
+    bool isValType = api.il2cpp_class_is_valuetype ? api.il2cpp_class_is_valuetype(curCls) : false;
+
+    static const char *kInnerFields[] = { "m_internalList", "m_items", "m_list", "list", "_list" };
+    for (int hop = 0; hop < 2 && curObj && curCls; ++hop)
     {
-        for (const char *fname : {"m_internalList", "m_list", "list", "_list"})
+        Il2CppObject *inner = nullptr;
+        if (api.il2cpp_field_get_value)
         {
-            if (FieldInfo *fi = FindFieldInHierarchy(cls, fname))
+            for (const char *fname : kInnerFields)
             {
-                if (Il2CppObject *inner = ir::ReadFieldObject(cur, fi))
+                if (FieldInfo *fi = FindFieldInHierarchy(curCls, fname))
                 {
-                    if (Il2CppClass *ic = ir::Api().il2cpp_object_get_class(inner))
+                    if (api.il2cpp_field_get_flags && (api.il2cpp_field_get_flags(fi) & kFieldAttrStatic) != 0)
+                        continue;
+                    if (api.il2cpp_field_get_type && api.il2cpp_class_from_type && api.il2cpp_class_is_valuetype)
                     {
-                        findCountItem(ic, miCnt, miItem);
-                        if (miCnt && miItem)
-                        {
-                            cur = inner;
-                            break;
-                        }
+                        Il2CppType *ft = api.il2cpp_field_get_type(fi);
+                        Il2CppClass *fcls = ft ? api.il2cpp_class_from_type(ft) : nullptr;
+                        if (fcls && api.il2cpp_class_is_valuetype(fcls))
+                            continue;
+                    }
+                    Il2CppObject *cand = nullptr;
+                    api.il2cpp_field_get_value(curObj, fi, &cand);
+                    if (cand && cand != curObj)
+                    {
+                        inner = cand;
+                        break;
                     }
                 }
             }
         }
+        if (!inner)
+        {
+            if (MethodInfo *miInner = FindConcreteMethodInHierarchy(curCls, "GetInternalList", 0))
+            {
+                void *unwrapTarget = (isValType && api.il2cpp_object_unbox)
+                                         ? api.il2cpp_object_unbox(curObj)
+                                         : (void *)curObj;
+                if (unwrapTarget)
+                {
+                    Il2CppObject *cand = InvokeChecked(miInner, unwrapTarget, nullptr);
+                    if (cand && cand != curObj)
+                        inner = cand;
+                }
+            }
+        }
+        if (!inner)
+            break;
+        curObj = inner;
+        curCls = api.il2cpp_object_get_class(curObj);
+        isValType = (curCls && api.il2cpp_class_is_valuetype) ? api.il2cpp_class_is_valuetype(curCls) : false;
     }
-    if (!miCnt || !miItem)
+
+    if (!curObj || !curCls)
         return;
 
-    int32_t cnt = UnboxInt32(InvokeVirtualChecked(miCnt, cur, nullptr), 0);
-    if (cnt <= 0) return;
-    if (cnt > maxItems) cnt = maxItems;
-    out.reserve((size_t)cnt);
-    for (int32_t i = 0; i < cnt; ++i)
+    void *target = (isValType && api.il2cpp_object_unbox) ? api.il2cpp_object_unbox(curObj) : (void *)curObj;
+    if (!target)
+        return;
+
+    // Path A: indexable (get_Count / get_count + get_Item)
+    MethodInfo *miCount = FindConcreteMethodInHierarchy(curCls, "get_Count", 0);
+    if (!miCount) miCount = FindConcreteMethodInHierarchy(curCls, "get_count", 0);
+    MethodInfo *miItem = FindConcreteMethodInHierarchy(curCls, "get_Item", 1);
+    if (miCount && miItem)
     {
-        void *p[1] = { &i };
-        if (Il2CppObject *elem = InvokeVirtualChecked(miItem, cur, p))
-            out.push_back(elem);
+        int32_t cnt = std::clamp(UnboxInt32(InvokeChecked(miCount, target, nullptr), 0), 0, maxItems);
+        out.reserve((size_t)cnt);
+        for (int32_t i = 0; i < cnt; ++i)
+        {
+            int32_t idx = i;
+            void *p[1] = { &idx };
+            if (Il2CppObject *elem = InvokeChecked(miItem, target, p))
+                out.push_back(elem);
+        }
+        return;
+    }
+
+    // Path B: enumerator fallback (supports ValueType & reference enumerators)
+    MethodInfo *miGetEnum = FindConcreteMethodInHierarchy(curCls, "GetEnumerator", 0);
+    if (!miGetEnum)
+        miGetEnum = FindConcreteMethodInHierarchy(curCls, "System.Collections.IEnumerable.GetEnumerator", 0);
+    if (miGetEnum)
+    {
+        if (Il2CppObject *en = InvokeChecked(miGetEnum, target, nullptr))
+        {
+            Il2CppClass *enCls = api.il2cpp_object_get_class(en);
+            bool enValType = (enCls && api.il2cpp_class_is_valuetype) ? api.il2cpp_class_is_valuetype(enCls) : false;
+            void *enTarget = (enValType && api.il2cpp_object_unbox) ? api.il2cpp_object_unbox(en) : (void *)en;
+            if (enCls && enTarget)
+            {
+                MethodInfo *miMoveNext = FindConcreteMethodInHierarchy(enCls, "MoveNext", 0);
+                MethodInfo *miCurrent  = FindConcreteMethodInHierarchy(enCls, "get_Current", 0);
+                MethodInfo *miDispose  = FindConcreteMethodInHierarchy(enCls, "Dispose", 0);
+                if (miMoveNext && miCurrent)
+                {
+                    for (int step = 0; step < maxItems; ++step)
+                    {
+                        if (!UnboxBool(InvokeChecked(miMoveNext, enTarget, nullptr), false))
+                            break;
+                        if (Il2CppObject *elem = InvokeChecked(miCurrent, enTarget, nullptr))
+                            out.push_back(elem);
+                    }
+                }
+                if (miDispose)
+                    InvokeChecked(miDispose, enTarget, nullptr);
+            }
+        }
     }
 }
 
@@ -1580,7 +1652,8 @@ void OnBattleTick(Il2CppObject *bc)
             std::lock_guard<std::mutex> lk(g_mu);
             g_stageId = std::move(sid);
         }
-        ak::op_mods::OnBattleStart();
+        if (!g_offlineMode.load(std::memory_order_relaxed))
+            ak::op_mods::OnBattleStart();
     }
 
     if (needUnitSample && !paused)
@@ -1743,6 +1816,24 @@ void OnModifierApplied(Il2CppObject *target, Il2CppObject *mod, double targetHpB
 
     double gameTime = ReadGameTimeSec();
 
+    // T5-P1-7: Invoke IL2CPP TryReadCreatedTimeSec BEFORE acquiring g_mu so we never hold
+    // g_mu across managed runtime calls (avoids render/bridge thread stalls and deadlocks).
+    bool needSrcCreated = false;
+    bool needDstCreated = false;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        if (!g_inBattle)
+            return;
+        if (srcIsPlayer && srcIdent.inst_uid != 0 &&
+            g_openIntervals.find(srcIdent.inst_uid) == g_openIntervals.end())
+            needSrcCreated = true;
+        if (trackTaken && dstIdent.inst_uid != 0 &&
+            g_openIntervals.find(dstIdent.inst_uid) == g_openIntervals.end())
+            needDstCreated = true;
+    }
+    double srcCreatedRaw = needSrcCreated ? TryReadCreatedTimeSec(srcObj, -1.0) : -1.0;
+    double dstCreatedRaw = needDstCreated ? TryReadCreatedTimeSec(dstObj, -1.0) : -1.0;
+
     {
         std::lock_guard<std::mutex> lk(g_mu);
         if (!g_inBattle)
@@ -1761,7 +1852,8 @@ void OnModifierApplied(Il2CppObject *target, Il2CppObject *mod, double targetHpB
             std::string skey = MakeSourceKey(srcIdent.owner_id, srcIdent.source_id);
             if (srcIdent.inst_uid != 0 && g_openIntervals.find(srcIdent.inst_uid) == g_openIntervals.end())
             {
-                double srcCreatedSec = std::clamp(TryReadCreatedTimeSec(srcObj, nowSec), g_baseGameTimeSec, nowSec);
+                double rawCreated = (srcCreatedRaw >= 0.0) ? srcCreatedRaw : nowSec;
+                double srcCreatedSec = std::clamp(rawCreated, g_baseGameTimeSec, nowSec);
                 g_openIntervals[srcIdent.inst_uid] = OpenInterval{srcIdent.owner_id, skey, srcCreatedSec};
             }
 
@@ -1814,7 +1906,8 @@ void OnModifierApplied(Il2CppObject *target, Il2CppObject *mod, double targetHpB
             std::string skey = MakeSourceKey(dstIdent.owner_id, dstIdent.source_id);
             if (dstIdent.inst_uid != 0 && g_openIntervals.find(dstIdent.inst_uid) == g_openIntervals.end())
             {
-                double dstCreatedSec = std::clamp(TryReadCreatedTimeSec(dstObj, nowSec), g_baseGameTimeSec, nowSec);
+                double rawCreated = (dstCreatedRaw >= 0.0) ? dstCreatedRaw : nowSec;
+                double dstCreatedSec = std::clamp(rawCreated, g_baseGameTimeSec, nowSec);
                 g_openIntervals[dstIdent.inst_uid] = OpenInterval{dstIdent.owner_id, skey, dstCreatedSec};
             }
             SourceEntry &entry = g_sources[skey];

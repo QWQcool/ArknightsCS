@@ -1,6 +1,7 @@
 ﻿# build-companion.ps1 — Build unified WebView2 Launcher & Companion Shell (root ArknightsCS.exe + ak-companion/build copies)
 param(
-    [switch]$DebugBuild
+    [switch]$DebugBuild,
+    [switch]$UseGnu
 )
 
 $ErrorActionPreference = "Stop"
@@ -11,7 +12,8 @@ $OutDir = Join-Path $CrateDir "build"
 function Test-PeX64Binary {
     param(
         [Parameter(Mandatory = $true)]
-        [string]$Path
+        [string]$Path,
+        [switch]$RequireResources
     )
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
         throw "PE verification failed: file not found: $Path"
@@ -47,11 +49,81 @@ function Test-PeX64Binary {
         $resRva = [System.BitConverter]::ToUInt32($peHdr, 152)
         $resSize = [System.BitConverter]::ToUInt32($peHdr, 156)
         if ($resRva -eq 0 -or $resSize -eq 0) {
+            if ($RequireResources) {
+                throw "PE verification failed: resource table (.rsrc) is empty in $Path (embedded app icon/version required)"
+            }
             Write-Warning "PE resource table (.rsrc) is empty in $Path (embedded app icon may be missing)"
         }
     } finally {
         $stream.Dispose()
     }
+}
+
+function Get-Pe64ImportedDlls {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Path
+    )
+    $result = New-Object System.Collections.Generic.List[string]
+    $bytes = [System.IO.File]::ReadAllBytes($Path)
+    if ($bytes.Length -lt 0x100) { return @() }
+    if ($bytes[0] -ne 0x4D -or $bytes[1] -ne 0x5A) { return @() }
+    $peOff = [int][System.BitConverter]::ToUInt32($bytes, 0x3C)
+    if ($peOff -lt 0x40 -or ($peOff + 0x108) -gt $bytes.Length) { return @() }
+    if ($bytes[$peOff] -ne 0x50 -or $bytes[$peOff + 1] -ne 0x45 -or $bytes[$peOff + 2] -ne 0 -or $bytes[$peOff + 3] -ne 0) { return @() }
+    $numSections = [int][System.BitConverter]::ToUInt16($bytes, $peOff + 6)
+    $optSize = [int][System.BitConverter]::ToUInt16($bytes, $peOff + 20)
+    $optOff = $peOff + 24
+    if ([System.BitConverter]::ToUInt16($bytes, $optOff) -ne 0x020B) { return @() }
+    # DataDirectory[1] (Import Table) starts at optOff + 112 + 8 = optOff + 120 in PE32+
+    $impRva = [System.BitConverter]::ToUInt32($bytes, $optOff + 120)
+    if ($impRva -eq 0) { return @() }
+
+    $secTableOff = $optOff + $optSize
+    $sections = @()
+    for ($s = 0; $s -lt $numSections; $s++) {
+        $so = $secTableOff + ($s * 40)
+        if (($so + 40) -gt $bytes.Length) { break }
+        $vSize = [System.BitConverter]::ToUInt32($bytes, $so + 8)
+        $vAddr = [System.BitConverter]::ToUInt32($bytes, $so + 12)
+        $rawSize = [System.BitConverter]::ToUInt32($bytes, $so + 16)
+        $rawPtr = [System.BitConverter]::ToUInt32($bytes, $so + 20)
+        $span = [Math]::Max([int64]$vSize, [int64]$rawSize)
+        $sections += [PSCustomObject]@{ VAddr = [int64]$vAddr; Span = $span; RawPtr = [int64]$rawPtr }
+    }
+
+    $rvaToOff = {
+        param([int64]$rva)
+        foreach ($sec in $sections) {
+            if ($rva -ge $sec.VAddr -and $rva -lt ($sec.VAddr + $sec.Span)) {
+                return [int]($sec.RawPtr + ($rva - $sec.VAddr))
+            }
+        }
+        return -1
+    }
+
+    $descOff = & $rvaToOff ([int64]$impRva)
+    if ($descOff -lt 0) { return @() }
+    for ($idx = 0; $idx -lt 512; $idx++) {
+        $o = $descOff + ($idx * 20)
+        if (($o + 20) -gt $bytes.Length) { break }
+        $origFirstThunk = [System.BitConverter]::ToUInt32($bytes, $o)
+        $nameRva = [System.BitConverter]::ToUInt32($bytes, $o + 12)
+        $firstThunk = [System.BitConverter]::ToUInt32($bytes, $o + 16)
+        if ($origFirstThunk -eq 0 -and $nameRva -eq 0 -and $firstThunk -eq 0) { break }
+        if ($nameRva -eq 0) { continue }
+        $nameOff = & $rvaToOff ([int64]$nameRva)
+        if ($nameOff -lt 0 -or $nameOff -ge $bytes.Length) { continue }
+        $endOff = $nameOff
+        while ($endOff -lt $bytes.Length -and $bytes[$endOff] -ne 0 -and ($endOff - $nameOff) -lt 260) {
+            $endOff++
+        }
+        if ($endOff -gt $nameOff) {
+            $dllName = [System.Text.Encoding]::ASCII.GetString($bytes, $nameOff, $endOff - $nameOff)
+            [void]$result.Add($dllName)
+        }
+    }
+    return $result.ToArray()
 }
 
 if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
@@ -62,9 +134,22 @@ Push-Location $CrateDir
 try {
     $profile = if ($DebugBuild) { "debug" } else { "release" }
     $toolchains = (& rustup toolchain list 2>$null | Out-String)
-    $useGnu = $toolchains -match 'stable-x86_64-pc-windows-gnu'
+    $hasMsvc = $toolchains -match 'x86_64-pc-windows-msvc'
+    $hasGnu = $toolchains -match 'stable-x86_64-pc-windows-gnu'
+
+    # Prefer MSVC for single-file static WebView2Loader linkage; fall back to GNU only if MSVC is absent or -UseGnu is requested.
+    $useGnuToolchain = $false
     $cargoArgs = @()
-    if ($useGnu) {
+    if ($UseGnu) {
+        if (-not $hasGnu) {
+            throw "-UseGnu was specified, but stable-x86_64-pc-windows-gnu toolchain is not installed."
+        }
+        $useGnuToolchain = $true
+    } elseif (-not $hasMsvc -and $hasGnu) {
+        $useGnuToolchain = $true
+    }
+
+    if ($useGnuToolchain) {
         $cargoArgs += "+stable-x86_64-pc-windows-gnu"
         $zigExe = Get-ChildItem (Join-Path $Root "tools") -Recurse -Filter zig.exe -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName
         if ($zigExe) {
@@ -105,19 +190,31 @@ int main(int argc, char **argv) {
             }
         }
     }
-    $cargoArgs += "build"
-    if (-not $DebugBuild) { $cargoArgs += "--release" }
-    Write-Host "[companion] Building unified ArknightsCS.exe ($profile, gnu=$useGnu)..." -ForegroundColor Cyan
-    & cargo @cargoArgs
-    if ($LASTEXITCODE -ne 0) {
-        throw "cargo build failed with exit code $LASTEXITCODE"
+
+    $prevReqRes = $env:AK_REQUIRE_RESOURCES
+    if (-not $DebugBuild) {
+        $env:AK_REQUIRE_RESOURCES = "1"
+    }
+    try {
+        $cargoArgs += @("build", "--locked")
+        if (-not $DebugBuild) { $cargoArgs += "--release" }
+        Write-Host "[companion] Building unified ArknightsCS.exe ($profile, gnu=$useGnuToolchain)..." -ForegroundColor Cyan
+        & cargo @cargoArgs
+        if ($LASTEXITCODE -ne 0) {
+            throw "cargo build failed with exit code $LASTEXITCODE"
+        }
+    } finally {
+        $env:AK_REQUIRE_RESOURCES = $prevReqRes
     }
 
     $srcExe = Join-Path $CrateDir "target\$profile\ak-companion.exe"
     if (-not (Test-Path -LiteralPath $srcExe)) {
         throw "Built binary not found at $srcExe"
     }
-    Test-PeX64Binary -Path $srcExe
+    Test-PeX64Binary -Path $srcExe -RequireResources:(-not $DebugBuild)
+
+    $importedDlls = @(Get-Pe64ImportedDlls -Path $srcExe)
+    $needsExternalLoader = $useGnuToolchain -or (@($importedDlls | Where-Object { $_ -ieq "WebView2Loader.dll" }).Count -gt 0)
 
     New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 
@@ -130,7 +227,7 @@ int main(int argc, char **argv) {
     Copy-Item -LiteralPath $srcExe -Destination $compatExe -Force
 
     foreach ($dest in @($rootExe, $buildPrimaryExe, $compatExe)) {
-        Test-PeX64Binary -Path $dest
+        Test-PeX64Binary -Path $dest -RequireResources:(-not $DebugBuild)
     }
 
     $hRoot = (Get-FileHash -LiteralPath $rootExe -Algorithm SHA256).Hash
@@ -140,16 +237,22 @@ int main(int argc, char **argv) {
         throw "Copied binaries do not share identical SHA-256 hashes!"
     }
 
-    $loaderDll = Get-ChildItem (Join-Path $CrateDir "target\$profile") -Recurse -Filter "WebView2Loader.dll" -ErrorAction SilentlyContinue |
-        Where-Object { $_.Directory.Name -eq "x64" } |
-        Select-Object -First 1 -ExpandProperty FullName
-    if ($loaderDll) {
-        Copy-Item -LiteralPath $loaderDll -Destination (Join-Path $OutDir "WebView2Loader.dll") -Force
-        Write-Host ("[OK] Copied x64 WebView2Loader.dll ({0:N1} KB) to {1}" -f ((Get-Item -LiteralPath $loaderDll).Length / 1KB), $OutDir) -ForegroundColor Green
-    } elseif (Test-Path -LiteralPath (Join-Path $OutDir "WebView2Loader.dll")) {
-        Write-Host "[OK] Preserved existing WebView2Loader.dll in $OutDir (MSVC build statically links WebView2Loader)" -ForegroundColor Green
+    if ($needsExternalLoader) {
+        $loaderDll = Get-ChildItem (Join-Path $CrateDir "target\$profile") -Recurse -Filter "WebView2Loader.dll" -ErrorAction SilentlyContinue |
+            Where-Object { $_.Directory.Name -ieq "x64" } |
+            Select-Object -First 1 -ExpandProperty FullName
+        if (-not $loaderDll) {
+            throw "Executable dynamically imports WebView2Loader.dll (gnu=$useGnuToolchain), but matching x64 WebView2Loader.dll was not found under target\$profile!"
+        }
+        Test-PeX64Binary -Path $loaderDll
+        foreach ($dllDir in @($Root, $OutDir)) {
+            $dstDll = Join-Path $dllDir "WebView2Loader.dll"
+            Copy-Item -LiteralPath $loaderDll -Destination $dstDll -Force
+            Test-PeX64Binary -Path $dstDll
+        }
+        Write-Host ("[OK] Copied x64 WebView2Loader.dll ({0:N1} KB) beside root & build executables" -f ((Get-Item -LiteralPath $loaderDll).Length / 1KB)) -ForegroundColor Green
     } else {
-        Write-Host "[OK] WebView2Loader statically linked (no external WebView2Loader.dll required)" -ForegroundColor Green
+        Write-Host "[OK] Verified static WebView2Loader linkage (no external WebView2Loader.dll required)" -ForegroundColor Green
     }
 
     $sz = (Get-Item -LiteralPath $rootExe).Length

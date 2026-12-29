@@ -3,6 +3,7 @@
 #include "il2cpp/il2cpp_runtime.h"
 
 #include <windows.h>
+#include <tlhelp32.h>
 #include <climits>
 #include <cstdarg>
 #include <cstdio>
@@ -118,13 +119,13 @@ int InsnLen(const BYTE *c, int i, bool *rel)
     case 0x98: case 0x99: case 0x9B: case 0x9E: case 0x9C: case 0x9D: return o + 1 - i;
     case 0xC2: case 0xCA: return o + 3 - i;
     case 0x6A: return o + 2 - i;
-    case 0x68: return o + 1 + (has66 ? 2 : 4) - i;
+    case 0x68: return o + 1 + ((has66 && !rexW) ? 2 : 4) - i;
     case 0x6B: return (ModrmLen(c, o + 1) - i) + 1;
-    case 0x69: return (ModrmLen(c, o + 1) - i) + (has66 ? 2 : 4);
+    case 0x69: return (ModrmLen(c, o + 1) - i) + ((has66 && !rexW) ? 2 : 4);
     case 0x80: case 0x82: case 0x83: case 0xC0: case 0xC1: case 0xC6:
         return (ModrmLen(c, o + 1) - i) + 1;
     case 0x81: case 0xC7:
-        return (ModrmLen(c, o + 1) - i) + (has66 ? 2 : 4);
+        return (ModrmLen(c, o + 1) - i) + ((has66 && !rexW) ? 2 : 4);
     default: break;
     }
     if (b >= 0x50 && b <= 0x5F)
@@ -176,7 +177,11 @@ int ClassifyInsn(const BYTE *c, int i)
     if (op >= 0x58 && op <= 0x5F) return 8;    // pop
     if (op == 0xE8) return 0;                  // call rel32（仅允许出现在搬运区末尾）
     if (op == 0xC3 || op == 0xC2 || op == 0xCA || op == 0xCB) return INT_MIN;
-    if (op == 0xFF && (((c[k + 1] >> 3) & 7) == 2)) return INT_MIN;     // call-indirect
+    if (op == 0xFF)
+    {
+        int regOp = (c[k + 1] >> 3) & 7;
+        if (regOp == 2 || regOp == 3 || regOp == 5) return INT_MIN;     // call-indirect / far call / far jmp
+    }
     if (op == 0x83 || op == 0x81)                                       // add/sub rsp,imm
     {
         BYTE m = c[k + 1];
@@ -217,6 +222,152 @@ int ClassifyInsn(const BYTE *c, int i)
         }
     }
     return 0;
+}
+
+bool IsUncondJump(const BYTE *c, int i)
+{
+    const int LIM = 15;
+    int k = i;
+    while (k < i + LIM)
+    {
+        BYTE p = c[k];
+        if (p == 0xF0 || p == 0xF2 || p == 0xF3 || p == 0x2E || p == 0x36 || p == 0x3E || p == 0x26 ||
+            p == 0x64 || p == 0x65 || p == 0x66 || p == 0x67)
+        {
+            k++;
+            continue;
+        }
+        break;
+    }
+    if (k >= i + LIM)
+        return false;
+    if (c[k] >= 0x40 && c[k] <= 0x4F)
+        k++;
+    if (k >= i + LIM)
+        return false;
+    BYTE op = c[k];
+    if (op == 0xE9 || op == 0xEB)
+        return true;
+    if (op == 0xFF && (k + 1) < i + LIM && (((c[k + 1] >> 3) & 7) == 4))
+        return true;
+    return false;
+}
+
+// 暂停本进程其余线程并检查 RIP 均不在 [target, target+len) 内，再原子改写指令字节与刷新指令缓存。
+// 暂停期间绝不调用日志/堆分配/用户锁，杜绝死锁。
+bool PatchCodeAtomic(void *target, const BYTE *bytes, size_t len, DWORD *outVpErr, bool *outIpCollision)
+{
+    if (outVpErr) *outVpErr = 0;
+    if (outIpCollision) *outIpCollision = false;
+    if (!target || !bytes || len == 0)
+        return false;
+
+    const DWORD curPid = GetCurrentProcessId();
+    const DWORD curTid = GetCurrentThreadId();
+    const DWORD64 rangeStart = (DWORD64)(uintptr_t)target;
+    const DWORD64 rangeEnd   = rangeStart + (DWORD64)len;
+
+    static constexpr int kMaxThreads  = 1024;
+    static constexpr int kMaxAttempts = 8;
+
+    for (int attempt = 0; attempt < kMaxAttempts; ++attempt)
+    {
+        // 在暂停任何线程之前完成 Toolhelp 快照，避免快照内部分配与被暂停线程持有的堆锁死锁。
+        DWORD tids[kMaxThreads];
+        int nTids = 0;
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if (snap != INVALID_HANDLE_VALUE)
+        {
+            THREADENTRY32 te;
+            te.dwSize = sizeof(te);
+            if (Thread32First(snap, &te))
+            {
+                do
+                {
+                    if (te.dwSize >= FIELD_OFFSET(THREADENTRY32, th32OwnerProcessID) + sizeof(te.th32OwnerProcessID) &&
+                        te.th32OwnerProcessID == curPid &&
+                        te.th32ThreadID != curTid &&
+                        nTids < kMaxThreads)
+                    {
+                        tids[nTids++] = te.th32ThreadID;
+                    }
+                    te.dwSize = sizeof(te);
+                } while (Thread32Next(snap, &te));
+            }
+            CloseHandle(snap);
+        }
+
+        HANDLE suspended[kMaxThreads];
+        int nSusp = 0;
+        bool collision = false;
+
+        for (int idx = 0; idx < nTids; ++idx)
+        {
+            HANDLE hTh = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION,
+                                    FALSE, tids[idx]);
+            if (!hTh)
+                continue;
+            if (SuspendThread(hTh) == (DWORD)-1)
+            {
+                CloseHandle(hTh);
+                continue;
+            }
+            suspended[nSusp++] = hTh;
+
+            alignas(16) CONTEXT ctx;
+            memset(&ctx, 0, sizeof(ctx));
+            ctx.ContextFlags = CONTEXT_CONTROL;
+            if (GetThreadContext(hTh, &ctx))
+            {
+                if (ctx.Rip >= rangeStart && ctx.Rip < rangeEnd)
+                {
+                    collision = true;
+                    break;
+                }
+            }
+        }
+
+        if (collision)
+        {
+            for (int idx = nSusp - 1; idx >= 0; --idx)
+            {
+                ResumeThread(suspended[idx]);
+                CloseHandle(suspended[idx]);
+            }
+            Sleep(1);
+            continue;
+        }
+
+        DWORD oldProt = 0;
+        bool patched = false;
+        DWORD vpErr = 0;
+        if (VirtualProtect(target, len, PAGE_EXECUTE_READWRITE, &oldProt))
+        {
+            memcpy(target, bytes, len);
+            DWORD dummyOld = 0;
+            VirtualProtect(target, len, oldProt, &dummyOld);
+            FlushInstructionCache(GetCurrentProcess(), target, len);
+            patched = true;
+        }
+        else
+        {
+            vpErr = GetLastError();
+        }
+
+        for (int idx = nSusp - 1; idx >= 0; --idx)
+        {
+            ResumeThread(suspended[idx]);
+            CloseHandle(suspended[idx]);
+        }
+
+        if (!patched && outVpErr)
+            *outVpErr = vpErr;
+        return patched;
+    }
+
+    if (outIpCollision)
+        *outIpCollision = true;
+    return false;
 }
 
 // 返回指令内 RIP 相对 disp32 相对 i 的偏移；无则 -1。
@@ -419,6 +570,26 @@ bool InstallDetour(void *target, void *detour, void **outTramp)
             HLog("mid-prologue call rel32 @+%d; abort detour", i);
             return false;
         }
+        // T5-P2-4: 若 12 字节前出现无条件跳转（短 thunk，如 0xE9 或 0xFF /4），
+        // 仅当其后到第 12 字节全是 0xCC/0x90 填充时允许覆盖，否则会踩坏相邻函数代码。
+        if (IsUncondJump(src, i) && (i + L) < 12)
+        {
+            bool allPad = true;
+            for (int t = i + L; t < 12; ++t)
+            {
+                if (src[t] != 0xCC && src[t] != 0x90)
+                {
+                    allPad = false;
+                    break;
+                }
+            }
+            if (!allPad)
+            {
+                LeaveCriticalSection(lk);
+                HLog("short uncond jmp thunk @+%d (L=%d) without CC/90 pad to 12; abort detour", i, L);
+                return false;
+            }
+        }
         int delta = ClassifyInsn(src, i);
         if (delta == INT_MIN)
         {
@@ -558,25 +729,15 @@ bool InstallDetour(void *target, void *detour, void **outTramp)
     off += 14;
     FlushInstructionCache(GetCurrentProcess(), tramp, (size_t)off);
 
-    // N-P1-5: 写入目标代码页前必须检查 VirtualProtect 返回值。
-    DWORD old = 0;
-    if (!VirtualProtect(src, (size_t)kLen, PAGE_EXECUTE_READWRITE, &old))
-    {
-        DWORD err = GetLastError();
-        LeaveCriticalSection(lk);
-        VirtualFree(tramp, 0, MEM_RELEASE);
-        HLog("InstallDetour: VirtualProtect failed (target=%p err=%lu); abort detour",
-             target, (unsigned long)err);
-        return false;
-    }
+    BYTE origBytes[32];
+    memcpy(origBytes, src, (size_t)kLen);
 
-    // 登记原始字节（仅在确定具备写权限后再占用表槽）
-    sp->target = target;
-    sp->len    = kLen;
-    sp->detour = detour;
-    sp->tramp  = tramp;
-    memcpy(sp->orig, src, (size_t)kLen);
-    sp->used   = true;
+    BYTE patchBytes[32];
+    patchBytes[0] = 0x48; patchBytes[1] = 0xB8;
+    *(UINT64 *)(patchBytes + 2) = (UINT64)detour;                           // mov rax, detour
+    patchBytes[10] = 0xFF; patchBytes[11] = 0xE0;                           // jmp rax
+    for (int t = 12; t < kLen; ++t)
+        patchBytes[t] = 0x90;                                               // NOP 填充
 
     // N-P1-3: 必须在写入跳转补丁并刷新指令缓存之前发布 *outTramp 并施加内存屏障，
     // 确保并发进入 detour 的任意线程都能读到有效且已刷新指令缓存的 trampoline。
@@ -584,13 +745,30 @@ bool InstallDetour(void *target, void *detour, void **outTramp)
         InterlockedExchangePointer(outTramp, (void *)tramp);
     MemoryBarrier();
 
-    src[0] = 0x48; src[1] = 0xB8; *(UINT64 *)(src + 2) = (UINT64)detour;   // mov rax, detour
-    src[10] = 0xFF; src[11] = 0xE0;                                        // jmp rax
-    for (int t = 12; t < kLen; ++t)
-        src[t] = 0x90;                                                     // NOP 填充
-    DWORD dummyOld = 0;
-    VirtualProtect(src, (size_t)kLen, old, &dummyOld);
-    FlushInstructionCache(GetCurrentProcess(), src, (size_t)kLen);
+    // T5-P0-8: 暂停同进程其余线程并校验 RIP 均不在 [src, src+kLen) 后再原子写入指令补丁。
+    DWORD vpErr = 0;
+    bool ipCollision = false;
+    if (!PatchCodeAtomic(src, patchBytes, (size_t)kLen, &vpErr, &ipCollision))
+    {
+        if (outTramp)
+            InterlockedExchangePointer(outTramp, nullptr);
+        LeaveCriticalSection(lk);
+        VirtualFree(tramp, 0, MEM_RELEASE);
+        if (ipCollision)
+            HLog("InstallDetour: thread IP remained in patch range (target=%p kLen=%d); abort detour", target, kLen);
+        else
+            HLog("InstallDetour: VirtualProtect failed (target=%p err=%lu); abort detour",
+                 target, (unsigned long)vpErr);
+        return false;
+    }
+
+    // 登记原始字节（仅在原子补丁成功后占用表槽）
+    sp->target = target;
+    sp->len    = kLen;
+    sp->detour = detour;
+    sp->tramp  = tramp;
+    memcpy(sp->orig, origBytes, (size_t)kLen);
+    sp->used   = true;
 
     LeaveCriticalSection(lk);
 
@@ -664,21 +842,23 @@ static bool RestorePatch(void *target, void **outTramp, bool *outFound = nullptr
 
     int kLen = sp->len;
     void *tramp = sp->tramp;
-    DWORD old = 0;
-    if (!VirtualProtect(target, (size_t)kLen, PAGE_EXECUTE_READWRITE, &old))
+    BYTE origBytes[32];
+    memcpy(origBytes, sp->orig, (size_t)kLen);
+
+    DWORD vpErr = 0;
+    bool ipCollision = false;
+    if (!PatchCodeAtomic(target, origBytes, (size_t)kLen, &vpErr, &ipCollision))
     {
-        DWORD err = GetLastError();
-        // N-P1-5: VirtualProtect 失败时绝不能清掉 sp->used，否则记录丢失且目标仍指向 detour。
+        // N-P1-5 / T5-P0-8: 还原失败时绝不能清掉 sp->used，否则记录丢失且目标仍指向 detour。
         LeaveCriticalSection(lk);
-        HLog("RestorePatch: VirtualProtect failed (target=%p err=%lu)", target, (unsigned long)err);
+        if (ipCollision)
+            HLog("RestorePatch: thread IP remained in patch range (target=%p kLen=%d)", target, kLen);
+        else
+            HLog("RestorePatch: VirtualProtect failed (target=%p err=%lu)", target, (unsigned long)vpErr);
         return false;
     }
-    memcpy(target, sp->orig, (size_t)kLen);
-    DWORD dummyOld = 0;
-    VirtualProtect(target, (size_t)kLen, old, &dummyOld);
-    FlushInstructionCache(GetCurrentProcess(), target, (size_t)kLen);
 
-    // 仅在 VirtualProtect + memcpy 成功后释放记录
+    // 仅在原子还原成功后释放记录
     sp->used = false;
     sp->target = nullptr;
     sp->detour = nullptr;

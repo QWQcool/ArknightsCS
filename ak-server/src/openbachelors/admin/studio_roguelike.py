@@ -14,7 +14,18 @@ from uuid import uuid4
 from ..const.filepath import ROGUELIKE_TOPIC_TABLE, STAGE_TABLE
 from ..const.json_const import false, null, true
 from ..util.const_json_loader import const_json_loader
-from .snapshots import _atomic_write_json, replace_overlay_dict
+from .snapshots import _atomic_write_json, is_rlv2_active, replace_overlay_dict
+
+
+def _strict_int(val: Any, field_name: str) -> int:
+    if val is None or isinstance(val, bool):
+        raise ValueError(f"{field_name} must be an integer, got {val!r}")
+    if isinstance(val, float) and not val.is_integer():
+        raise ValueError(f"{field_name} must be an integer, got {val!r}")
+    try:
+        return int(val)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{field_name} must be an integer, got {val!r}") from exc
 
 STUDIO_PACKS_DIR = Path("save/studio/roguelike_packs")
 TECH_TREE_PATH = Path("save/studio/tech_tree.json")
@@ -278,19 +289,19 @@ def normalize_node_custom_rewards(raw: Any) -> dict[str, Any] | None:
 
     out: dict[str, Any] = {}
     if raw.get("gold") is not None:
-        gold = max(0, int(raw.get("gold") or 0))
+        gold = max(0, _strict_int(raw["gold"], "custom_rewards.gold"))
         if gold > 0:
             out["gold"] = gold
     if raw.get("hope") is not None:
-        hope = int(raw.get("hope") or 0)
+        hope = _strict_int(raw["hope"], "custom_rewards.hope")
         if hope != 0:
             out["hope"] = hope
     if raw.get("hp") is not None:
-        hp = int(raw.get("hp") or 0)
+        hp = _strict_int(raw["hp"], "custom_rewards.hp")
         if hp != 0:
             out["hp"] = hp
     if raw.get("shield") is not None:
-        shield = int(raw.get("shield") or 0)
+        shield = _strict_int(raw["shield"], "custom_rewards.shield")
         if shield != 0:
             out["shield"] = shield
 
@@ -522,7 +533,7 @@ def _normalize_node_next(raw_next: Any, valid_coords: set[tuple[int, int]], coor
         if isinstance(ref, dict):
             if "x" not in ref or "y" not in ref:
                 raise ValueError(f"Invalid next coordinate: {ref!r}")
-            coord = (int(ref["x"]), int(ref["y"]))
+            coord = (_strict_int(ref["x"], "next.x"), _strict_int(ref["y"], "next.y"))
         elif isinstance(ref, str):
             if ref not in coord_by_id:
                 raise ValueError(f"Unknown next node id reference: {ref!r}")
@@ -557,10 +568,10 @@ def _normalize_pack(pack_data: dict[str, Any], *, builtin: bool) -> dict[str, An
     if len(relics_raw) > MAX_RELICS:
         raise ValueError(f"start_bonus.relics supports at most {MAX_RELICS} items")
     start_bonus = {
-        "gold": int(bonus_raw.get("gold") or 0),
-        "hope": int(bonus_raw.get("hope") or 0),
-        "hp": int(bonus_raw.get("hp") or 0),
-        "shield": int(bonus_raw.get("shield") or 0),
+        "gold": _strict_int(bonus_raw.get("gold", 0), "start_bonus.gold") if bonus_raw.get("gold") is not None else 0,
+        "hope": _strict_int(bonus_raw.get("hope", 0), "start_bonus.hope") if bonus_raw.get("hope") is not None else 0,
+        "hp": _strict_int(bonus_raw.get("hp", 0), "start_bonus.hp") if bonus_raw.get("hp") is not None else 0,
+        "shield": _strict_int(bonus_raw.get("shield", 0), "start_bonus.shield") if bonus_raw.get("shield") is not None else 0,
         "relics": [str(r) for r in relics_raw if str(r).strip()],
     }
 
@@ -575,7 +586,8 @@ def _normalize_pack(pack_data: dict[str, Any], *, builtin: bool) -> dict[str, An
     for i, z in enumerate(zones_raw, start=1):
         if not isinstance(z, dict):
             raise ValueError("Each zone must be an object")
-        zi = int(z.get("zone_index") or i)
+        raw_zi = z.get("zone_index")
+        zi = _strict_int(raw_zi, "zone_index") if raw_zi is not None else i
         if zi < 1:
             raise ValueError(f"zone_index must be >= 1, got {zi}")
         if zi in seen_zone_indices:
@@ -594,8 +606,12 @@ def _normalize_pack(pack_data: dict[str, Any], *, builtin: bool) -> dict[str, An
         for n in nodes_raw:
             if not isinstance(n, dict):
                 raise ValueError(f"Zone {zi} node must be an object")
-            x = int(n.get("x", 0))
-            y = int(n.get("y", 0))
+            if "x" in n and n["x"] is None:
+                raise ValueError(f"Zone {zi} node x must be an integer, got None")
+            if "y" in n and n["y"] is None:
+                raise ValueError(f"Zone {zi} node y must be an integer, got None")
+            x = _strict_int(n.get("x", 0), f"zone[{zi}].node.x")
+            y = _strict_int(n.get("y", 0), f"zone[{zi}].node.y")
             if x < 0 or y < 0:
                 raise ValueError(f"Zone {zi} node coordinates must be non-negative: ({x}, {y})")
             nid = make_node_id(x, y)
@@ -1228,24 +1244,51 @@ def _apply_start_bonus(player_data: Any, start_bonus: dict[str, Any]) -> None:
 def _require_active_game(player_data: Any) -> Any:
     try:
         cur = player_data["rlv2"]["current"]
-        if cur is None:
-            raise ValueError("No active roguelike run")
-        game = _mget(cur, "game")
+        cur_plain = cur.copy() if cur is not None and hasattr(cur, "copy") else cur
     except Exception as exc:
         raise ValueError("No active roguelike run") from exc
-    game_dict = _copy_mapping(game)
-    if not game_dict:
+    if not is_rlv2_active(cur_plain):
         raise ValueError("No active roguelike run")
     return cur
+
+
+def _rebuild_theme_modules_for_zones(cur: Any, theme: str, zones: dict[str, dict[str, Any]]) -> None:
+    if theme != "rogue_6":
+        return
+    module = deepcopy(_copy_mapping(_mget(cur, "module")))
+    gz = dict(module.get("gridZone") or {})
+    gz_zones: dict[str, Any] = {}
+    for z_obj in zones.values():
+        if not isinstance(z_obj, dict):
+            continue
+        zid = str(z_obj.get("id") or f"zone_{max(1, int(z_obj.get('index', 1000)) - 999)}")
+        gz_zones[zid] = {
+            "nodes": {
+                str(nid): {"content": {}, "state": 0, "show": True}
+                for nid in (z_obj.get("nodes") or {}).keys()
+            }
+        }
+    gz["zones"] = gz_zones
+    gz.setdefault("stepRemain", 5)
+    gz["needConfirmStepZero"] = False
+    module["gridZone"] = gz
+    replace_overlay_dict(cur, "module", module)
 
 
 def apply_pack_to_player_data(
     player_data: Any,
     pack_id: str,
 ) -> tuple[dict[str, Any], int, int]:
-    """Apply a Studio pack directly to an active rlv2 run."""
+    """Apply a Studio pack directly to an active rlv2 run (validating theme compatibility)."""
     cur = _require_active_game(player_data)
     pack = get_pack(pack_id)
+    live_theme = str(_mget(cur["game"], "theme") or "").strip()
+    pack_theme = str(pack.get("theme") or "").strip()
+    if live_theme and pack_theme and live_theme != pack_theme:
+        raise ValueError(
+            f"Pack '{pack['id']}' theme ({pack_theme}) does not match active run theme ({live_theme})"
+        )
+
     new_zones = build_rlv2_zones_from_pack(pack)
     replace_overlay_dict(cur, "map", {"zones": new_zones})
 
@@ -1255,11 +1298,40 @@ def apply_pack_to_player_data(
     player["state"] = "WAIT_MOVE"
     player["pending"] = []
 
+    game = cur["game"]
+    for stale_key in (
+        "_studio_victory",
+        "_studio_archived_id",
+        "_studio_archived_outcome",
+        "_studio_story_ctx",
+        "_studio_last_battle_win",
+        "_studio_last_battle_result",
+        "_studio_active_battle",
+        "_studio_endless_pending",
+        "_studio_endless_from_zone",
+    ):
+        try:
+            if stale_key in game:
+                del game[stale_key]
+        except Exception:
+            game[stale_key] = null
+    replace_overlay_dict(cur, "record", {"brief": null})
+
+    try:
+        from . import studio_director, studio_stories
+
+        studio_director.clear_node_custom_level(player_data)
+        studio_stories.clear_transient_story_overrides(player_data)
+    except Exception:
+        pass
+
     pack_seed = str(pack.get("seed") or "").strip()
     if pack_seed:
-        cur["game"]["_studio_seed"] = pack_seed
-        cur["game"]["seed"] = pack_seed
+        game["_studio_seed"] = pack_seed
+        game["seed"] = pack_seed
+        game["_studio_seed_cleared"] = False
 
+    _rebuild_theme_modules_for_zones(cur, live_theme or pack_theme, new_zones)
     _apply_start_bonus(player_data, pack.get("start_bonus") or {})
 
     zone_count = len(new_zones)
@@ -1442,7 +1514,7 @@ def on_rlv2_create_game(player_data: Any, theme_id: str | None = None) -> None:
     if not is_studio_hooks_active():
         return
     cur = player_data["rlv2"]["current"]
-    if not cur or not _copy_mapping(_mget(cur, "game")):
+    if not is_rlv2_active(_copy_mapping(cur)):
         return
 
     enabled = _load_enabled_tech_ids()
@@ -1453,8 +1525,9 @@ def on_rlv2_create_game(player_data: Any, theme_id: str | None = None) -> None:
     resolved_theme = _safe_theme_id(player_data, theme_id)
 
     custom_seed = str(rules.get("custom_seed") or "").strip()
-    if custom_seed:
+    if custom_seed and not _mget(game, "_studio_player_seed"):
         game["_studio_seed"] = custom_seed
+        game["seed"] = custom_seed
         _ = random.Random(custom_seed)
 
     if "eco_start_gold_30" in enabled:
@@ -1503,7 +1576,7 @@ def on_rlv2_finish_event(player_data: Any) -> None:
     if not is_studio_hooks_active():
         return
     cur = player_data["rlv2"]["current"]
-    if not cur or not _copy_mapping(_mget(cur, "game")):
+    if not is_rlv2_active(_copy_mapping(cur)):
         return
 
     enabled = _load_enabled_tech_ids()
@@ -1537,7 +1610,7 @@ def on_rlv2_move_to(player_data: Any) -> None:
     if not is_studio_hooks_active():
         return
     cur = player_data["rlv2"]["current"]
-    if not cur or not _copy_mapping(_mget(cur, "game")):
+    if not is_rlv2_active(_copy_mapping(cur)):
         return
 
     enabled = _load_enabled_tech_ids()
@@ -1594,7 +1667,7 @@ def on_rlv2_battle_finish(player_data: Any, is_win: bool = True) -> None:
     if not is_studio_hooks_active():
         return
     cur = player_data["rlv2"]["current"]
-    if not cur or not _copy_mapping(_mget(cur, "game")):
+    if not is_rlv2_active(_copy_mapping(cur)):
         return
 
     enabled = _load_enabled_tech_ids()
@@ -1706,7 +1779,7 @@ def should_defer_to_studio_endless(
         return False
 
     cur = player_data["rlv2"]["current"]
-    if not cur or not _copy_mapping(_mget(cur, "game")):
+    if not is_rlv2_active(_copy_mapping(cur)):
         return False
 
     zones = _copy_mapping(_mget(_mget(cur, "map"), "zones"))
@@ -1723,7 +1796,7 @@ def on_rlv2_finish_battle_reward(player_data: Any, rlv2_manager: Any = None) -> 
     if not is_studio_hooks_active():
         return
     cur = player_data["rlv2"]["current"]
-    if not cur or not _copy_mapping(_mget(cur, "game")):
+    if not is_rlv2_active(_copy_mapping(cur)):
         return
 
     enabled = _load_enabled_tech_ids()

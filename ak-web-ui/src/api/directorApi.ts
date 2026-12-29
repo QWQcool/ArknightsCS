@@ -230,11 +230,28 @@ export interface DirectorConvertPackReq {
   pack_id?: string;
   name?: string;
   description?: string;
+  overwrite?: boolean;
 }
 
 export interface DirectorReplayReq {
   player_id?: string;
   mode: "apply_map" | "set_seed_only";
+  allow_fallback_pack?: boolean;
+}
+
+export interface DirectorReplayResp {
+  ok?: boolean;
+  mode?: string;
+  archive_id?: string;
+  seed?: string;
+  applied_to_live?: boolean;
+  pack_id?: string;
+  pack?: any;
+  zone_count?: number;
+  node_count?: number;
+  needs_map_refresh?: boolean;
+  message?: string;
+  [key: string]: unknown;
 }
 
 export interface StoryPickerItem {
@@ -254,6 +271,14 @@ export interface LevelPickerItem {
 export interface RelicCatalogOption {
   id: string;
   name: string;
+  usage: string;
+  description: string;
+}
+
+export interface TicketCatalogOption {
+  id: string;
+  name: string;
+  type: string;
   usage: string;
   description: string;
 }
@@ -397,10 +422,21 @@ export const FALLBACK_ZONE_PRESETS: DirectorZonePreset[] = [
    Normalizers
    ========================================================================== */
 
-function toDisplayZoneNum(rawVal: unknown, fallback = 1): number {
+export function toDisplayZoneNum(rawVal: unknown, fallback = 1): number {
   const n = Math.round(safeNum(rawVal, fallback));
   if (n >= 1000) return Math.max(1, n - 999);
   return Math.max(1, n);
+}
+
+export function toDisplayFloorNum(rawVal: unknown): number | null {
+  if (rawVal === null || rawVal === undefined || rawVal === "") return null;
+  const n = Number(rawVal);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  return toDisplayZoneNum(n, 1);
+}
+
+function isPlainRecord(val: unknown): val is Record<string, any> {
+  return typeof val === "object" && val !== null && !Array.isArray(val);
 }
 
 function normalizePreset(raw: any): DirectorZonePreset {
@@ -466,7 +502,18 @@ function normalizeLiveZones(rawZones: any, currentZone: number): DirectorLiveZon
 }
 
 export function normalizeDirectorLive(raw: any): DirectorLiveState {
-  const src = raw && typeof raw === "object" ? (raw.live || raw.state || raw) : {};
+  let src: Record<string, any> = {};
+  if (isPlainRecord(raw)) {
+    if ("active" in raw || "zones" in raw || "property" in raw || "resources" in raw) {
+      src = raw;
+    } else if (isPlainRecord(raw.live)) {
+      src = raw.live;
+    } else if (isPlainRecord(raw.state)) {
+      src = raw.state;
+    } else {
+      src = raw;
+    }
+  }
   const active = Boolean(src?.active);
   const theme = String(src?.theme || "rogue_5");
   const curRaw = src?.cursor || {};
@@ -634,18 +681,21 @@ function normalizeReportCard(raw: any, fallbackId: string): DirectorReportCard {
     })
     .sort((a: ReportCardOperatorDps, b: ReportCardOperatorDps) => b.total_dmg - a.total_dmg || b.heal - a.heal);
 
-  const zonesDps: ReportCardZoneDps[] = zonesDpsRaw.map((z: any, i: number) => ({
-    zone_index: Math.max(1, Math.round(safeNum(z?.zone_index ?? z?.zone, i + 1))),
-    name: String(
-      z?.stage_code && z?.stage_name
-        ? `${z.stage_code} ${z.stage_name}`
-        : z?.stage_name || z?.name || `Zone ${Math.max(1, Math.round(safeNum(z?.zone_index ?? z?.zone, i + 1)))}`,
-    ),
-    total_damage: safeNum(z?.total_damage ?? z?.damage, 0),
-    battle_count: Math.round(safeNum(z?.battle_count ?? z?.battles, 1)),
-    duration_sec: safeNum(z?.duration_sec ?? z?.duration, 0),
-    victory: typeof z?.victory === "boolean" ? z.victory : undefined,
-  }));
+  const zonesDps: ReportCardZoneDps[] = zonesDpsRaw.map((z: any, i: number) => {
+    const floorNum = toDisplayZoneNum(z?.zone_index ?? z?.zone, i + 1);
+    return {
+      zone_index: floorNum,
+      name: String(
+        z?.stage_code && z?.stage_name
+          ? `${z.stage_code} ${z.stage_name}`
+          : z?.stage_name || z?.name || `Zone ${floorNum}`,
+      ),
+      total_damage: safeNum(z?.total_damage ?? z?.damage, 0),
+      battle_count: Math.round(safeNum(z?.battle_count ?? z?.battles, 1)),
+      duration_sec: safeNum(z?.duration_sec ?? z?.duration, 0),
+      victory: typeof z?.victory === "boolean" ? z.victory : undefined,
+    };
+  });
 
   const relicsRaw = Array.isArray(card.relics) ? card.relics : [];
   const relics = relicsRaw.map((r: any) =>
@@ -880,15 +930,19 @@ export async function convertArchiveToPack(
   archiveId: string,
   req: DirectorConvertPackReq = {},
 ): Promise<{ pack_id: string; pack?: any }> {
+  const body: Record<string, unknown> = {
+    pack_id: req.pack_id?.trim() || undefined,
+    name: req.name?.trim() || undefined,
+    description: req.description?.trim() || undefined,
+  };
+  if (req.overwrite !== undefined) {
+    body.overwrite = Boolean(req.overwrite);
+  }
   const res = await api<any>(
     `/api/admin/studio/director/archives/${encodeURIComponent(archiveId)}/convert-pack`,
     {
       method: "POST",
-      body: {
-        pack_id: req.pack_id?.trim() || undefined,
-        name: req.name?.trim() || undefined,
-        description: req.description?.trim() || undefined,
-      },
+      body,
     },
   );
   const packId = String(res?.pack_id ?? res?.pack?.id ?? res?.id ?? "");
@@ -898,15 +952,19 @@ export async function convertArchiveToPack(
 export async function replayDirectorArchive(
   archiveId: string,
   req: DirectorReplayReq,
-): Promise<any> {
-  return api<any>(
+): Promise<DirectorReplayResp> {
+  const body: Record<string, unknown> = {
+    player_id: req.player_id || undefined,
+    mode: req.mode,
+  };
+  if (req.allow_fallback_pack !== undefined) {
+    body.allow_fallback_pack = Boolean(req.allow_fallback_pack);
+  }
+  return api<DirectorReplayResp>(
     `/api/admin/studio/director/archives/${encodeURIComponent(archiveId)}/replay`,
     {
       method: "POST",
-      body: {
-        player_id: req.player_id || undefined,
-        mode: req.mode,
-      },
+      body,
     },
   );
 }
@@ -964,9 +1022,33 @@ export async function searchRelicsCatalog(
         id: String(r?.id ?? r?.relic_id ?? ""),
         name: String(r?.name ?? r?.id ?? ""),
         usage: String(r?.usage ?? ""),
-        description: String(r?.description ?? ""),
+        description: String(r?.description ?? r?.desc ?? ""),
       }))
       .filter((r: RelicCatalogOption) => Boolean(r.id));
+  } catch {
+    return [];
+  }
+}
+
+export async function searchTicketsCatalog(
+  theme: string,
+  q = "",
+  limit = 100,
+): Promise<TicketCatalogOption[]> {
+  try {
+    const data = await api<any>(
+      `/api/admin/rlv2/catalog${qp({ theme: theme || "rogue_5", q: q.trim(), kind: "ticket", limit })}`,
+    );
+    const list = Array.isArray(data) ? data : data?.items || [];
+    return list
+      .map((t: any) => ({
+        id: String(t?.id ?? ""),
+        name: String(t?.name ?? t?.id ?? ""),
+        type: String(t?.type ?? ""),
+        usage: String(t?.usage ?? ""),
+        description: String(t?.description ?? t?.desc ?? ""),
+      }))
+      .filter((t: TicketCatalogOption) => Boolean(t.id));
   } catch {
     return [];
   }

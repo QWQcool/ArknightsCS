@@ -52,6 +52,7 @@ class ModOperatorReq(BaseModel):
 class ModImportReq(BaseModel):
     mods: dict[str, dict[str, Any]]
     replace: bool = False
+    allow_empty: bool = False
 
 
 class ModLoaderToggleReq(BaseModel):
@@ -110,7 +111,14 @@ async def admin_mods_reset_all():
 
 @router.post("/mods/import")
 async def admin_mods_import(req: ModImportReq):
-    return import_operator_mods(mods_payload=req.mods, replace=req.replace)
+    try:
+        return import_operator_mods(
+            mods_payload=req.mods,
+            replace=req.replace,
+            allow_empty=req.allow_empty,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
 
 @router.post("/mods/toggle-loader")
@@ -125,8 +133,11 @@ async def admin_mods_toggle_loader(req: ModLoaderToggleReq):
 
 @router.get("/replays")
 async def admin_list_replays(player_id: str | None = Query(default=None)):
-    pid, pd = await load_player_data(player_id)
-    return await list_player_replays(pid, pd)
+    try:
+        pid, pd = await load_player_data(player_id)
+        return await list_player_replays(pid, pd)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
 
 @router.get("/replays/{stage_id}")
@@ -134,8 +145,8 @@ async def admin_get_replay(
     stage_id: str,
     player_id: str | None = Query(default=None),
 ):
-    pid, pd = await load_player_data(player_id)
     try:
+        pid, pd = await load_player_data(player_id)
         return await get_player_replay(pid, pd, stage_id)
     except FileNotFoundError as e:
         raise HTTPException(status_code=404, detail=str(e))
@@ -145,8 +156,8 @@ async def admin_get_replay(
 
 @router.post("/replays/{stage_id}")
 async def admin_save_replay(stage_id: str, req: ReplaySaveReq):
-    async with locked_player_data(req.player_id) as (pid, pd):
-        try:
+    try:
+        async with locked_player_data(req.player_id) as (pid, pd):
             return await save_player_replay(
                 pid,
                 pd,
@@ -154,8 +165,8 @@ async def admin_save_replay(stage_id: str, req: ReplaySaveReq):
                 encoded=req.encoded,
                 decoded=req.decoded,
             )
-        except ValueError as e:
-            raise HTTPException(status_code=400, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
 
 @router.delete("/replays/{stage_id}")
@@ -163,13 +174,13 @@ async def admin_delete_replay(
     stage_id: str,
     player_id: str | None = Query(default=None),
 ):
-    async with locked_player_data(player_id) as (pid, pd):
-        try:
+    try:
+        async with locked_player_data(player_id) as (pid, pd):
             return await delete_player_replay(pid, pd, stage_id)
-        except FileNotFoundError as e:
-            raise HTTPException(status_code=404, detail=str(e))
-        except ValueError as e:
-            raise HTTPException(status_code=400, detail=str(e))
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
 
 # ---------------------------------------------------------------------------

@@ -1,22 +1,36 @@
 use std::collections::{HashMap, HashSet};
 use std::env;
-use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::os::windows::fs::MetadataExt;
+use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex, RwLock};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
-use windows_sys::Win32::Foundation::CloseHandle;
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Storage::FileSystem::{
+    LockFileEx, MoveFileExW, UnlockFileEx, FILE_ATTRIBUTE_REPARSE_POINT, LOCKFILE_EXCLUSIVE_LOCK,
+    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
-use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+use windows_sys::Win32::System::IO::OVERLAPPED;
+use windows_sys::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+    SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+};
+use windows_sys::Win32::System::Threading::{
+    OpenProcess, TerminateProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+};
 use windows_sys::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST,
     OPENFILENAMEW,
@@ -31,6 +45,11 @@ use crate::protocol::{
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const MAX_IMPORT_BYTES: u64 = 200 * 1024 * 1024; // 200 MiB safety limit
+const MAX_HTTP_RESPONSE_BYTES: usize = 4 * 1024 * 1024; // 4 MiB cap for local JSON HTTP responses
+const DROP_TOKEN_TTL: Duration = Duration::from_secs(600);
+const MAX_PENDING_DROPS: usize = 64;
+
+static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Copy)]
 pub struct CompanionSnapshot {
@@ -51,25 +70,372 @@ impl CompanionSnapshot {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct ActiveTask {
+    pub id: u64,
+    pub name: String,
+}
+
+struct SettingsWriteJob {
+    repo_root: PathBuf,
+    patch: Map<String, Value>,
+    on_done: Box<dyn FnOnce(Result<(Map<String, Value>, u64), String>) + Send + 'static>,
+}
+
+/// Tracks launcher-owned child processes:
+/// - Transient helpers/extractors/maintenance tasks live in a Windows Job Object with
+///   `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` so launcher exit/crash terminates them reliably.
+/// - Pre-flight launch scripts are tracked separately and removed from cancellation as soon as
+///   the game reaches confirmed readiness (or when `-KeepServer` is enabled), preserving live
+///   game sessions and intentional background servers.
+pub struct ChildProcessTracker {
+    transient_job: Mutex<Option<usize>>,
+    transient_pids: Mutex<HashSet<u32>>,
+    pending_launch_pids: Mutex<HashMap<u64, u32>>,
+}
+
+impl ChildProcessTracker {
+    fn new() -> Self {
+        let job_handle = unsafe {
+            let h = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if h.is_null() || h == INVALID_HANDLE_VALUE {
+                None
+            } else {
+                let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+                info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                let ok = SetInformationJobObject(
+                    h,
+                    JobObjectExtendedLimitInformation,
+                    &info as *const _ as *const _,
+                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                );
+                if ok == 0 {
+                    CloseHandle(h);
+                    None
+                } else {
+                    Some(h as usize)
+                }
+            }
+        };
+        Self {
+            transient_job: Mutex::new(job_handle),
+            transient_pids: Mutex::new(HashSet::new()),
+            pending_launch_pids: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn register_transient(&self, child: &Child) {
+        let pid = child.id();
+        if let Ok(mut pids) = self.transient_pids.lock() {
+            pids.insert(pid);
+        }
+        if let Ok(guard) = self.transient_job.lock() {
+            if let Some(raw_job) = *guard {
+                unsafe {
+                    let _ = AssignProcessToJobObject(
+                        raw_job as HANDLE,
+                        child.as_raw_handle() as HANDLE,
+                    );
+                }
+            }
+        }
+    }
+
+    fn unregister_transient(&self, pid: u32) {
+        if let Ok(mut pids) = self.transient_pids.lock() {
+            pids.remove(&pid);
+        }
+    }
+
+    fn register_pending_launch(&self, task_id: u64, pid: u32) {
+        if let Ok(mut map) = self.pending_launch_pids.lock() {
+            map.insert(task_id, pid);
+        }
+    }
+
+    fn mark_launch_retained(&self, task_id: u64) {
+        if let Ok(mut map) = self.pending_launch_pids.lock() {
+            map.remove(&task_id);
+        }
+    }
+
+    pub fn shutdown(&self) {
+        if let Ok(mut guard) = self.transient_job.lock() {
+            if let Some(raw_job) = guard.take() {
+                unsafe {
+                    let h = raw_job as HANDLE;
+                    let _ = TerminateJobObject(h, 1);
+                    let _ = CloseHandle(h);
+                }
+            }
+        }
+        let leftover_transient: Vec<u32> = self
+            .transient_pids
+            .lock()
+            .map(|mut s| s.drain().collect())
+            .unwrap_or_default();
+        for pid in leftover_transient {
+            terminate_pid_best_effort(pid);
+        }
+        let leftover_launches: Vec<u32> = self
+            .pending_launch_pids
+            .lock()
+            .map(|mut m| m.drain().map(|(_, pid)| pid).collect())
+            .unwrap_or_default();
+        for pid in leftover_launches {
+            let _ = Command::new("taskkill")
+                .args(["/PID", &pid.to_string(), "/T", "/F"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+            terminate_pid_best_effort(pid);
+        }
+    }
+}
+
+impl Drop for ChildProcessTracker {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.transient_job.lock() {
+            if let Some(raw_job) = guard.take() {
+                unsafe {
+                    let _ = CloseHandle(raw_job as HANDLE);
+                }
+            }
+        }
+    }
+}
+
+fn terminate_pid_best_effort(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    unsafe {
+        let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
+        if !h.is_null() && h != INVALID_HANDLE_VALUE {
+            let _ = TerminateProcess(h, 1);
+            let _ = CloseHandle(h);
+        }
+    }
+}
+
+struct FileLockGuard {
+    file: File,
+}
+
+impl FileLockGuard {
+    fn acquire(lock_path: &Path) -> Result<Self, String> {
+        if let Some(parent) = lock_path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("无法创建锁目录 {}: {e}", parent.display()))?;
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .open(lock_path)
+            .map_err(|e| format!("无法打开锁文件 {}: {e}", lock_path.display()))?;
+        let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+        let ok = unsafe {
+            LockFileEx(
+                file.as_raw_handle() as HANDLE,
+                LOCKFILE_EXCLUSIVE_LOCK,
+                0,
+                1,
+                0,
+                &mut overlapped,
+            )
+        };
+        if ok == 0 {
+            return Err(format!(
+                "无法获取跨进程文件锁 {}: {}",
+                lock_path.display(),
+                io::Error::last_os_error()
+            ));
+        }
+        Ok(Self { file })
+    }
+}
+
+impl Drop for FileLockGuard {
+    fn drop(&mut self) {
+        let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+        unsafe {
+            let _ = UnlockFileEx(
+                self.file.as_raw_handle() as HANDLE,
+                0,
+                1,
+                0,
+                &mut overlapped,
+            );
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct LauncherContext {
     pub repo_root: PathBuf,
     pub cli_bridge_url: Option<String>,
-    pub active_task: Arc<Mutex<Option<String>>>,
+    pub active_task: Arc<Mutex<Option<ActiveTask>>>,
+    pub next_task_id: Arc<AtomicU64>,
     pub settings_lock: Arc<Mutex<()>>,
+    pub settings_rev: Arc<AtomicU64>,
+    settings_tx: mpsc::Sender<SettingsWriteJob>,
     pub asset_cache_rw: Arc<RwLock<()>>,
     pub asset_key_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
+    pub child_tracker: Arc<ChildProcessTracker>,
+    pub runtime_ports: Arc<Mutex<Option<(u16, u16)>>>,
+    pending_drops: Arc<Mutex<HashMap<String, (Vec<PathBuf>, Instant)>>>,
+    next_drop_id: Arc<AtomicU64>,
 }
 
 impl LauncherContext {
     pub fn new(repo_root: PathBuf, cli_bridge_url: Option<String>) -> Self {
+        let sanitized_cli_bridge = cli_bridge_url
+            .as_deref()
+            .and_then(normalize_loopback_origin);
+        let settings_lock = Arc::new(Mutex::new(()));
+        let settings_rev = Arc::new(AtomicU64::new(0));
+        let (settings_tx, settings_rx) = mpsc::channel::<SettingsWriteJob>();
+
+        let worker_lock = Arc::clone(&settings_lock);
+        let worker_rev = Arc::clone(&settings_rev);
+        let _ = thread::Builder::new()
+            .name("ak-settings-writer".to_string())
+            .spawn(move || {
+                while let Ok(job) = settings_rx.recv() {
+                    let res = save_settings_patch_locked(
+                        &job.repo_root,
+                        &worker_lock,
+                        &worker_rev,
+                        &job.patch,
+                    );
+                    (job.on_done)(res);
+                }
+            });
+
         Self {
             repo_root,
-            cli_bridge_url,
+            cli_bridge_url: sanitized_cli_bridge,
             active_task: Arc::new(Mutex::new(None)),
-            settings_lock: Arc::new(Mutex::new(())),
+            next_task_id: Arc::new(AtomicU64::new(1)),
+            settings_lock,
+            settings_rev,
+            settings_tx,
             asset_cache_rw: Arc::new(RwLock::new(())),
             asset_key_locks: Arc::new(Mutex::new(HashMap::new())),
+            child_tracker: Arc::new(ChildProcessTracker::new()),
+            runtime_ports: Arc::new(Mutex::new(None)),
+            pending_drops: Arc::new(Mutex::new(HashMap::new())),
+            next_drop_id: Arc::new(AtomicU64::new(1)),
+        }
+    }
+
+    pub fn shutdown_children(&self) {
+        self.child_tracker.shutdown();
+    }
+
+    pub fn set_runtime_ports(&self, server_port: u16, admin_port: u16) {
+        if server_port == 0 {
+            return;
+        }
+        if let Ok(mut guard) = self.runtime_ports.lock() {
+            *guard = Some((server_port, admin_port));
+        }
+    }
+
+    pub fn mint_drop_token(&self, raw_paths: &[PathBuf]) -> Option<(String, Vec<PathBuf>)> {
+        let mut canonical_paths = Vec::new();
+        for p in raw_paths {
+            if let Ok(canon) = validate_dropped_media_source(p) {
+                canonical_paths.push(canon);
+            }
+        }
+        if canonical_paths.is_empty() {
+            return None;
+        }
+
+        let seq = self.next_drop_id.fetch_add(1, Ordering::Relaxed);
+        let now_nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        let pid = std::process::id() as u64;
+        let addr_entropy = (&canonical_paths as *const Vec<PathBuf> as usize) as u64;
+        let mixed = now_nanos
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ pid.wrapping_mul(0xBF58_476D_1CE4_E5B9)
+            ^ seq.wrapping_mul(0x94D0_49BB_1331_11EB)
+            ^ addr_entropy.rotate_left(17);
+        let token = format!("drop_{seq}_{mixed:016x}");
+
+        let now = Instant::now();
+        if let Ok(mut map) = self.pending_drops.lock() {
+            map.retain(|_, (_, ts)| now.duration_since(*ts) <= DROP_TOKEN_TTL);
+            while map.len() >= MAX_PENDING_DROPS {
+                if let Some(oldest_key) = map
+                    .iter()
+                    .min_by_key(|(_, (_, ts))| *ts)
+                    .map(|(k, _)| k.clone())
+                {
+                    map.remove(&oldest_key);
+                } else {
+                    break;
+                }
+            }
+            map.insert(token.clone(), (canonical_paths.clone(), now));
+        }
+
+        Some((token, canonical_paths))
+    }
+
+    pub fn consume_drop_token(
+        &self,
+        drop_token: Option<&str>,
+        requested_path: &str,
+    ) -> Result<PathBuf, String> {
+        let now = Instant::now();
+        let mut map = self
+            .pending_drops
+            .lock()
+            .map_err(|_| "拖放状态锁异常".to_string())?;
+        map.retain(|_, (_, ts)| now.duration_since(*ts) <= DROP_TOKEN_TTL);
+
+        let token_trimmed = drop_token.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(tok) = token_trimmed {
+            let Some((paths, _)) = map.remove(tok) else {
+                return Err("拖放令牌无效或已过期，请重新拖入文件".to_string());
+            };
+            if requested_path.trim().is_empty() {
+                return paths
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| "拖放令牌不包含有效文件".to_string());
+            }
+            let req_canon = validate_dropped_media_source(Path::new(requested_path))?;
+            if paths.iter().any(|p| paths_equal_ci(p, &req_canon)) {
+                return Ok(req_canon);
+            }
+            return Err("请求的路径与原生拖放文件不匹配".to_string());
+        }
+
+        // Backward-compatible fallback: still requires matching a real pending native drop
+        // and consumes it one-time so arbitrary IPC paths can never be imported.
+        if requested_path.trim().is_empty() {
+            return Err("缺少拖放文件路径或令牌".to_string());
+        }
+        let req_canon = validate_dropped_media_source(Path::new(requested_path))?;
+        let matched_key = map
+            .iter()
+            .find(|(_, (paths, _))| paths.iter().any(|p| paths_equal_ci(p, &req_canon)))
+            .map(|(k, _)| k.clone());
+        match matched_key {
+            Some(k) => {
+                map.remove(&k);
+                Ok(req_canon)
+            }
+            None => Err("未验证的拖放来源（请重新拖入素材文件）".to_string()),
         }
     }
 
@@ -115,9 +481,214 @@ pub fn is_pid_alive(pid: u32) -> bool {
     }
 }
 
+pub fn is_reparse_point(path: &Path) -> bool {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            meta.file_type().is_symlink()
+                || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        }
+        Err(_) => false,
+    }
+}
+
+fn strip_verbatim_prefix(path: &Path) -> Option<PathBuf> {
+    let s = path.to_string_lossy();
+    if s.starts_with(r"\\?\UNC\") || s.starts_with(r"\\?\unc\") {
+        return None;
+    }
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        Some(PathBuf::from(rest))
+    } else {
+        Some(path.to_path_buf())
+    }
+}
+
+fn paths_equal_ci(a: &Path, b: &Path) -> bool {
+    a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
+}
+
+fn has_unc_or_device_prefix(raw: &str) -> bool {
+    raw.starts_with(r"\\") || raw.starts_with("//")
+}
+
+/// Validates that `raw` refers to a canonical, local, non-reparse-point `Arknights.exe`.
+pub fn validate_arknights_exe_path(raw: &str) -> Result<PathBuf, String> {
+    let cleaned = raw.trim().trim_matches('"').trim();
+    if cleaned.is_empty() || cleaned.contains('\0') {
+        return Err("Arknights.exe 路径为空或包含非法字符".to_string());
+    }
+    if has_unc_or_device_prefix(cleaned) {
+        return Err("禁止使用网络共享或设备路径作为 Arknights.exe".to_string());
+    }
+    let p = Path::new(cleaned);
+    let sym_meta = fs::symlink_metadata(p)
+        .map_err(|_| format!("未找到游戏程序: {cleaned}"))?;
+    if sym_meta.file_type().is_symlink()
+        || (sym_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    {
+        return Err("禁止选择符号链接或重解析点作为 Arknights.exe".to_string());
+    }
+    if !sym_meta.file_type().is_file() {
+        return Err("所选路径不是有效文件".to_string());
+    }
+    let canon = fs::canonicalize(p)
+        .map_err(|e| format!("无法规范化游戏路径: {e}"))?;
+    let local = strip_verbatim_prefix(&canon)
+        .ok_or_else(|| "禁止使用 UNC 网络路径作为 Arknights.exe".to_string())?;
+    let fname = local
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    if !fname.eq_ignore_ascii_case("Arknights.exe") {
+        return Err(format!("所选程序必须是 Arknights.exe（当前为 {fname}）"));
+    }
+    if is_reparse_point(&local) {
+        return Err("规范化后的 Arknights.exe 路径为重解析点".to_string());
+    }
+    Ok(local)
+}
+
+fn validate_dropped_media_source(src_path: &Path) -> Result<PathBuf, String> {
+    let raw = src_path.to_string_lossy();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err("拖放文件路径无效".to_string());
+    }
+    if has_unc_or_device_prefix(trimmed) {
+        return Err("禁止导入网络共享路径".to_string());
+    }
+    let sym_meta = fs::symlink_metadata(src_path)
+        .map_err(|_| format!("文件不存在: {}", src_path.display()))?;
+    if sym_meta.file_type().is_symlink()
+        || (sym_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    {
+        return Err("禁止导入符号链接或重解析点文件".to_string());
+    }
+    if !sym_meta.file_type().is_file() {
+        return Err("拖放目标不是常规文件".to_string());
+    }
+    let ext = src_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if media_kind_for_ext(&ext).is_none() {
+        return Err(format!(
+            "不支持的媒体格式 .{ext}（仅支持 PNG/JPG/WebP/GIF/MP4/WebM）"
+        ));
+    }
+    let canon = fs::canonicalize(src_path)
+        .map_err(|e| format!("无法规范化拖放路径: {e}"))?;
+    let local = strip_verbatim_prefix(&canon)
+        .ok_or_else(|| "禁止导入 UNC 网络文件".to_string())?;
+    if is_reparse_point(&local) {
+        return Err("禁止导入重解析点文件".to_string());
+    }
+    Ok(local)
+}
+
+/// Parse an HTTP loopback URI (`http://127.0.0.1:<port>...` or `http://localhost:<port>...`)
+/// into `(lowercase_host, port)`. Rejects userinfo, non-HTTP schemes, and non-loopback hosts.
+pub fn extract_loopback_origin_from_uri(raw: &str) -> Option<(String, u16)> {
+    let trimmed = raw.trim();
+    if trimmed.len() < 8
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace() || b == b'\\')
+    {
+        return None;
+    }
+    let scheme = trimmed.get(..7)?;
+    if !scheme.eq_ignore_ascii_case("http://") {
+        return None;
+    }
+    let rest = &trimmed[7..];
+    let auth_end = rest
+        .find(|c| matches!(c, '/' | '?' | '#'))
+        .unwrap_or(rest.len());
+    let authority = &rest[..auth_end];
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let (host, port_str) = authority.rsplit_once(':')?;
+    let host_lower = host.to_ascii_lowercase();
+    if host_lower != "127.0.0.1" && host_lower != "localhost" {
+        return None;
+    }
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let port: u16 = port_str.parse().ok()?;
+    if port == 0 {
+        return None;
+    }
+    Some((host_lower, port))
+}
+
+/// Strict base-origin normalizer for `--url` and `bridge_state.json`:
+/// accepts only `http://127.0.0.1:<port>` or `http://localhost:<port>` (with optional trailing `/`).
+pub fn normalize_loopback_origin(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let (host, port) = extract_loopback_origin_from_uri(trimmed)?;
+    let expected_len = "http://".len() + host.len() + 1 + port.to_string().len();
+    if trimmed.len() != expected_len {
+        return None;
+    }
+    Some(format!("http://{host}:{port}"))
+}
+
+/// Returns true iff `uri` belongs strictly to the trusted launcher custom protocol origin
+/// (`http://aklauncher.localhost/...`).
+pub fn is_trusted_launcher_uri(uri: &str) -> bool {
+    let trimmed = uri.trim();
+    if trimmed.len() < 7
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace() || b == b'\\')
+    {
+        return false;
+    }
+    let Some(scheme) = trimmed.get(..7) else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("http://") {
+        return false;
+    }
+    let rest = &trimmed[7..];
+    let auth_end = rest
+        .find(|c| matches!(c, '/' | '?' | '#'))
+        .unwrap_or(rest.len());
+    let authority = &rest[..auth_end];
+    if authority.contains('@') || authority.contains(':') {
+        return false;
+    }
+    authority.eq_ignore_ascii_case("aklauncher.localhost")
+}
+
+/// Returns true iff `uri` belongs strictly to the active loopback companion bridge origin.
+pub fn is_trusted_companion_uri(uri: &str, active_base_url: &str) -> bool {
+    let Some((uri_host, uri_port)) = extract_loopback_origin_from_uri(uri) else {
+        return false;
+    };
+    let Some((base_host, base_port)) = extract_loopback_origin_from_uri(active_base_url) else {
+        return false;
+    };
+    uri_host == base_host && uri_port == base_port
+}
+
+/// Returns true iff `url` is a loopback HTTP URL targeting one of the active local Server/Admin ports.
+pub fn is_allowed_companion_external_url(url: &str, server_port: u16, admin_port: u16) -> bool {
+    let Some((_, port)) = extract_loopback_origin_from_uri(url) else {
+        return false;
+    };
+    (server_port != 0 && port == server_port) || (admin_port != 0 && port == admin_port)
+}
+
 pub fn discover_bridge_url(cli_override: &Option<String>) -> String {
     if let Some(u) = cli_override {
-        return u.trim_end_matches('/').to_string();
+        if let Some(clean) = normalize_loopback_origin(u) {
+            return clean;
+        }
     }
     let state_path = local_app_data_dir().join("bridge_state.json");
     if let Ok(raw) = fs::read_to_string(&state_path) {
@@ -125,14 +696,36 @@ pub fn discover_bridge_url(cli_override: &Option<String>) -> String {
             let pid = v.get("pid").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
             if is_pid_alive(pid) {
                 if let Some(url) = v.get("url").and_then(|x| x.as_str()) {
-                    if !url.is_empty() {
-                        return url.trim_end_matches('/').to_string();
+                    if let Some(clean) = normalize_loopback_origin(url) {
+                        return clean;
                     }
                 }
             }
         }
     }
     "http://127.0.0.1:18445".to_string()
+}
+
+/// Probe the loopback companion bridge `/api/live/status` endpoint to verify that an authentic
+/// ArknightsCS local bridge (not an unrelated service) is listening and ready.
+pub fn probe_bridge_ready(base_url: &str) -> bool {
+    let Some((_, port)) = extract_loopback_origin_from_uri(base_url) else {
+        return false;
+    };
+    match http_localhost_json_checked("GET", port, "/api/live/status", None, 150) {
+        Ok((200, val)) => {
+            val.get("ok").and_then(|v| v.as_bool()) == Some(true)
+                && val.get("schema").and_then(|v| v.as_u64()) == Some(1)
+                && val.get("port").and_then(|v| v.as_u64()) == Some(port as u64)
+        }
+        _ => false,
+    }
+}
+
+pub fn discover_bridge_status(cli_override: &Option<String>) -> (String, bool) {
+    let url = discover_bridge_url(cli_override);
+    let ready = probe_bridge_ready(&url);
+    (url, ready)
 }
 
 pub fn find_arknights_pids() -> Vec<u32> {
@@ -286,13 +879,83 @@ pub fn load_settings_map(ctx: &LauncherContext) -> Map<String, Value> {
     merge_settings_with_defaults(existing)
 }
 
-pub fn save_settings_patch(
-    ctx: &LauncherContext,
+fn atomic_write_file_windows(dest: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = dest
+        .parent()
+        .ok_or_else(|| format!("无效的目标路径: {}", dest.display()))?;
+    fs::create_dir_all(parent).map_err(|e| format!("无法创建目录 {}: {e}", parent.display()))?;
+    let stem = dest
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("config.json");
+    let pid = std::process::id();
+
+    let mut chosen_tmp: Option<(PathBuf, File)> = None;
+    for attempt in 0..16u32 {
+        let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let cand = parent.join(format!(".{stem}.{pid}.{seq}.{nanos}.{attempt}.tmp"));
+        match OpenOptions::new().write(true).create_new(true).open(&cand) {
+            Ok(f) => {
+                chosen_tmp = Some((cand, f));
+                break;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("无法创建临时文件: {e}")),
+        }
+    }
+    let (tmp_path, mut tmp_file) =
+        chosen_tmp.ok_or_else(|| "无法分配唯一临时配置文件名".to_string())?;
+
+    let write_res = (|| -> io::Result<()> {
+        tmp_file.write_all(bytes)?;
+        tmp_file.sync_all()?;
+        Ok(())
+    })();
+    drop(tmp_file);
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("写入临时配置失败: {e}"));
+    }
+
+    let src_w = to_wide_null(&tmp_path.to_string_lossy());
+    let dst_w = to_wide_null(&dest.to_string_lossy());
+    let mut last_err = io::Error::other("MoveFileExW failed");
+    for attempt in 0..6u32 {
+        let ok = unsafe {
+            MoveFileExW(
+                src_w.as_ptr(),
+                dst_w.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok != 0 {
+            return Ok(());
+        }
+        last_err = io::Error::last_os_error();
+        if attempt < 5 {
+            thread::sleep(Duration::from_millis(15 * (attempt as u64 + 1)));
+        }
+    }
+    let _ = fs::remove_file(&tmp_path);
+    Err(format!("原子替换配置文件失败: {last_err}"))
+}
+
+fn save_settings_patch_at_path(
+    repo_root: &Path,
+    path: &Path,
+    lock_path: &Path,
+    settings_lock: &Mutex<()>,
+    settings_rev: &AtomicU64,
     patch: &Map<String, Value>,
-) -> Result<Map<String, Value>, String> {
-    let _guard = ctx.settings_lock.lock().ok();
-    let path = config_file_path();
-    let existing = fs::read_to_string(&path)
+) -> Result<(Map<String, Value>, u64), String> {
+    let _guard = settings_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let _file_lock = FileLockGuard::acquire(lock_path)?;
+
+    let existing = fs::read_to_string(path)
         .ok()
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
         .and_then(|v| match v {
@@ -305,30 +968,90 @@ pub fn save_settings_patch(
         .get("exe_path")
         .and_then(|v| v.as_str())
         .unwrap_or("")
+        .trim()
         .to_string();
 
-    let merged = apply_settings_patch(base, patch);
+    let mut sanitized_patch = patch.clone();
+    if let Some(new_exe_val) = sanitized_patch.get("exe_path").and_then(|v| v.as_str()) {
+        let trimmed = new_exe_val.trim().trim_matches('"').trim();
+        if trimmed.is_empty() {
+            sanitized_patch.insert("exe_path".into(), json!(""));
+        } else if !trimmed.eq_ignore_ascii_case(&prev_exe) {
+            let valid = validate_arknights_exe_path(trimmed)?;
+            sanitized_patch.insert("exe_path".into(), json!(valid.to_string_lossy().to_string()));
+        }
+    }
+
+    let merged = apply_settings_patch(base, &sanitized_patch);
 
     let serialized = serde_json::to_string_pretty(&Value::Object(merged.clone()))
         .map_err(|e| format!("Failed to serialize settings: {e}"))?;
 
-    let tmp_path = path.with_extension("json.tmp");
-    fs::write(&tmp_path, serialized.as_bytes())
-        .map_err(|e| format!("Failed to write temp settings: {e}"))?;
-    if fs::rename(&tmp_path, &path).is_err() {
-        fs::write(&path, serialized.as_bytes())
-            .map_err(|e| format!("Failed to save settings: {e}"))?;
-        let _ = fs::remove_file(&tmp_path);
-    }
+    atomic_write_file_windows(path, serialized.as_bytes())?;
+    let rev = settings_rev.fetch_add(1, Ordering::SeqCst) + 1;
 
     if let Some(new_exe) = merged.get("exe_path").and_then(|v| v.as_str()) {
         let trimmed = new_exe.trim();
-        if !trimmed.is_empty() && trimmed != prev_exe {
-            let _ = write_saved_exe_file(&ctx.repo_root, trimmed);
+        if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case(&prev_exe) {
+            let _ = write_saved_exe_file(repo_root, trimmed);
         }
     }
 
-    Ok(merged)
+    Ok((merged, rev))
+}
+
+fn save_settings_patch_locked(
+    repo_root: &Path,
+    settings_lock: &Mutex<()>,
+    settings_rev: &AtomicU64,
+    patch: &Map<String, Value>,
+) -> Result<(Map<String, Value>, u64), String> {
+    let path = config_file_path();
+    let lock_path = local_app_data_dir().join("launcher_config.lock");
+    save_settings_patch_at_path(
+        repo_root,
+        &path,
+        &lock_path,
+        settings_lock,
+        settings_rev,
+        patch,
+    )
+}
+
+pub fn enqueue_settings_save<F>(ctx: &LauncherContext, patch: Map<String, Value>, on_done: F)
+where
+    F: FnOnce(Result<(Map<String, Value>, u64), String>) + Send + 'static,
+{
+    let job = SettingsWriteJob {
+        repo_root: ctx.repo_root.clone(),
+        patch,
+        on_done: Box::new(on_done),
+    };
+    if let Err(err) = ctx.settings_tx.send(job) {
+        let fallback_job = err.0;
+        let res = save_settings_patch_locked(
+            &fallback_job.repo_root,
+            &ctx.settings_lock,
+            &ctx.settings_rev,
+            &fallback_job.patch,
+        );
+        (fallback_job.on_done)(res);
+    }
+}
+
+pub fn save_settings_patch(
+    ctx: &LauncherContext,
+    patch: &Map<String, Value>,
+) -> Result<Map<String, Value>, String> {
+    let (tx, rx) = mpsc::sync_channel(1);
+    enqueue_settings_save(ctx, patch.clone(), move |res| {
+        let _ = tx.send(res);
+    });
+    match rx.recv() {
+        Ok(Ok((saved, _))) => Ok(saved),
+        Ok(Err(e)) => Err(e),
+        Err(_) => Err("设置写入队列已关闭".to_string()),
+    }
 }
 
 fn write_saved_exe_file(repo_root: &Path, exe_path: &str) -> Result<(), String> {
@@ -369,8 +1092,10 @@ fn discover_exe_path(repo_root: &Path, settings: &Map<String, Value>) -> (String
         .map(|s| s.trim().trim_matches('"').to_string())
         .unwrap_or_default();
 
-    if !saved_in_cfg.is_empty() && Path::new(&saved_in_cfg).is_file() {
-        return (saved_in_cfg, true);
+    if !saved_in_cfg.is_empty() {
+        if let Ok(valid) = validate_arknights_exe_path(&saved_in_cfg) {
+            return (valid.to_string_lossy().to_string(), true);
+        }
     }
 
     for txt in [
@@ -378,8 +1103,8 @@ fn discover_exe_path(repo_root: &Path, settings: &Map<String, Value>) -> (String
         repo_root.join("client").join("ak_exe_filepath.txt"),
     ] {
         if let Some(p) = read_trimmed_file(&txt) {
-            if Path::new(&p).is_file() {
-                return (p, true);
+            if let Ok(valid) = validate_arknights_exe_path(&p) {
+                return (valid.to_string_lossy().to_string(), true);
             }
         }
     }
@@ -391,8 +1116,8 @@ fn discover_exe_path(repo_root: &Path, settings: &Map<String, Value>) -> (String
         r"C:\Program Files\Arknights bilibili\games\Arknights\Arknights.exe",
     ];
     for cand in common_explicit {
-        if Path::new(cand).is_file() {
-            return (cand.to_string(), true);
+        if let Ok(valid) = validate_arknights_exe_path(cand) {
+            return (valid.to_string_lossy().to_string(), true);
         }
     }
 
@@ -409,8 +1134,8 @@ fn discover_exe_path(repo_root: &Path, settings: &Map<String, Value>) -> (String
     for drive in ['C', 'D', 'E', 'F', 'G'] {
         for rel in rel_paths {
             let cand = format!("{drive}:\\{rel}");
-            if Path::new(&cand).is_file() {
-                return (cand, true);
+            if let Ok(valid) = validate_arknights_exe_path(&cand) {
+                return (valid.to_string_lossy().to_string(), true);
             }
         }
     }
@@ -439,18 +1164,95 @@ pub fn read_configured_ports(repo_root: &Path) -> (u16, u16) {
     (game_port, admin_port)
 }
 
-fn parse_port_from_url(url: &str, default_port: u16) -> u16 {
-    let trimmed = url
-        .trim()
-        .trim_start_matches("http://")
-        .trim_start_matches("https://");
-    let host_port = trimmed.split('/').next().unwrap_or("");
-    if let Some((_, p_str)) = host_port.rsplit_once(':') {
-        if let Ok(p) = p_str.parse::<u16>() {
-            return p;
+pub fn parse_runtime_ports_line(line: &str) -> Option<(u16, u16)> {
+    let rest = line.trim().strip_prefix("[AK_RUNTIME_PORTS]")?.trim();
+    let mut server_port: Option<u16> = None;
+    let mut admin_port: Option<u16> = None;
+    for tok in rest.split_whitespace() {
+        if let Some(v) = tok.strip_prefix("server=") {
+            let p: u16 = v.parse().ok()?;
+            if p == 0 {
+                return None;
+            }
+            server_port = Some(p);
+        } else if let Some(v) = tok.strip_prefix("admin=") {
+            admin_port = Some(v.parse().ok()?);
         }
     }
-    default_port
+    Some((server_port?, admin_port.unwrap_or(0)))
+}
+
+fn read_runtime_ports_from_path(path: &Path) -> Option<(u16, u16)> {
+    if is_reparse_point(path) {
+        return None;
+    }
+    let raw = fs::read_to_string(path).ok()?;
+    let v: Value = serde_json::from_str(&raw).ok()?;
+    if v.get("schema").and_then(|x| x.as_u64()) != Some(1) {
+        return None;
+    }
+    let server_port = v
+        .get("server_port")
+        .and_then(|x| x.as_u64())
+        .filter(|p| (1..=65535).contains(p))? as u16;
+    let admin_port = v
+        .get("admin_port")
+        .and_then(|x| x.as_u64())
+        .filter(|p| *p <= 65535)
+        .unwrap_or(0) as u16;
+
+    // Ignore stale runtime_ports.json when recorded owner PIDs are all dead and neither port is live.
+    let pids = [
+        v.get("server_pid").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
+        v.get("admin_pid").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
+        v.get("launcher_pid").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
+    ];
+    let any_pid_recorded = pids.iter().any(|&p| p != 0);
+    let any_pid_alive = pids.iter().any(|&p| p != 0 && is_pid_alive(p));
+    if any_pid_recorded && !any_pid_alive {
+        let server_live = probe_tcp_local(server_port);
+        let admin_live = admin_port != 0 && probe_admin_ready(admin_port);
+        if !server_live && !admin_live {
+            return None;
+        }
+    }
+    Some((server_port, admin_port))
+}
+
+pub fn probe_admin_ready(port: u16) -> bool {
+    if port == 0 {
+        return false;
+    }
+    match http_localhost_json_checked("GET", port, "/api/admin/status", None, 180) {
+        Ok((200, val)) => {
+            val.get("ok").and_then(|v| v.as_bool()) == Some(true)
+                && val.get("admin_port").and_then(|v| v.as_u64()).is_some()
+        }
+        _ => false,
+    }
+}
+
+/// Resolves the live `(server_port, admin_port)` preferring dynamically negotiated runtime ports
+/// from `[AK_RUNTIME_PORTS]` / `%LOCALAPPDATA%\ArknightsCS\runtime_ports.json`, falling back
+/// to `ak-server/conf/config.json`.
+pub fn resolve_active_ports(ctx: &LauncherContext) -> (u16, u16) {
+    let (cfg_game, cfg_admin) = read_configured_ports(&ctx.repo_root);
+    let runtime_file = local_app_data_dir().join("runtime_ports.json");
+    let candidates = [
+        ctx.runtime_ports.lock().ok().and_then(|g| *g),
+        read_runtime_ports_from_path(&runtime_file),
+    ];
+
+    for cand in candidates.into_iter().flatten() {
+        let (sp, ap) = cand;
+        let effective_admin = if ap != 0 { ap } else { cfg_admin };
+        let admin_live = ap != 0 && probe_admin_ready(ap);
+        let server_live = probe_tcp_local(sp);
+        if admin_live || server_live {
+            return (sp, effective_admin);
+        }
+    }
+    (cfg_game, cfg_admin)
 }
 
 fn probe_tcp_local(port: u16) -> bool {
@@ -611,27 +1413,25 @@ pub fn build_state_payload(
         false
     };
 
-    let (game_port, admin_port) = read_configured_ports(&ctx.repo_root);
-    let bridge_url = discover_bridge_url(&ctx.cli_bridge_url);
-    let bridge_port = parse_port_from_url(&bridge_url, 18445);
+    let (game_port, admin_port) = resolve_active_ports(ctx);
+    let (bridge_url, bridge_running) = discover_bridge_status(&ctx.cli_bridge_url);
 
-    let server_running = probe_tcp_local(game_port) || (game_port != 8443 && probe_tcp_local(8443));
-    let admin_running = probe_tcp_local(admin_port) || (admin_port != 8444 && probe_tcp_local(8444));
-    let bridge_running =
-        probe_tcp_local(bridge_port) || (bridge_port != 18445 && probe_tcp_local(18445));
+    let server_running = probe_tcp_local(game_port);
+    let admin_running = probe_admin_ready(admin_port);
     let game_running = !find_arknights_pids().is_empty();
 
     let active_task = ctx
         .active_task
         .lock()
         .ok()
-        .and_then(|g| g.clone());
+        .and_then(|g| g.as_ref().map(|t| t.name.clone()));
 
     let custom_media = scan_custom_media(&ctx.repo_root);
     let illust_gallery = scan_illust_gallery(&ctx.repo_root);
     let ak_cache_bytes = dir_size_bytes(&asset_cache_dir());
     let ak_client_assets_ready = detect_client_assets_ready(&exe_path, exe_exists);
     let ak_bundled_assets_ready = detect_bundled_assets_ready(&ctx.repo_root);
+    let settings_rev = ctx.settings_rev.load(Ordering::SeqCst);
 
     json!({
         "repo_root": ctx.repo_root.to_string_lossy(),
@@ -643,12 +1443,16 @@ pub fn build_state_payload(
         "dll_patched_in_game": dll_patched_in_game,
         "server_running": server_running,
         "admin_running": admin_running,
+        "server_port": game_port,
+        "admin_port": admin_port,
+        "bridge_url": bridge_url,
         "bridge_running": bridge_running,
         "game_running": game_running,
         "active_task": active_task,
         "ak_cache_bytes": ak_cache_bytes,
         "ak_client_assets_ready": ak_client_assets_ready,
         "ak_bundled_assets_ready": ak_bundled_assets_ready,
+        "settings_rev": settings_rev,
         "settings": Value::Object(settings),
         "custom_media": custom_media,
         "illust_gallery": illust_gallery,
@@ -747,10 +1551,15 @@ pub fn import_media_file(
     src_path: &Path,
     requested_target: &str,
 ) -> Result<(String, String, &'static str, String), String> {
-    if !src_path.is_file() {
-        return Err(format!("文件不存在: {}", src_path.display()));
+    let validated_src = validate_dropped_media_source(src_path)?;
+    let meta = fs::symlink_metadata(&validated_src)
+        .map_err(|e| format!("无法读取文件信息: {e}"))?;
+    if meta.file_type().is_symlink()
+        || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        || !meta.file_type().is_file()
+    {
+        return Err("禁止导入符号链接或重解析点文件".to_string());
     }
-    let meta = fs::metadata(src_path).map_err(|e| format!("无法读取文件信息: {e}"))?;
     if meta.len() == 0 {
         return Err("文件为空".to_string());
     }
@@ -758,7 +1567,7 @@ pub fn import_media_file(
         return Err("文件过大（上限 200 MB）".to_string());
     }
 
-    let ext = src_path
+    let ext = validated_src
         .extension()
         .and_then(|e| e.to_str())
         .map(|s| s.to_ascii_lowercase())
@@ -770,9 +1579,15 @@ pub fn import_media_file(
     };
 
     let dest_dir = custom_backgrounds_dir(repo_root);
+    if dest_dir.exists() && is_reparse_point(&dest_dir) {
+        return Err("自定义素材目录为重解析点，已拒绝写入".to_string());
+    }
     fs::create_dir_all(&dest_dir).map_err(|e| format!("无法创建自定义素材目录: {e}"))?;
+    if is_reparse_point(&dest_dir) {
+        return Err("自定义素材目录为重解析点，已拒绝写入".to_string());
+    }
 
-    let stem = src_path
+    let stem = validated_src
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("media");
@@ -795,17 +1610,11 @@ pub fn import_media_file(
         dest_path = dest_dir.join(&filename);
     }
 
-    fs::copy(src_path, &dest_path).map_err(|e| format!("复制媒体文件失败: {e}"))?;
+    fs::copy(&validated_src, &dest_path).map_err(|e| format!("复制媒体文件失败: {e}"))?;
 
     let effective_target = match requested_target {
         "bg" | "hero" => requested_target.to_string(),
-        _ => {
-            if kind == "video" {
-                "bg".to_string()
-            } else {
-                "bg".to_string()
-            }
-        }
+        _ => "bg".to_string(),
     };
     let url = format!("/custom/{}", encode_uri_component(&filename));
     Ok((filename, url, kind, effective_target))
@@ -822,54 +1631,114 @@ pub fn delete_custom_media_file(repo_root: &Path, filename: &str) -> Result<(), 
     {
         return Err("非法文件名".to_string());
     }
+    let ext = Path::new(filename)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if media_kind_for_ext(&ext).is_none() {
+        return Err("仅允许删除受支持的自定义媒体文件".to_string());
+    }
+
     let dir = custom_backgrounds_dir(repo_root);
-    let canon_dir = fs::canonicalize(&dir).map_err(|_| "素材目录不存在".to_string())?;
+    if !dir.exists() {
+        return Err("素材目录不存在".to_string());
+    }
+    if is_reparse_point(&dir) {
+        return Err("素材目录为重解析点，已拒绝删除".to_string());
+    }
+
     let target = dir.join(filename);
-    let canon_target = fs::canonicalize(&target).map_err(|_| "目标文件不存在".to_string())?;
-    if canon_target.parent() != Some(canon_dir.as_path()) || !canon_target.is_file() {
+    if target.parent() != Some(dir.as_path()) {
         return Err("禁止访问目录外文件".to_string());
     }
-    fs::remove_file(&canon_target).map_err(|e| format!("删除文件失败: {e}"))
+    let sym_meta = fs::symlink_metadata(&target).map_err(|_| "目标文件不存在".to_string())?;
+    if sym_meta.file_type().is_symlink()
+        || (sym_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    {
+        return Err("拒绝删除符号链接或重解析点条目".to_string());
+    }
+    if !sym_meta.file_type().is_file() {
+        return Err("目标不是常规媒体文件".to_string());
+    }
+    // Unlink the verified original directory entry directly (never a canonicalized symlink target).
+    fs::remove_file(&target).map_err(|e| format!("删除文件失败: {e}"))
 }
 
 // ---------------------------------------------------------------------------
-// Minimal zero-crate HTTP/1.1 localhost JSON client (for :8444 Admin API)
+// Minimal zero-crate HTTP/1.1 localhost JSON client (for Admin / Bridge APIs)
 // ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HttpLocalError {
+    ConnectFailed(String),
+    WriteFailed(String),
+    ReadFailed(String),
+    MalformedResponse(String),
+    ResponseTooLarge,
+}
 
 fn decode_chunked_body(raw: &[u8]) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     let mut pos = 0usize;
+    let mut saw_zero_chunk = false;
+
     while pos < raw.len() {
         let rel_end = raw[pos..].windows(2).position(|w| w == b"\r\n")?;
-        let size_str = std::str::from_utf8(&raw[pos..pos + rel_end]).ok()?;
+        let size_line_end = pos.checked_add(rel_end)?;
+        let size_str = std::str::from_utf8(&raw[pos..size_line_end]).ok()?;
         let size_hex = size_str.split(';').next()?.trim();
-        let chunk_size = usize::from_str_radix(size_hex, 16).ok()?;
-        pos += rel_end + 2;
-        if chunk_size == 0 {
-            break;
-        }
-        if pos + chunk_size > raw.len() {
+        if size_hex.is_empty() || !size_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             return None;
         }
-        out.extend_from_slice(&raw[pos..pos + chunk_size]);
-        pos += chunk_size;
-        if pos + 2 <= raw.len() && &raw[pos..pos + 2] == b"\r\n" {
-            pos += 2;
+        let chunk_size = usize::from_str_radix(size_hex, 16).ok()?;
+        pos = size_line_end.checked_add(2)?;
+
+        if chunk_size == 0 {
+            saw_zero_chunk = true;
+            // Require valid empty trailer (`\r\n`) or trailer headers ending with `\r\n\r\n`.
+            let rem = &raw[pos..];
+            if rem == b"\r\n" {
+                break;
+            }
+            if rem.len() >= 4 && rem.ends_with(b"\r\n\r\n") {
+                break;
+            }
+            return None;
         }
+
+        let chunk_end = pos.checked_add(chunk_size)?;
+        let after_crlf = chunk_end.checked_add(2)?;
+        if after_crlf > raw.len() {
+            return None;
+        }
+        if &raw[chunk_end..after_crlf] != b"\r\n" {
+            return None;
+        }
+        let next_total = out.len().checked_add(chunk_size)?;
+        if next_total > MAX_HTTP_RESPONSE_BYTES {
+            return None;
+        }
+        out.extend_from_slice(&raw[pos..chunk_end]);
+        pos = after_crlf;
+    }
+
+    if !saw_zero_chunk {
+        return None;
     }
     Some(out)
 }
 
-fn http_localhost_json(
+fn http_localhost_json_checked(
     method: &str,
     port: u16,
     path: &str,
     body_json: Option<&str>,
     timeout_ms: u64,
-) -> Option<(u16, Value)> {
+) -> Result<(u16, Value), HttpLocalError> {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(timeout_ms.min(250)))
-        .ok()?;
+        .map_err(|e| HttpLocalError::ConnectFailed(e.to_string()))?;
     let rw_timeout = Duration::from_millis(timeout_ms);
     let _ = stream.set_read_timeout(Some(rw_timeout));
     let _ = stream.set_write_timeout(Some(rw_timeout));
@@ -886,39 +1755,102 @@ fn http_localhost_json(
     }
     req.push_str("\r\n");
 
-    stream.write_all(req.as_bytes()).ok()?;
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| HttpLocalError::WriteFailed(e.to_string()))?;
     if !body_bytes.is_empty() {
-        stream.write_all(body_bytes).ok()?;
+        stream
+            .write_all(body_bytes)
+            .map_err(|e| HttpLocalError::WriteFailed(e.to_string()))?;
     }
-    let _ = stream.flush();
+    stream
+        .flush()
+        .map_err(|e| HttpLocalError::WriteFailed(e.to_string()))?;
 
     let mut resp_bytes = Vec::new();
-    let _ = stream.read_to_end(&mut resp_bytes);
-    let header_end = resp_bytes.windows(4).position(|w| w == b"\r\n\r\n")?;
-    let header_str = std::str::from_utf8(&resp_bytes[..header_end]).ok()?;
+    let mut buf = [0u8; 8192];
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let next_len = resp_bytes
+                    .len()
+                    .checked_add(n)
+                    .ok_or(HttpLocalError::ResponseTooLarge)?;
+                if next_len > MAX_HTTP_RESPONSE_BYTES {
+                    return Err(HttpLocalError::ResponseTooLarge);
+                }
+                resp_bytes.extend_from_slice(&buf[..n]);
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(HttpLocalError::ReadFailed(e.to_string())),
+        }
+    }
+
+    let header_end = resp_bytes
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| HttpLocalError::MalformedResponse("missing HTTP header terminator".into()))?;
+    let header_str = std::str::from_utf8(&resp_bytes[..header_end])
+        .map_err(|_| HttpLocalError::MalformedResponse("invalid UTF-8 HTTP headers".into()))?;
     let mut lines = header_str.lines();
-    let status_line = lines.next()?;
-    let status_code: u16 = status_line.split_whitespace().nth(1)?.parse().ok()?;
+    let status_line = lines
+        .next()
+        .ok_or_else(|| HttpLocalError::MalformedResponse("missing HTTP status line".into()))?;
+    let status_code: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| HttpLocalError::MalformedResponse("invalid HTTP status code".into()))?;
 
     let mut is_chunked = false;
+    let mut content_length: Option<usize> = None;
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("transfer-encoding")
+            let key = k.trim();
+            if key.eq_ignore_ascii_case("transfer-encoding")
                 && v.to_ascii_lowercase().contains("chunked")
             {
                 is_chunked = true;
+            } else if key.eq_ignore_ascii_case("content-length") {
+                let parsed = v.trim().parse::<usize>().map_err(|_| {
+                    HttpLocalError::MalformedResponse("invalid Content-Length".into())
+                })?;
+                if parsed > MAX_HTTP_RESPONSE_BYTES {
+                    return Err(HttpLocalError::ResponseTooLarge);
+                }
+                content_length = Some(parsed);
             }
         }
     }
 
     let raw_body = &resp_bytes[header_end + 4..];
     let body = if is_chunked {
-        decode_chunked_body(raw_body)?
+        decode_chunked_body(raw_body)
+            .ok_or_else(|| HttpLocalError::MalformedResponse("malformed chunked body".into()))?
+    } else if let Some(cl) = content_length {
+        if raw_body.len() < cl {
+            return Err(HttpLocalError::MalformedResponse(
+                "truncated HTTP body".into(),
+            ));
+        }
+        raw_body[..cl].to_vec()
     } else {
         raw_body.to_vec()
     };
-    let parsed: Value = serde_json::from_slice(&body).ok()?;
-    Some((status_code, parsed))
+    let parsed: Value = serde_json::from_slice(&body)
+        .map_err(|e| HttpLocalError::MalformedResponse(format!("invalid JSON body: {e}")))?;
+    Ok((status_code, parsed))
+}
+
+fn http_localhost_json(
+    method: &str,
+    port: u16,
+    path: &str,
+    body_json: Option<&str>,
+    timeout_ms: u64,
+) -> Option<(u16, Value)> {
+    http_localhost_json_checked(method, port, path, body_json, timeout_ms).ok()
 }
 
 // ---------------------------------------------------------------------------
@@ -1124,22 +2056,28 @@ fn list_slots_sync(ctx: &LauncherContext) -> (String, Vec<Value>, String) {
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    let (_, admin_port) = read_configured_ports(&ctx.repo_root);
+    let (_, admin_port) = resolve_active_ports(ctx);
 
-    let (player_id, mut slots) = if let Some((200, val)) =
-        http_localhost_json("GET", admin_port, "/api/admin/slots", None, 400)
-    {
-        let pid = val
-            .get("player_id")
-            .and_then(|v| v.as_str())
-            .unwrap_or("default")
-            .to_string();
-        let arr = val
-            .get("slots")
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default();
-        (pid, arr)
+    let (player_id, mut slots) = if admin_port != 0 {
+        if let Some((200, val)) =
+            http_localhost_json("GET", admin_port, "/api/admin/slots", None, 400)
+        {
+            let pid = val
+                .get("player_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("default")
+                .to_string();
+            let arr = val
+                .get("slots")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            (pid, arr)
+        } else {
+            let pid = discover_offline_player_id(&ctx.repo_root);
+            let arr = scan_offline_slots(&ctx.repo_root, &pid);
+            (pid, arr)
+        }
     } else {
         let pid = discover_offline_player_id(&ctx.repo_root);
         let arr = scan_offline_slots(&ctx.repo_root, &pid);
@@ -1156,6 +2094,57 @@ fn list_slots_sync(ctx: &LauncherContext) -> (String, Vec<Value>, String) {
     (player_id, slots, active_slot_id)
 }
 
+fn activate_slot_via_admin_or_classify(
+    admin_port: u16,
+    slot_id: &str,
+    player_id: Option<&str>,
+    timeout_ms: u64,
+) -> Result<Option<(String, String)>, String> {
+    if admin_port == 0 {
+        return Ok(None);
+    }
+    let body = json!({
+        "player_id": player_id.filter(|s| !s.trim().is_empty()),
+        "create_backup": true,
+    })
+    .to_string();
+    let api_path = format!("/api/admin/slots/{}/activate", encode_uri_component(slot_id));
+
+    match http_localhost_json_checked("POST", admin_port, &api_path, Some(&body), timeout_ms) {
+        Ok((status, val)) => {
+            if status == 200 && val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+                let backup_id = val
+                    .get("backup_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let msg = if backup_id.is_empty() {
+                    "存档槽位已热切换".to_string()
+                } else {
+                    format!("存档槽位已切换（自动备份: {backup_id}）")
+                };
+                Ok(Some((slot_id.to_string(), msg)))
+            } else {
+                let detail = val
+                    .get("detail")
+                    .or_else(|| val.get("error"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Admin 接口返回错误");
+                Err(detail.to_string())
+            }
+        }
+        // Only fall back to offline activation when TCP connection failed BEFORE sending request bytes.
+        Err(HttpLocalError::ConnectFailed(_)) => Ok(None),
+        Err(HttpLocalError::WriteFailed(e))
+        | Err(HttpLocalError::ReadFailed(e))
+        | Err(HttpLocalError::MalformedResponse(e)) => Err(format!(
+            "Admin 切档请求发送后未收到完整响应（{e}）；服务端可能已完成切换，已阻止离线重放以防重复覆盖，请刷新槽位状态确认"
+        )),
+        Err(HttpLocalError::ResponseTooLarge) => Err(
+            "Admin 切档响应超出安全大小上限；已阻止离线重放，请刷新槽位状态确认".to_string(),
+        ),
+    }
+}
+
 fn activate_slot_sync(
     ctx: &LauncherContext,
     slot_id: &str,
@@ -1165,41 +2154,17 @@ fn activate_slot_sync(
         return Err("无效的存档槽位 ID".to_string());
     }
 
-    let (_, admin_port) = read_configured_ports(&ctx.repo_root);
-    let body = json!({
-        "player_id": player_id.filter(|s| !s.trim().is_empty()),
-        "create_backup": true,
-    })
-    .to_string();
-    let api_path = format!("/api/admin/slots/{}/activate", encode_uri_component(slot_id));
-
-    if let Some((status, val)) =
-        http_localhost_json("POST", admin_port, &api_path, Some(&body), 8000)
+    let (_, admin_port) = resolve_active_ports(ctx);
+    if let Some((sid, msg)) =
+        activate_slot_via_admin_or_classify(admin_port, slot_id, player_id, 8000)?
     {
-        if status == 200 && val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
-            let mut patch = Map::new();
-            patch.insert("active_slot_id".into(), json!(slot_id));
-            let _ = save_settings_patch(ctx, &patch);
-            let backup_id = val
-                .get("backup_id")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let msg = if backup_id.is_empty() {
-                "存档槽位已热切换".to_string()
-            } else {
-                format!("存档槽位已切换（自动备份: {backup_id}）")
-            };
-            return Ok((slot_id.to_string(), msg));
-        } else if status >= 400 {
-            let detail = val
-                .get("detail")
-                .and_then(|v| v.as_str())
-                .unwrap_or("Admin 接口返回错误");
-            return Err(detail.to_string());
-        }
+        let mut patch = Map::new();
+        patch.insert("active_slot_id".into(), json!(sid));
+        let _ = save_settings_patch(ctx, &patch);
+        return Ok((sid, msg));
     }
 
-    // Offline activation via ak-server venv Python (hidden window, safe argv passing)
+    // Offline activation via ak-server venv Python (hidden window, safe argv passing, tracked in Job Object)
     let server_dir = ctx.repo_root.join("ak-server");
     let py_exe = server_dir.join(".venv").join("Scripts").join("python.exe");
     if !py_exe.is_file() {
@@ -1214,16 +2179,23 @@ fn activate_slot_sync(
         "print(json.dumps(res, ensure_ascii=False))\n",
     );
     let pid_arg = player_id.unwrap_or("");
-    let output = Command::new(&py_exe)
+    let child = Command::new(&py_exe)
         .current_dir(&server_dir)
         .env("PYTHONPATH", server_dir.join("src"))
         .env("PYTHONIOENCODING", "utf-8")
         .env("PYTHONUTF8", "1")
         .args(["-c", py_code, slot_id, pid_arg])
         .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .creation_flags(CREATE_NO_WINDOW)
-        .output()
+        .spawn()
         .map_err(|e| format!("启动 Python 切档助手失败: {e}"))?;
+    let child_pid = child.id();
+    ctx.child_tracker.register_transient(&child);
+    let output_res = child.wait_with_output();
+    ctx.child_tracker.unregister_transient(child_pid);
+    let output = output_res.map_err(|e| format!("等待 Python 切档助手失败: {e}"))?;
 
     let stdout_str = String::from_utf8_lossy(&output.stdout);
     let stderr_str = String::from_utf8_lossy(&output.stderr);
@@ -1295,7 +2267,15 @@ fn classify_log_level(line: &str, is_stderr: bool) -> &'static str {
 }
 
 fn detect_launch_progress(line: &str) -> Option<(u8, &'static str, bool)> {
-    if line.contains("虚拟环境") {
+    let trimmed = line.trim();
+    if trimmed.starts_with("[AK_LAUNCH_READY]")
+        || trimmed.eq_ignore_ascii_case("info: game started")
+        || trimmed.contains("info: non-interactive mode, keeping Frida attached")
+    {
+        Some((100, "游戏已启动", true))
+    } else if line.contains("OpenBachelorC PC 客户端启动器") {
+        Some((92, "正在启动 OpenBachelorC 客户端...", false))
+    } else if line.contains("虚拟环境") {
         Some((20, "虚拟环境检查完成", false))
     } else if line.contains("游戏数据表") || line.contains("sync-gamedata") {
         Some((35, "检查游戏数据表", false))
@@ -1309,39 +2289,45 @@ fn detect_launch_progress(line: &str) -> Option<(u8, &'static str, bool)> {
         Some((82, "启动本地服务端", false))
     } else if line.contains("隔离 Web GM") {
         Some((90, "Web GM 控制台就绪", false))
-    } else if line.contains("游戏已启动") || line.contains("OpenBachelorC PC 客户端启动器") {
-        Some((100, "游戏已启动", true))
     } else {
         None
     }
 }
 
-fn try_acquire_task(ctx: &LauncherContext, task_name: &str) -> Result<(), String> {
+fn try_acquire_task(ctx: &LauncherContext, task_name: &str) -> Result<u64, String> {
     let mut guard = ctx
         .active_task
         .lock()
         .map_err(|_| "内部任务锁异常".to_string())?;
     if let Some(cur) = guard.as_ref() {
-        return Err(format!("已有任务 ({cur}) 正在执行，请稍候"));
+        return Err(format!("已有任务 ({}) 正在执行，请稍候", cur.name));
     }
-    *guard = Some(task_name.to_string());
-    Ok(())
+    let id = ctx.next_task_id.fetch_add(1, Ordering::SeqCst);
+    *guard = Some(ActiveTask {
+        id,
+        name: task_name.to_string(),
+    });
+    Ok(id)
 }
 
-fn release_task(ctx: &LauncherContext, task_name: &str) {
+fn release_task(ctx: &LauncherContext, task_id: u64) -> bool {
     if let Ok(mut guard) = ctx.active_task.lock() {
-        if guard.as_deref() == Some(task_name) {
+        if guard.as_ref().map(|t| t.id) == Some(task_id) {
             *guard = None;
+            return true;
         }
     }
+    false
 }
 
 fn run_streaming_command<F>(
     ctx: LauncherContext,
+    task_id: u64,
     task_name: String,
     req_id: Option<String>,
     mut cmd: Command,
     is_launch: bool,
+    keep_server: bool,
     auto_open: (bool, bool, bool),
     emit: F,
 ) where
@@ -1364,7 +2350,7 @@ fn run_streaming_command<F>(
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
-                release_task(&ctx, &task_name);
+                release_task(&ctx, task_id);
                 emit(LauncherEffect::Push(json!({
                     "type": "task_log",
                     "task": task_name,
@@ -1384,7 +2370,15 @@ fn run_streaming_command<F>(
             }
         };
 
+        let child_pid = child.id();
+        if !is_launch {
+            ctx.child_tracker.register_transient(&child);
+        } else if !keep_server {
+            ctx.child_tracker.register_pending_launch(task_id, child_pid);
+        }
+
         let launched_signaled = Arc::new(AtomicBool::new(false));
+        let task_released = Arc::new(AtomicBool::new(false));
         let mut handles = Vec::new();
 
         if let Some(stdout) = child.stdout.take() {
@@ -1393,6 +2387,7 @@ fn run_streaming_command<F>(
             let req_out = req_id.clone();
             let ctx_out = ctx.clone();
             let sig_out = Arc::clone(&launched_signaled);
+            let rel_out = Arc::clone(&task_released);
             handles.push(thread::spawn(move || {
                 let mut reader = BufReader::new(stdout);
                 let mut line = String::new();
@@ -1404,6 +2399,9 @@ fn run_streaming_command<F>(
                     line.clear();
                     if clean.is_empty() {
                         continue;
+                    }
+                    if let Some((sp, ap)) = parse_runtime_ports_line(&clean) {
+                        ctx_out.set_runtime_ports(sp, ap);
                     }
                     let level = classify_log_level(&clean, false);
                     emit_out(LauncherEffect::Push(json!({
@@ -1421,7 +2419,10 @@ fn run_streaming_command<F>(
                                 "label": label,
                             })));
                             if is_live && !sig_out.swap(true, Ordering::SeqCst) {
-                                release_task(&ctx_out, &task_out);
+                                ctx_out.child_tracker.mark_launch_retained(task_id);
+                                if !rel_out.swap(true, Ordering::SeqCst) {
+                                    release_task(&ctx_out, task_id);
+                                }
                                 emit_out(LauncherEffect::AutoOpen {
                                     hud: auto_open.0,
                                     rail: auto_open.1,
@@ -1432,6 +2433,8 @@ fn run_streaming_command<F>(
                                     "reqId": req_out,
                                     "task": task_out,
                                     "ok": true,
+                                    "ready": true,
+                                    "phase": "launched",
                                     "exit_code": 0,
                                 })));
                                 emit_out(LauncherEffect::RefreshState);
@@ -1472,11 +2475,18 @@ fn run_streaming_command<F>(
             Ok(status) => status.code().unwrap_or(-1),
             Err(_) => -1,
         };
+        if !is_launch {
+            ctx.child_tracker.unregister_transient(child_pid);
+        } else {
+            ctx.child_tracker.mark_launch_retained(task_id);
+        }
         for h in handles {
             let _ = h.join();
         }
 
-        release_task(&ctx, &task_name);
+        if !task_released.swap(true, Ordering::SeqCst) {
+            release_task(&ctx, task_id);
+        }
         let already_signaled = launched_signaled.load(Ordering::SeqCst);
 
         if !already_signaled {
@@ -1501,7 +2511,26 @@ fn run_streaming_command<F>(
                 "reqId": req_id,
                 "task": task_name,
                 "ok": ok,
+                "phase": "exited",
                 "exit_code": exit_code,
+            })));
+        } else if exit_code != 0 {
+            let err_msg = format!("客户端启动器或游戏进程异常退出 (exit {exit_code})");
+            emit(LauncherEffect::Push(json!({
+                "type": "task_log",
+                "task": task_name,
+                "line": err_msg,
+                "level": "error",
+            })));
+            emit(LauncherEffect::Push(json!({
+                "type": "task_done",
+                "reqId": req_id,
+                "task": task_name,
+                "ok": false,
+                "phase": "exited",
+                "exit_code": exit_code,
+                "message": err_msg,
+                "error": err_msg,
             })));
         }
 
@@ -1603,7 +2632,7 @@ fn read_manifest_v1(dir: &Path) -> Option<Value> {
     Some(val)
 }
 
-fn try_cached_dynchar(cache_dir: &Path, id: &str) -> Option<(String, String, Value)> {
+fn try_cached_dynchar(cache_dir: &Path, id: &str, bundled: bool) -> Option<(String, String, Value)> {
     let safe_id = compute_safe_id(id);
     if !is_safe_manifest_filename(&safe_id) {
         return None;
@@ -1629,7 +2658,12 @@ fn try_cached_dynchar(cache_dir: &Path, id: &str) -> Option<(String, String, Val
             return None;
         }
     }
-    let base_url = rel_to_cache_url(&format!("dynchars/{safe_id}/"), true).ok()?;
+    let rel = format!("dynchars/{safe_id}/");
+    let base_url = if bundled {
+        rel_to_bundled_cache_url(&rel, true).ok()?
+    } else {
+        rel_to_cache_url(&rel, true).ok()?
+    };
     Some((safe_id, base_url, manifest))
 }
 
@@ -1654,7 +2688,7 @@ fn try_cached_charart(cache_dir: &Path, id: &str) -> Option<(String, String, Val
     Some((safe_id, base_url, manifest))
 }
 
-fn try_cached_homebg(cache_dir: &Path, id: &str) -> Option<(String, String, Value)> {
+fn try_cached_homebg(cache_dir: &Path, id: &str, bundled: bool) -> Option<(String, String, Value)> {
     let safe_id = compute_safe_id(id);
     if !is_safe_manifest_filename(&safe_id) {
         return None;
@@ -1665,7 +2699,12 @@ fn try_cached_homebg(cache_dir: &Path, id: &str) -> Option<(String, String, Valu
     if !is_safe_manifest_filename(fname) || !dir.join(fname).is_file() {
         return None;
     }
-    let url = rel_to_cache_url(&format!("homebgs/{safe_id}/{fname}"), false).ok()?;
+    let rel = format!("homebgs/{safe_id}/{fname}");
+    let url = if bundled {
+        rel_to_bundled_cache_url(&rel, false).ok()?
+    } else {
+        rel_to_cache_url(&rel, false).ok()?
+    };
     Some((safe_id, url, manifest))
 }
 
@@ -1682,6 +2721,9 @@ fn try_cached_voice(
     let dir = cache_dir.join("voices").join(&folder);
     let manifest = read_manifest_v1(&dir)?;
     let clips = manifest.get("clips").and_then(|v| v.as_array())?;
+    if clips.is_empty() {
+        return None;
+    }
     for c in clips {
         let fname = c.get("file").and_then(|x| x.as_str())?;
         if !is_safe_manifest_filename(fname) || !dir.join(fname).is_file() {
@@ -1730,8 +2772,8 @@ fn detect_client_assets_ready(exe_path: &str, exe_exists: bool) -> bool {
 
 fn detect_bundled_assets_ready(repo_root: &Path) -> bool {
     let bdir = bundled_cache_dir(repo_root);
-    try_cached_dynchar(&bdir, "char_1037_amiya3_sale#13").is_some()
-        || try_cached_homebg(&bdir, "bg_laterano_1").is_some()
+    try_cached_dynchar(&bdir, "char_1037_amiya3_sale#13", true).is_some()
+        || try_cached_homebg(&bdir, "bg_laterano_1", true).is_some()
 }
 
 fn build_bundled_catalog(repo_root: &Path) -> (Vec<Value>, Vec<Value>) {
@@ -1836,59 +2878,127 @@ fn build_bundled_catalog(repo_root: &Path) -> (Vec<Value>, Vec<Value>) {
     (dynchars, home_bgs)
 }
 
+const VERIFIED_CACHE_BUCKETS: [&str; 4] = ["dynchars", "chararts", "homebgs", "voices"];
+
+fn verify_cache_root_safe(cache_dir: &Path) -> Result<(), String> {
+    if let Some(parent) = cache_dir.parent() {
+        let is_app_owned = parent
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(|n| n.eq_ignore_ascii_case("ArknightsCS"))
+            .unwrap_or(false);
+        if is_app_owned && is_reparse_point(parent) {
+            return Err("应用数据目录为符号链接或联接点，已拒绝操作缓存".to_string());
+        }
+    }
+    if cache_dir.exists() && is_reparse_point(cache_dir) {
+        return Err("缓存根目录为符号链接或联接点，已拒绝清理".to_string());
+    }
+    Ok(())
+}
+
 fn dir_size_bytes(dir: &Path) -> u64 {
+    if !dir.exists() || is_reparse_point(dir) {
+        return 0;
+    }
     let Ok(entries) = fs::read_dir(dir) else {
         return 0;
     };
     let mut total = 0u64;
     for entry in entries.flatten() {
-        let Ok(ft) = entry.file_type() else {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
             continue;
         };
-        if ft.is_symlink() {
+        if meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        {
             continue;
         }
-        if ft.is_file() {
-            if let Ok(meta) = entry.metadata() {
-                total = total.saturating_add(meta.len());
-            }
-        } else if ft.is_dir() {
-            total = total.saturating_add(dir_size_bytes(&entry.path()));
+        if meta.file_type().is_file() {
+            total = total.saturating_add(meta.len());
+        } else if meta.file_type().is_dir() {
+            total = total.saturating_add(dir_size_bytes(&path));
         }
     }
     total
 }
 
-fn clear_asset_cache_dir(cache_dir: &Path) -> Result<(u64, u64), String> {
-    let before = dir_size_bytes(cache_dir);
-    if !cache_dir.exists() {
-        return Ok((0, 0));
+fn remove_dir_tree_no_reparse(dir: &Path) -> Result<(), String> {
+    let meta = fs::symlink_metadata(dir)
+        .map_err(|e| format!("读取目录元数据失败 {}: {e}", dir.display()))?;
+    if meta.file_type().is_symlink()
+        || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    {
+        return Err(format!("拒绝沿联接点/符号链接清理目录: {}", dir.display()));
     }
-    if !cache_dir.is_dir() {
-        return Err("缓存路径不是有效目录".to_string());
+    if !meta.file_type().is_dir() {
+        return Err(format!("非目录路径: {}", dir.display()));
     }
-    let entries = fs::read_dir(cache_dir).map_err(|e| format!("读取缓存目录失败: {e}"))?;
+    let entries =
+        fs::read_dir(dir).map_err(|e| format!("枚举目录失败 {}: {e}", dir.display()))?;
     let mut first_err: Option<String> = None;
     for entry in entries.flatten() {
         let path = entry.path();
-        let Ok(ft) = entry.file_type() else {
+        let Ok(cmeta) = fs::symlink_metadata(&path) else {
             continue;
         };
-        let res = if ft.is_dir() && !ft.is_symlink() {
-            fs::remove_dir_all(&path)
+        if cmeta.file_type().is_symlink()
+            || (cmeta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        {
+            if first_err.is_none() {
+                first_err = Some(format!("跳过重解析点条目: {}", path.display()));
+            }
+            continue;
+        }
+        let res = if cmeta.file_type().is_dir() {
+            remove_dir_tree_no_reparse(&path)
         } else {
-            fs::remove_file(&path)
+            fs::remove_file(&path).map_err(|e| format!("清理 {} 失败: {e}", path.display()))
         };
         if let Err(e) = res {
             if first_err.is_none() {
-                first_err = Some(format!("清理 {} 失败: {e}", path.display()));
+                first_err = Some(e);
+            }
+        }
+    }
+    if let Some(err) = first_err {
+        return Err(err);
+    }
+    fs::remove_dir(dir).map_err(|e| format!("移除目录 {} 失败: {e}", dir.display()))
+}
+
+fn clear_asset_cache_dir(cache_dir: &Path) -> Result<(u64, u64), String> {
+    verify_cache_root_safe(cache_dir)?;
+    if !cache_dir.exists() {
+        return Ok((0, 0));
+    }
+    let root_meta = fs::symlink_metadata(cache_dir)
+        .map_err(|e| format!("读取缓存根目录信息失败: {e}"))?;
+    if root_meta.file_type().is_symlink()
+        || (root_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        || !root_meta.file_type().is_dir()
+    {
+        return Err("缓存路径不是受信任的常规目录".to_string());
+    }
+
+    let before = dir_size_bytes(cache_dir);
+    let mut first_err: Option<String> = None;
+    for bucket in VERIFIED_CACHE_BUCKETS {
+        let sub = cache_dir.join(bucket);
+        if !sub.exists() && fs::symlink_metadata(&sub).is_err() {
+            continue;
+        }
+        if let Err(e) = remove_dir_tree_no_reparse(&sub) {
+            if first_err.is_none() {
+                first_err = Some(e);
             }
         }
     }
     let after = dir_size_bytes(cache_dir);
     let freed = before.saturating_sub(after);
     if let Some(err) = first_err {
-        if freed == 0 && after > 0 {
+        if freed == 0 || after > 0 {
             return Err(err);
         }
     }
@@ -1899,6 +3009,24 @@ fn rel_to_cache_url(rel: &str, trailing_slash: bool) -> Result<String, String> {
     let encoded = encode_rel_url_path(rel, trailing_slash)
         .ok_or_else(|| format!("非法缓存相对路径: {rel}"))?;
     Ok(format!("/cache/{encoded}"))
+}
+
+fn rel_to_bundled_cache_url(rel: &str, trailing_slash: bool) -> Result<String, String> {
+    let encoded = encode_rel_url_path(rel, trailing_slash)
+        .ok_or_else(|| format!("非法预置缓存相对路径: {rel}"))?;
+    Ok(format!("/bundled-cache/{encoded}"))
+}
+
+fn acquire_asset_key_file_lock(cache_dir: &Path, canonical_key: &str) -> Result<FileLockGuard, String> {
+    verify_cache_root_safe(cache_dir)?;
+    let safe_name = compute_safe_id(canonical_key);
+    let fname = if safe_name.is_empty() {
+        "asset.lock".to_string()
+    } else {
+        format!("{safe_name}.lock")
+    };
+    let lock_path = cache_dir.join(".locks").join(fname);
+    FileLockGuard::acquire(&lock_path)
 }
 
 fn parse_extractor_json(stdout_str: &str) -> Option<Value> {
@@ -1920,12 +3048,13 @@ fn parse_extractor_json(stdout_str: &str) -> Option<Value> {
 }
 
 fn run_asset_extractor(
-    repo_root: &Path,
+    ctx: &LauncherContext,
     subcommand: &str,
     game_dir_arg: &str,
     cache_dir: &Path,
     extra_args: &[String],
 ) -> Result<Value, String> {
+    let repo_root = &ctx.repo_root;
     let py_exe = repo_root
         .join("ak-server")
         .join(".venv")
@@ -1938,9 +3067,10 @@ fn run_asset_extractor(
     if !script.is_file() {
         return Err("未找到 scripts/extract-ak-assets.py 资源提取脚本".to_string());
     }
+    verify_cache_root_safe(cache_dir)?;
     let _ = fs::create_dir_all(cache_dir);
 
-    let output = Command::new(&py_exe)
+    let child = Command::new(&py_exe)
         .current_dir(repo_root)
         .env("PYTHONIOENCODING", "utf-8")
         .env("PYTHONUTF8", "1")
@@ -1952,9 +3082,16 @@ fn run_asset_extractor(
         .arg(cache_dir)
         .args(extra_args)
         .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .creation_flags(CREATE_NO_WINDOW)
-        .output()
+        .spawn()
         .map_err(|e| format!("启动资源提取进程失败: {e}"))?;
+    let child_pid = child.id();
+    ctx.child_tracker.register_transient(&child);
+    let output_res = child.wait_with_output();
+    ctx.child_tracker.unregister_transient(child_pid);
+    let output = output_res.map_err(|e| format!("等待资源提取进程失败: {e}"))?;
 
     let stdout_str = String::from_utf8_lossy(&output.stdout);
     let stderr_str = String::from_utf8_lossy(&output.stderr);
@@ -2021,15 +3158,18 @@ pub fn dispatch_launcher_ipc<F>(
                 .and_then(|v| v.as_object())
                 .cloned()
                 .unwrap_or_default();
-            thread::spawn(move || match save_settings_patch(&ctx, &patch) {
-                Ok(saved) => {
+            let touches_exe = patch.contains_key("exe_path");
+            // Enqueue synchronously on the IPC dispatch thread so writes execute in strict FIFO order.
+            enqueue_settings_save(&ctx, patch, move |res| match res {
+                Ok((saved, rev)) => {
                     emit(LauncherEffect::Push(json!({
                         "type": "settings_saved",
                         "reqId": req_id,
                         "ok": true,
+                        "settings_rev": rev,
                         "settings": Value::Object(saved),
                     })));
-                    if patch.contains_key("exe_path") {
+                    if touches_exe {
                         emit(LauncherEffect::RefreshState);
                     }
                 }
@@ -2043,6 +3183,59 @@ pub fn dispatch_launcher_ipc<F>(
                 }
             });
         }
+        "ak_set_client_exe" => {
+            let raw_path = msg
+                .get("path")
+                .or_else(|| msg.get("exe_path"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            match validate_arknights_exe_path(&raw_path) {
+                Ok(valid_path) => {
+                    let path_str = valid_path.to_string_lossy().to_string();
+                    let client_type = classify_client_type(&path_str, true);
+                    let mut patch = Map::new();
+                    patch.insert("exe_path".into(), json!(path_str));
+                    enqueue_settings_save(&ctx, patch, move |res| match res {
+                        Ok((saved, rev)) => {
+                            emit(LauncherEffect::Push(json!({
+                                "type": "exe_picked",
+                                "reqId": req_id,
+                                "ok": true,
+                                "cancelled": false,
+                                "path": path_str,
+                                "client_type": client_type,
+                                "settings_rev": rev,
+                                "settings": Value::Object(saved),
+                            })));
+                            emit(LauncherEffect::RefreshState);
+                        }
+                        Err(err) => {
+                            emit(LauncherEffect::Push(json!({
+                                "type": "exe_picked",
+                                "reqId": req_id,
+                                "ok": false,
+                                "cancelled": false,
+                                "path": Value::Null,
+                                "error": err,
+                                "message": err,
+                            })));
+                        }
+                    });
+                }
+                Err(err) => {
+                    emit(LauncherEffect::Push(json!({
+                        "type": "exe_picked",
+                        "reqId": req_id,
+                        "ok": false,
+                        "cancelled": false,
+                        "path": Value::Null,
+                        "error": err,
+                        "message": err,
+                    })));
+                }
+            }
+        }
         "pick_exe_file" => {
             thread::spawn(move || {
                 let settings = load_settings_map(&ctx);
@@ -2055,28 +3248,43 @@ pub fn dispatch_launcher_ipc<F>(
                 let picked = open_native_file_dialog(
                     "选择明日方舟游戏主程序 (Arknights.exe)",
                     &[
-                        ("Arknights Executable (*.exe)", "*.exe"),
-                        ("All Files (*.*)", "*.*"),
+                        ("Arknights Executable (Arknights.exe)", "Arknights.exe"),
+                        ("Executable (*.exe)", "*.exe"),
                     ],
                     init_dir.as_deref(),
                 );
                 match picked {
-                    Some(path) => {
-                        let path_str = path.to_string_lossy().to_string();
-                        let client_type = classify_client_type(&path_str, path.is_file());
-                        let mut patch = Map::new();
-                        patch.insert("exe_path".into(), json!(path_str));
-                        let _ = save_settings_patch(&ctx, &patch);
-                        let _ = write_saved_exe_file(&ctx.repo_root, &path_str);
-                        emit(LauncherEffect::Push(json!({
-                            "type": "exe_picked",
-                            "reqId": req_id,
-                            "cancelled": false,
-                            "path": path_str,
-                            "client_type": client_type,
-                        })));
-                        emit(LauncherEffect::RefreshState);
-                    }
+                    Some(path) => match validate_arknights_exe_path(&path.to_string_lossy()) {
+                        Ok(valid_path) => {
+                            let path_str = valid_path.to_string_lossy().to_string();
+                            let client_type = classify_client_type(&path_str, true);
+                            let mut patch = Map::new();
+                            patch.insert("exe_path".into(), json!(path_str));
+                            let _ = save_settings_patch(&ctx, &patch);
+                            let _ = write_saved_exe_file(&ctx.repo_root, &path_str);
+                            emit(LauncherEffect::Push(json!({
+                                "type": "exe_picked",
+                                "reqId": req_id,
+                                "ok": true,
+                                "cancelled": false,
+                                "path": path_str,
+                                "client_type": client_type,
+                            })));
+                            emit(LauncherEffect::RefreshState);
+                        }
+                        Err(err) => {
+                            emit(LauncherEffect::Push(json!({
+                                "type": "exe_picked",
+                                "reqId": req_id,
+                                "ok": false,
+                                "cancelled": false,
+                                "path": Value::Null,
+                                "client_type": "",
+                                "error": err,
+                                "message": err,
+                            })));
+                        }
+                    },
                     None => {
                         emit(LauncherEffect::Push(json!({
                             "type": "exe_picked",
@@ -2151,19 +3359,26 @@ pub fn dispatch_launcher_ipc<F>(
                 }
             });
         }
-        "import_dropped_file" => {
+        "import_dropped_file" | "ak_import_dropped_media" => {
             let path_str = msg
                 .get("path")
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
+            let drop_token = msg
+                .get("drop_token")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
             let target = msg
                 .get("target")
                 .and_then(|v| v.as_str())
                 .unwrap_or("auto")
                 .to_string();
             thread::spawn(move || {
-                match import_media_file(&ctx.repo_root, Path::new(&path_str), &target) {
+                let verified = ctx.consume_drop_token(drop_token.as_deref(), &path_str);
+                let res = verified
+                    .and_then(|verified_path| import_media_file(&ctx.repo_root, &verified_path, &target));
+                match res {
                     Ok((filename, url, kind, eff_target)) => {
                         emit(LauncherEffect::Push(json!({
                             "type": "media_imported",
@@ -2262,18 +3477,21 @@ pub fn dispatch_launcher_ipc<F>(
             });
         }
         "launch_game" => {
-            if let Err(busy) = try_acquire_task(&ctx, "launch") {
-                emit(LauncherEffect::Push(json!({
-                    "type": "task_done",
-                    "reqId": req_id,
-                    "task": "launch",
-                    "ok": false,
-                    "exit_code": -1,
-                    "message": busy,
-                    "error": busy,
-                })));
-                return;
-            }
+            let task_id = match try_acquire_task(&ctx, "launch") {
+                Ok(id) => id,
+                Err(busy) => {
+                    emit(LauncherEffect::Push(json!({
+                        "type": "task_done",
+                        "reqId": req_id,
+                        "task": "launch",
+                        "ok": false,
+                        "exit_code": -1,
+                        "message": busy,
+                        "error": busy,
+                    })));
+                    return;
+                }
+            };
             let settings = load_settings_map(&ctx);
             let mode_raw = msg
                 .get("mode")
@@ -2326,10 +3544,12 @@ pub fn dispatch_launcher_ipc<F>(
             let cmd = build_ps_script_command(&ctx.repo_root, &script, params);
             run_streaming_command(
                 ctx,
+                task_id,
                 "launch".to_string(),
                 req_id,
                 cmd,
                 true,
+                keep_server,
                 (auto_open_hud, auto_open_rail, auto_open_web_gm),
                 emit,
             );
@@ -2348,7 +3568,7 @@ pub fn dispatch_launcher_ipc<F>(
 
             match action.as_str() {
                 "open_web_gm" => {
-                    let (_, admin_port) = read_configured_ports(&ctx.repo_root);
+                    let (_, admin_port) = resolve_active_ports(&ctx);
                     let url = format!("http://127.0.0.1:{admin_port}");
                     let res = shell_open_target(&url);
                     let err_msg = res.as_ref().err().cloned();
@@ -2408,18 +3628,21 @@ pub fn dispatch_launcher_ipc<F>(
                     })));
                 }
                 "setup_pc" | "restore_pc" | "check_symbols" | "sync_gamedata" | "build_native" => {
-                    if let Err(busy) = try_acquire_task(&ctx, &action) {
-                        emit(LauncherEffect::Push(json!({
-                            "type": "task_done",
-                            "reqId": req_id,
-                            "task": action,
-                            "ok": false,
-                            "exit_code": -1,
-                            "message": busy,
-                            "error": busy,
-                        })));
-                        return;
-                    }
+                    let task_id = match try_acquire_task(&ctx, &action) {
+                        Ok(id) => id,
+                        Err(busy) => {
+                            emit(LauncherEffect::Push(json!({
+                                "type": "task_done",
+                                "reqId": req_id,
+                                "task": action,
+                                "ok": false,
+                                "exit_code": -1,
+                                "message": busy,
+                                "error": busy,
+                            })));
+                            return;
+                        }
+                    };
                     let settings = load_settings_map(&ctx);
                     let (exe_path, exe_exists) = discover_exe_path(&ctx.repo_root, &settings);
                     let py_exe = ctx
@@ -2515,16 +3738,18 @@ pub fn dispatch_launcher_ipc<F>(
                         Ok(cmd) => {
                             run_streaming_command(
                                 ctx,
+                                task_id,
                                 action,
                                 req_id,
                                 cmd,
+                                false,
                                 false,
                                 (false, false, false),
                                 emit,
                             );
                         }
                         Err(err) => {
-                            release_task(&ctx, &action);
+                            release_task(&ctx, task_id);
                             emit(LauncherEffect::Push(json!({
                                 "type": "task_done",
                                 "reqId": req_id,
@@ -2576,7 +3801,7 @@ pub fn dispatch_launcher_ipc<F>(
                 }
                 let cache_dir = asset_cache_dir();
                 let _cache_guard = ctx.asset_cache_rw.read().ok();
-                match run_asset_extractor(&ctx.repo_root, "catalog", &exe_path, &cache_dir, &[]) {
+                match run_asset_extractor(&ctx, "catalog", &exe_path, &cache_dir, &[]) {
                     Ok(mut val) => {
                         if let Some(obj) = val.as_object_mut() {
                             obj.insert("type".into(), json!("ak_catalog"));
@@ -2637,13 +3862,15 @@ pub fn dispatch_launcher_ipc<F>(
                 }
                 let cache_dir = asset_cache_dir();
                 let _cache_guard = ctx.asset_cache_rw.read().ok();
-                let key_lock = ctx.lock_for_asset_key(&format!("dynchar:{id}"));
+                let canonical_key = format!("dynchar:{}", compute_safe_id(&id));
+                let key_lock = ctx.lock_for_asset_key(&canonical_key);
                 let _key_guard = key_lock.lock().ok();
+                let _proc_lock = acquire_asset_key_file_lock(&cache_dir, &canonical_key).ok();
                 if !force {
                     let bundled_dir = bundled_cache_dir(&ctx.repo_root);
-                    let hit = try_cached_dynchar(&cache_dir, &id)
+                    let hit = try_cached_dynchar(&cache_dir, &id, false)
                         .map(|t| (t, false))
-                        .or_else(|| try_cached_dynchar(&bundled_dir, &id).map(|t| (t, true)));
+                        .or_else(|| try_cached_dynchar(&bundled_dir, &id, true).map(|t| (t, true)));
                     if let Some(((safe_id, base_url, manifest), from_bundled)) = hit {
                         emit(LauncherEffect::Push(json!({
                             "type": "ak_dynchar_ready",
@@ -2678,7 +3905,7 @@ pub fn dispatch_launcher_ipc<F>(
                     extra.push("--force".to_string());
                 }
                 match run_asset_extractor(
-                    &ctx.repo_root,
+                    &ctx,
                     "extract-dynchar",
                     &exe_path,
                     &cache_dir,
@@ -2762,8 +3989,10 @@ pub fn dispatch_launcher_ipc<F>(
                 }
                 let cache_dir = asset_cache_dir();
                 let _cache_guard = ctx.asset_cache_rw.read().ok();
-                let key_lock = ctx.lock_for_asset_key(&format!("charart:{id}"));
+                let canonical_key = format!("charart:{}", compute_safe_id(&id));
+                let key_lock = ctx.lock_for_asset_key(&canonical_key);
                 let _key_guard = key_lock.lock().ok();
+                let _proc_lock = acquire_asset_key_file_lock(&cache_dir, &canonical_key).ok();
                 if !force {
                     if let Some((safe_id, base_url, manifest)) = try_cached_charart(&cache_dir, &id) {
                         emit(LauncherEffect::Push(json!({
@@ -2798,7 +4027,7 @@ pub fn dispatch_launcher_ipc<F>(
                     extra.push("--force".to_string());
                 }
                 match run_asset_extractor(
-                    &ctx.repo_root,
+                    &ctx,
                     "extract-charart",
                     &exe_path,
                     &cache_dir,
@@ -2882,13 +4111,15 @@ pub fn dispatch_launcher_ipc<F>(
                 }
                 let cache_dir = asset_cache_dir();
                 let _cache_guard = ctx.asset_cache_rw.read().ok();
-                let key_lock = ctx.lock_for_asset_key(&format!("homebg:{id}"));
+                let canonical_key = format!("homebg:{}", compute_safe_id(&id));
+                let key_lock = ctx.lock_for_asset_key(&canonical_key);
                 let _key_guard = key_lock.lock().ok();
+                let _proc_lock = acquire_asset_key_file_lock(&cache_dir, &canonical_key).ok();
                 if !force {
                     let bundled_dir = bundled_cache_dir(&ctx.repo_root);
-                    let hit = try_cached_homebg(&cache_dir, &id)
+                    let hit = try_cached_homebg(&cache_dir, &id, false)
                         .map(|t| (t, false))
-                        .or_else(|| try_cached_homebg(&bundled_dir, &id).map(|t| (t, true)));
+                        .or_else(|| try_cached_homebg(&bundled_dir, &id, true).map(|t| (t, true)));
                     if let Some(((safe_id, url, manifest), from_bundled)) = hit {
                         emit(LauncherEffect::Push(json!({
                             "type": "ak_homebg_ready",
@@ -2923,7 +4154,7 @@ pub fn dispatch_launcher_ipc<F>(
                     extra.push("--force".to_string());
                 }
                 match run_asset_extractor(
-                    &ctx.repo_root,
+                    &ctx,
                     "extract-homebg",
                     &exe_path,
                     &cache_dir,
@@ -3016,8 +4247,10 @@ pub fn dispatch_launcher_ipc<F>(
                 }
                 let cache_dir = asset_cache_dir();
                 let _cache_guard = ctx.asset_cache_rw.read().ok();
-                let key_lock = ctx.lock_for_asset_key(&format!("voice:{char_id}:{lang}"));
+                let canonical_key = format!("voice:{}:{lang}", compute_safe_id(&char_id));
+                let key_lock = ctx.lock_for_asset_key(&canonical_key);
                 let _key_guard = key_lock.lock().ok();
+                let _proc_lock = acquire_asset_key_file_lock(&cache_dir, &canonical_key).ok();
                 if !force {
                     if let Some((resolved_lang, base_url, manifest)) =
                         try_cached_voice(&cache_dir, &char_id, &lang)
@@ -3062,7 +4295,7 @@ pub fn dispatch_launcher_ipc<F>(
                     extra.push("--force".to_string());
                 }
                 match run_asset_extractor(
-                    &ctx.repo_root,
+                    &ctx,
                     "extract-voice",
                     &exe_path,
                     &cache_dir,
@@ -3073,6 +4306,27 @@ pub fn dispatch_launcher_ipc<F>(
                             .get("rel_base")
                             .and_then(|v| v.as_str())
                             .unwrap_or("");
+                        let manifest = val.get("manifest").cloned().unwrap_or(Value::Null);
+                        let has_clips = manifest
+                            .get("clips")
+                            .and_then(|v| v.as_array())
+                            .map(|a| !a.is_empty())
+                            .unwrap_or(false);
+                        if !has_clips {
+                            let err = "未提取到可用干员语音片段".to_string();
+                            emit(LauncherEffect::Push(json!({
+                                "type": "ak_voice_ready",
+                                "reqId": req_id,
+                                "ok": false,
+                                "char_id": char_id,
+                                "lang": lang,
+                                "requested_lang": lang,
+                                "cached": false,
+                                "error": err,
+                                "message": err,
+                            })));
+                            return;
+                        }
                         match rel_to_cache_url(rel_base, true) {
                             Ok(base_url) => {
                                 let cached = val
@@ -3089,7 +4343,6 @@ pub fn dispatch_launcher_ipc<F>(
                                     .and_then(|v| v.as_str())
                                     .unwrap_or(&lang)
                                     .to_string();
-                                let manifest = val.get("manifest").cloned().unwrap_or(Value::Null);
                                 emit(LauncherEffect::Push(json!({
                                     "type": "ak_voice_ready",
                                     "reqId": req_id,
@@ -3389,14 +4642,18 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        let (sid, burl, man) = try_cached_dynchar(&tmp, "char_1037_amiya3_sale#13").unwrap();
+        let (sid, burl, man) = try_cached_dynchar(&tmp, "char_1037_amiya3_sale#13", false).unwrap();
         assert_eq!(sid, "char_1037_amiya3_sale__13");
         assert_eq!(burl, "/cache/dynchars/char_1037_amiya3_sale__13/");
         assert_eq!(man["pma"], json!(false));
 
+        // Bundled hit uses isolated /bundled-cache/ URL
+        let (_, bundled_url, _) = try_cached_dynchar(&tmp, "char_1037_amiya3_sale#13", true).unwrap();
+        assert_eq!(bundled_url, "/bundled-cache/dynchars/char_1037_amiya3_sale__13/");
+
         // Missing texture should invalidate fast-path hit
         fs::remove_file(dyn_dir.join("page_0.png")).unwrap();
-        assert!(try_cached_dynchar(&tmp, "char_1037_amiya3_sale#13").is_none());
+        assert!(try_cached_dynchar(&tmp, "char_1037_amiya3_sale#13", false).is_none());
 
         // HomeBG hit
         let bg_dir = tmp.join("homebgs").join("bg_lonetrail_1");
@@ -3414,7 +4671,7 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        let (_, bg_url, bg_man) = try_cached_homebg(&tmp, "bg_lonetrail_1").unwrap();
+        let (_, bg_url, bg_man) = try_cached_homebg(&tmp, "bg_lonetrail_1", false).unwrap();
         assert_eq!(bg_url, "/cache/homebgs/bg_lonetrail_1/bg.webp");
         assert_eq!(bg_man["suggested_glass"], json!("light"));
 
@@ -3454,6 +4711,268 @@ mod tests {
         assert_eq!(vlang, "cn");
         assert_eq!(vurl, "/cache/voices/char_1037_amiya3_cn/");
 
+        // T2-P2-4: Empty clips array must be rejected
+        fs::write(
+            voice_dir.join("manifest.json"),
+            json!({
+                "schema_version": 1,
+                "char_id": "char_1037_amiya3",
+                "lang": "cn",
+                "clips": []
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(try_cached_voice(&tmp, "char_1037_amiya3", "cn").is_none());
+
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn enforces_loopback_and_trusted_ipc_origins() {
+        assert_eq!(
+            normalize_loopback_origin("http://127.0.0.1:18445/"),
+            Some("http://127.0.0.1:18445".to_string())
+        );
+        assert_eq!(
+            normalize_loopback_origin("HTTP://LOCALHOST:18445"),
+            Some("http://localhost:18445".to_string())
+        );
+        assert_eq!(normalize_loopback_origin("https://127.0.0.1:18445"), None);
+        assert_eq!(normalize_loopback_origin("http://evil.example:18445"), None);
+        assert_eq!(normalize_loopback_origin("http://127.0.0.1:18445@evil.com"), None);
+        assert_eq!(normalize_loopback_origin("http://127.0.0.1:18445/path"), None);
+        assert_eq!(normalize_loopback_origin("http://127.0.0.1:0"), None);
+        assert_eq!(normalize_loopback_origin("file:///C:/Windows/win.ini"), None);
+
+        assert!(is_trusted_launcher_uri("http://aklauncher.localhost/index.html"));
+        assert!(is_trusted_launcher_uri("http://aklauncher.localhost/"));
+        assert!(!is_trusted_launcher_uri("http://aklauncher.localhost.evil.com/index.html"));
+        assert!(!is_trusted_launcher_uri("http://127.0.0.1:18445/?view=console"));
+        assert!(!is_trusted_launcher_uri("https://aklauncher.localhost/index.html"));
+        assert!(!is_trusted_launcher_uri("http://user@aklauncher.localhost/index.html"));
+
+        assert!(is_trusted_companion_uri(
+            "http://127.0.0.1:18445/?view=hud",
+            "http://127.0.0.1:18445"
+        ));
+        assert!(!is_trusted_companion_uri(
+            "http://127.0.0.1:18446/?view=hud",
+            "http://127.0.0.1:18445"
+        ));
+        assert!(!is_trusted_companion_uri(
+            "http://evil.com:18445/?view=hud",
+            "http://127.0.0.1:18445"
+        ));
+        assert!(is_allowed_companion_external_url("http://127.0.0.1:8444/", 8443, 8444));
+        assert!(!is_allowed_companion_external_url("https://example.com/", 8443, 8444));
+        assert!(!is_allowed_companion_external_url("http://127.0.0.1:9999/", 8443, 8444));
+    }
+
+    #[test]
+    fn validates_canonical_arknights_exe_and_rejects_other_binaries() {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = env::temp_dir().join(format!("akcs_exe_val_{ts}"));
+        fs::create_dir_all(&dir).unwrap();
+        let good = dir.join("Arknights.exe");
+        let evil = dir.join("cmd.exe");
+        fs::write(&good, b"MZ").unwrap();
+        fs::write(&evil, b"MZ").unwrap();
+
+        assert!(validate_arknights_exe_path(&good.to_string_lossy()).is_ok());
+        assert!(validate_arknights_exe_path(&evil.to_string_lossy()).is_err());
+        assert!(validate_arknights_exe_path(r"\\attacker\share\Arknights.exe").is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_malformed_and_overflowing_http_chunks() {
+        // Overflowing chunk size must return None without panicking
+        assert!(decode_chunked_body(b"ffffffffffffffff\r\nabc\r\n0\r\n\r\n").is_none());
+        // Missing terminating zero chunk
+        assert!(decode_chunked_body(b"4\r\ntest\r\n").is_none());
+        // Missing CRLF after chunk payload
+        assert!(decode_chunked_body(b"4\r\ntest0\r\n\r\n").is_none());
+        // Missing final CRLF after 0 chunk
+        assert!(decode_chunked_body(b"4\r\ntest\r\n0\r\n").is_none());
+        // Valid chunked payload with chunk extension and trailer
+        let ok = decode_chunked_body(b"4;ext=1\r\ntest\r\n0\r\n\r\n").unwrap();
+        assert_eq!(ok, b"test");
+    }
+
+    #[test]
+    fn classifies_timeout_as_indeterminate_and_blocks_offline_replay() {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = thread::spawn(move || {
+            if let Ok((mut sock, _)) = listener.accept() {
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf);
+                // Hold connection open past client read timeout to simulate slow server commit
+                thread::sleep(Duration::from_millis(350));
+            }
+        });
+
+        let res = activate_slot_via_admin_or_classify(port, "slot_1", None, 120);
+        // Must return Err (indeterminate), NOT Ok(None) (which would trigger offline fallback!)
+        assert!(res.is_err(), "Expected indeterminate Err on read timeout, got {res:?}");
+        let _ = handle.join();
+
+        // Closed port -> Ok(None) allowing safe offline fallback
+        let unused_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_port = unused_listener.local_addr().unwrap().port();
+        drop(unused_listener);
+        let closed_res = activate_slot_via_admin_or_classify(closed_port, "slot_1", None, 120);
+        assert_eq!(closed_res, Ok(None));
+    }
+
+    #[test]
+    fn task_lock_uses_unique_generation_id_and_ignores_stale_release() {
+        let ctx = LauncherContext::new(env::temp_dir(), None);
+        let gen1 = try_acquire_task(&ctx, "launch").unwrap();
+        assert!(try_acquire_task(&ctx, "launch").is_err());
+        assert!(release_task(&ctx, gen1));
+        assert!(!release_task(&ctx, gen1));
+
+        let gen2 = try_acquire_task(&ctx, "launch").unwrap();
+        assert_ne!(gen1, gen2);
+        // Stale release with gen1 must NOT release gen2
+        assert!(!release_task(&ctx, gen1));
+        assert!(try_acquire_task(&ctx, "launch").is_err());
+        assert!(release_task(&ctx, gen2));
+        ctx.shutdown_children();
+    }
+
+    #[test]
+    fn frida_launch_announcement_does_not_trigger_ready_before_client_start() {
+        let (_, _, live_announce) =
+            detect_launch_progress("==> 正在启动 OpenBachelorC PC 客户端启动器 (Mode=Both)...")
+                .unwrap();
+        assert!(!live_announce);
+
+        let (_, _, live_native) =
+            detect_launch_progress("[AK_LAUNCH_READY] mode=Native pid=4242").unwrap();
+        assert!(live_native);
+
+        let (_, _, live_frida) = detect_launch_progress("info: game started").unwrap();
+        assert!(live_frida);
+
+        assert_eq!(
+            parse_runtime_ports_line("[AK_RUNTIME_PORTS] server=18443 admin=18444"),
+            Some((18443, 18444))
+        );
+        assert_eq!(
+            parse_runtime_ports_line("[AK_RUNTIME_PORTS] server=8443 admin=0"),
+            Some((8443, 0))
+        );
+    }
+
+    #[test]
+    fn drop_tokens_are_one_use_and_block_arbitrary_paths_and_bad_deletes() {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = env::temp_dir().join(format!("akcs_drop_test_{ts}"));
+        let custom_dir = custom_backgrounds_dir(&root);
+        fs::create_dir_all(&custom_dir).unwrap();
+        let img = root.join("sample.png");
+        fs::write(&img, b"\x89PNG\r\n\x1a\nDATA").unwrap();
+        let txt = custom_dir.join("notes.txt");
+        fs::write(&txt, b"keep me").unwrap();
+
+        let ctx = LauncherContext::new(root.clone(), None);
+        // Unverified arbitrary path must be rejected
+        assert!(ctx.consume_drop_token(None, &img.to_string_lossy()).is_err());
+
+        // Mint one-use token
+        let (tok, canon_paths) = ctx.mint_drop_token(&[img.clone()]).unwrap();
+        assert_eq!(canon_paths.len(), 1);
+        assert!(ctx
+            .consume_drop_token(Some(&tok), &img.to_string_lossy())
+            .is_ok());
+        // Replay with same token must fail
+        assert!(ctx
+            .consume_drop_token(Some(&tok), &img.to_string_lossy())
+            .is_err());
+
+        // Non-media deletion must be rejected
+        assert!(delete_custom_media_file(&root, "notes.txt").is_err());
+        assert!(txt.is_file());
+
+        ctx.shutdown_children();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn clear_cache_rejects_directory_junction_without_touching_target() {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = env::temp_dir().join(format!("akcs_junc_test_{ts}"));
+        let outside = base.join("outside_victim");
+        let outside_dyn = outside.join("dynchars");
+        let sentinel = outside_dyn.join("important.txt");
+        fs::create_dir_all(&outside_dyn).unwrap();
+        fs::write(&sentinel, b"DO_NOT_DELETE").unwrap();
+
+        let junction_cache = base.join("asset_cache");
+        let status = Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junction_cache.to_string_lossy(),
+                &outside.to_string_lossy(),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mklink /J failed");
+
+        assert!(is_reparse_point(&junction_cache));
+        assert_eq!(dir_size_bytes(&junction_cache), 0);
+        assert!(clear_asset_cache_dir(&junction_cache).is_err());
+        assert!(sentinel.is_file(), "Junction target file must remain intact");
+
+        let _ = fs::remove_dir(&junction_cache);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn atomic_settings_save_preserves_order_and_replaces_atomically() {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = env::temp_dir().join(format!("akcs_cfg_test_{ts}"));
+        fs::create_dir_all(&base).unwrap();
+        let cfg_path = base.join("launcher_config.json");
+        let lock_path = base.join("launcher_config.lock");
+        let mu = Mutex::new(());
+        let rev = AtomicU64::new(0);
+
+        let mut p1 = Map::new();
+        p1.insert("theme".into(), json!("sakura_breeze"));
+        let (s1, r1) = save_settings_patch_at_path(&base, &cfg_path, &lock_path, &mu, &rev, &p1).unwrap();
+        assert_eq!(r1, 1);
+        assert_eq!(s1["theme"], json!("sakura_breeze"));
+
+        let mut p2 = Map::new();
+        p2.insert("voice_volume".into(), json!(0.42));
+        let (s2, r2) = save_settings_patch_at_path(&base, &cfg_path, &lock_path, &mu, &rev, &p2).unwrap();
+        assert_eq!(r2, 2);
+        assert_eq!(s2["theme"], json!("sakura_breeze"));
+        assert_eq!(s2["voice_volume"], json!(0.42));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

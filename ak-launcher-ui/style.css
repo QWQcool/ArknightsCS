@@ -3681,11 +3681,13 @@ button {
 .launcher-viewport.pure-mode .log-drawer,
 .launcher-viewport.pure-mode .slide-drawer,
 .launcher-viewport.pure-mode .panel-scrim,
+.launcher-viewport.pure-mode .drop-choice-bar,
 .launcher-viewport.pure-mode .stage-loading-pill,
 .launcher-viewport.pure-mode .top-bar-scrim,
 .launcher-viewport.pure-mode .terra-bottom-vignette,
 .launcher-viewport.pure-mode .deck-readability-veil {
   opacity: 0 !important;
+  visibility: hidden !important;
   pointer-events: none !important;
 }
 

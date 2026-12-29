@@ -4,6 +4,7 @@ import React, { useState } from "react";
 import { ChevronDown, ChevronRight, Plus, Search, SlidersHorizontal, Trash2 } from "lucide-react";
 import { Badge, Button, Input, Select } from "../../components";
 import { api, qp, safeNum } from "../../api/client";
+import { MAX_EXPANDED_SPAWNS, MAX_SPAWN_COUNT } from "./levelModel";
 import type { AkLevel, AkSpawn, AkSpawnMods, EnemyCatalogItem } from "./types";
 
 export interface InspectorWavesTabProps {
@@ -339,16 +340,27 @@ export const InspectorWavesTab: React.FC<InspectorWavesTabProps> = ({
                       <Input
                         type="number"
                         min={1}
+                        max={MAX_SPAWN_COUNT}
                         step={1}
                         mono
                         compact
                         value={sp.count}
-                        onChange={(e) =>
+                        onChange={(e) => {
+                          const nextCount = Math.max(
+                            1,
+                            Math.min(MAX_SPAWN_COUNT, Math.round(safeNum(e.target.value, 1))),
+                          );
+                          const otherTotal = level.spawns.reduce(
+                            (acc, s, idx) =>
+                              idx === i ? acc : acc + Math.max(1, Math.round(safeNum(s.count, 1))),
+                            0,
+                          );
+                          const maxAllowed = Math.max(1, MAX_EXPANDED_SPAWNS - otherTotal);
                           onUpdateSpawn(i, (cur) => ({
                             ...cur,
-                            count: Math.max(1, Math.round(safeNum(e.target.value, 1))),
-                          }))
-                        }
+                            count: Math.min(nextCount, maxAllowed),
+                          }));
+                        }}
                         className="!h-[25px] !px-1.5 text-[11px]"
                       />
                     </label>

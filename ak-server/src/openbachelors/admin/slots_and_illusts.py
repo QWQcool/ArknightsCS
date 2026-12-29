@@ -34,7 +34,10 @@ from .save_importer import (
     _load_favor_curve,
     _safe_segment,
     create_import_backup,
+    replace_player_save_files_atomic,
+    rollback_player_save_files,
 )
+from .snapshots import resolve_player_storage_dir
 from .special_ops import get_special_ops_catalog
 from .trainer_state import trainer_state_store
 
@@ -43,6 +46,13 @@ CUSTOM_ILLUSTS_DIR = Path(__file__).resolve().parents[4] / "assets" / "custom_il
 
 ILLUST_CONFIG_FILENAME = "illust_fallback.json"
 PROTECTED_ILLUST_FILES: frozenset[str] = frozenset({"_placeholder.png"})
+_PROTECTED_ILLUST_FOLDED: frozenset[str] = frozenset(
+    name.casefold() for name in PROTECTED_ILLUST_FILES
+)
+
+
+def _is_protected_illust(filename: str) -> bool:
+    return str(filename or "").casefold() in _PROTECTED_ILLUST_FOLDED
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 MAX_ILLUST_BYTES = 12 * 1024 * 1024  # 12 MB
 MAX_ILLUST_DIM = 8192
@@ -97,7 +107,7 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
 
 
 def _player_slots_dir(player_id: str) -> Path:
-    return PROFILE_SLOTS_ROOT / _safe_segment(player_id)
+    return resolve_player_storage_dir(PROFILE_SLOTS_ROOT, player_id)
 
 
 def _resolve_slot_path(player_id: str, slot_id: str) -> Path:
@@ -469,6 +479,11 @@ async def activate_profile_slot(
 
         if not isinstance(slot_data, dict):
             raise ValueError("Profile slot payload is corrupted")
+        owner = slot_data.get("player_id")
+        if owner is not None and str(owner).strip() != "" and str(owner) != str(actual_pid):
+            raise ValueError(
+                f"Profile slot '{slot_id}' belongs to player '{owner}', not '{actual_pid}'"
+            )
         if "delta" not in slot_data:
             raise ValueError("Profile slot payload is missing required 'delta' object")
 
@@ -493,10 +508,20 @@ async def activate_profile_slot(
         extra_path = getattr(pd.extra_save, "filepath", None)
 
         if delta_path and pending_path and extra_path:
-            # Write raw JSON atomically with fsync so deleted maps are preserved verbatim.
-            _fsync_write_json(Path(delta_path), delta)
-            _fsync_write_json(Path(pending_path), pending_delta)
-            _fsync_write_json(Path(extra_path), extra)
+            # Stage, validate, and commit all 3 save files atomically with full rollback on error
+            prev_gen = replace_player_save_files_atomic(
+                Path(delta_path),
+                Path(pending_path),
+                Path(extra_path),
+                delta,
+                pending_delta,
+                extra,
+            )
+            try:
+                await load_player_data(actual_pid)
+            except BaseException:
+                rollback_player_save_files(prev_gen)
+                raise
         else:
             pd.sav_delta_json.modified_dict = deepcopy(delta["modified"])
             pd.sav_delta_json.deleted_dict = deepcopy(delta["deleted"])
@@ -504,9 +529,7 @@ async def activate_profile_slot(
             pd.sav_pending_delta_json.deleted_dict = deepcopy(pending_delta["deleted"])
             pd.extra_save.save_obj = deepcopy(extra)
             await pd.save()
-
-        # Reload PlayerData to ensure written files parse cleanly
-        await load_player_data(actual_pid)
+            await load_player_data(actual_pid)
 
         return {
             "ok": True,
@@ -728,7 +751,7 @@ def get_illust_workshop_state() -> dict[str, Any]:
                     "size_bytes": int(p.stat().st_size),
                     "width": width,
                     "height": height,
-                    "protected": fn in PROTECTED_ILLUST_FILES,
+                    "protected": _is_protected_illust(fn),
                     "url": f"/api/admin/illusts/file/{fn}",
                 }
             )
@@ -752,6 +775,8 @@ def resolve_illust_file_path(filename: str) -> Path:
 
 def upload_illust_png(filename: str, data_base64: str) -> dict[str, Any]:
     safe_fn = validate_illust_filename(filename)
+    if _is_protected_illust(safe_fn):
+        raise ValueError(f"File '{safe_fn}' is protected and cannot be overwritten")
     if not isinstance(data_base64, str) or not data_base64.strip():
         raise ValueError("data_base64 must not be empty")
 
@@ -780,7 +805,7 @@ def upload_illust_png(filename: str, data_base64: str) -> dict[str, Any]:
             "size_bytes": len(raw),
             "width": width,
             "height": height,
-            "protected": safe_fn in PROTECTED_ILLUST_FILES,
+            "protected": _is_protected_illust(safe_fn),
             "url": f"/api/admin/illusts/file/{safe_fn}",
         },
     }
@@ -834,7 +859,7 @@ def update_illust_config(patch: dict[str, Any]) -> dict[str, Any]:
 
 def delete_illust_file(filename: str, trigger_reload: bool = True) -> dict[str, Any]:
     safe_fn = validate_illust_filename(filename)
-    if safe_fn in PROTECTED_ILLUST_FILES:
+    if _is_protected_illust(safe_fn):
         raise ValueError(f"File '{safe_fn}' is protected and cannot be deleted")
 
     target_path = CUSTOM_ILLUSTS_DIR / safe_fn
@@ -973,7 +998,7 @@ def get_portrait_index() -> dict[str, Any]:
                     "size_bytes": int(p.stat().st_size),
                     "width": width,
                     "height": height,
-                    "protected": fn in PROTECTED_ILLUST_FILES,
+                    "protected": _is_protected_illust(fn),
                     "url": f"/api/admin/illusts/file/{fn}",
                 }
             )

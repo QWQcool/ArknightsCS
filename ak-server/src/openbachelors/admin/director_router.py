@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, field_validator, model_validator
 
 from .rlv2_gm import load_player_data, locked_player_data
 from .studio_director import (
@@ -39,16 +39,120 @@ def _pick_player_arg(player_id: str | None = None, player: str | None = None) ->
 # ---------------------------------------------------------------------------
 
 
+def _validate_non_bool_int(v: Any, field_name: str) -> int:
+    if v is None or isinstance(v, bool):
+        raise ValueError(f"{field_name} must be an integer")
+    if isinstance(v, float) and not v.is_integer():
+        raise ValueError(f"{field_name} must be an integer")
+    return int(v)
+
+
+class DirectorCoordReq(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    x: int
+    y: int
+
+    @field_validator("x", "y", mode="before")
+    @classmethod
+    def _check_xy(cls, v: Any) -> int:
+        return _validate_non_bool_int(v, "coord")
+
+
+class DirectorCustomRewardsReq(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    gold: int | None = None
+    hope: int | None = None
+    hp: int | None = None
+    shield: int | None = None
+    relics: list[str] | None = None
+    tickets: list[str] | None = None
+    scrap: list[str] | None = None
+    replace_default_rewards: bool | None = None
+
+    @field_validator("gold", "hope", "hp", "shield", mode="before")
+    @classmethod
+    def _check_reward_num(cls, v: Any) -> int | None:
+        if v is None:
+            return None
+        return _validate_non_bool_int(v, "custom_rewards")
+
+
+class DirectorZoneNodeReq(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    id: str | None = None
+    index: str | None = None
+    x: int | None = None
+    y: int | None = None
+    pos: DirectorCoordReq | None = None
+    type: Any = "BATTLE"
+    stage: str | None = None
+    next: list[str | DirectorCoordReq] | None = None
+    zone_end: bool | None = None
+    clear_run_on_win: bool | None = None
+    ending_id: str | None = None
+    custom_rewards: DirectorCustomRewardsReq | None = None
+    story_pack_id: str | None = None
+    custom_level_id: str | None = None
+
+    @field_validator("x", "y", mode="before")
+    @classmethod
+    def _check_node_xy(cls, v: Any) -> int:
+        # Reject explicit null or bool for x/y (HTTP 422)
+        return _validate_non_bool_int(v, "node coordinate")
+
+    @model_validator(mode="after")
+    def _ensure_coord_present(self) -> "DirectorZoneNodeReq":
+        if self.pos is None:
+            if "x" in self.model_fields_set and self.x is None:
+                raise ValueError("node.x cannot be null")
+            if "y" in self.model_fields_set and self.y is None:
+                raise ValueError("node.y cannot be null")
+        return self
+
+
+class DirectorZoneDataReq(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    id: str | None = None
+    preset_id: str | None = None
+    nodes: list[DirectorZoneNodeReq] | dict[str, DirectorZoneNodeReq]
+
+
+class DirectorSpliceNodeSpecReq(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    x: int | None = None
+    y: int | None = None
+    type: Any = None
+    stage: str | None = None
+    zone_end: bool | None = None
+    clear_run_on_win: bool | None = None
+    ending_id: str | None = None
+    custom_rewards: DirectorCustomRewardsReq | None = None
+    story_pack_id: str | None = None
+    custom_level_id: str | None = None
+
+    @field_validator("x", "y", mode="before")
+    @classmethod
+    def _check_splice_xy(cls, v: Any) -> int | None:
+        if v is None:
+            return None
+        return _validate_non_bool_int(v, "splice coordinate")
+
+
 class DirectorZoneApplyReq(BaseModel):
     model_config = ConfigDict(extra="ignore")
     player_id: str | None = None
     player: str | None = None
     target_zone_idx: int
     preset_id: str | None = None
-    zone_data: dict[str, Any] | None = None
+    zone_data: DirectorZoneDataReq | None = None
     seed: str | None = None
     clear_run_on_boss: bool = False
     ending_id: str = ""
+
+    @field_validator("target_zone_idx", mode="before")
+    @classmethod
+    def _check_tz(cls, v: Any) -> int:
+        return _validate_non_bool_int(v, "target_zone_idx")
 
 
 class DirectorSpliceNodeReq(BaseModel):
@@ -58,8 +162,15 @@ class DirectorSpliceNodeReq(BaseModel):
     zone_idx: int | None = None
     from_node_id: str = ""
     template: str = "boss_shortcut"
-    node: dict[str, Any] | None = None
-    node_spec: dict[str, Any] | None = None
+    node: DirectorSpliceNodeSpecReq | None = None
+    node_spec: DirectorSpliceNodeSpecReq | None = None
+
+    @field_validator("zone_idx", mode="before")
+    @classmethod
+    def _check_zi(cls, v: Any) -> int | None:
+        if v is None:
+            return None
+        return _validate_non_bool_int(v, "zone_idx")
 
 
 class DirectorNodePatchReq(BaseModel):
@@ -70,14 +181,19 @@ class DirectorNodePatchReq(BaseModel):
     node_id: str
     type: Any = None
     stage: str | None = None
-    next: list[Any] | None = None
+    next: list[str | DirectorCoordReq] | None = None
     zone_end: bool | None = None
     clear_run_on_win: bool | None = None
     ending_id: str | None = None
-    custom_rewards: dict[str, Any] | None = None
+    custom_rewards: DirectorCustomRewardsReq | None = None
     story_pack_id: str | None = None
     custom_level_id: str | None = None
     delete: bool = False
+
+    @field_validator("zone_idx", mode="before")
+    @classmethod
+    def _check_pzi(cls, v: Any) -> int:
+        return _validate_non_bool_int(v, "zone_idx")
 
 
 class DirectorEndingReq(BaseModel):
@@ -92,8 +208,16 @@ class DirectorSeedReq(BaseModel):
     model_config = ConfigDict(extra="ignore")
     player_id: str | None = None
     player: str | None = None
-    seed: str = ""
+    seed: str | int | None = None
+    clear: bool = False
     apply_to_rules: bool = False
+
+    @field_validator("seed", mode="before")
+    @classmethod
+    def _reject_bool_seed(cls, v: Any) -> Any:
+        if isinstance(v, bool):
+            raise ValueError("seed cannot be boolean")
+        return v
 
 
 class DirectorArchiveCreateReq(BaseModel):
@@ -111,6 +235,7 @@ class DirectorConvertPackReq(BaseModel):
     pack_id: str | None = None
     name: str | None = None
     description: str | None = None
+    overwrite: bool = False
 
 
 class DirectorReplayArchiveReq(BaseModel):
@@ -118,6 +243,7 @@ class DirectorReplayArchiveReq(BaseModel):
     player_id: str | None = None
     player: str | None = None
     mode: str = "apply_map"
+    allow_fallback_pack: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -150,11 +276,16 @@ async def director_inspect_live(
 async def director_apply_zone(req: DirectorZoneApplyReq):
     async with locked_player_data(_pick_player_arg(req.player_id, req.player)) as (pid, pd):
         try:
+            zone_data_dict = (
+                req.zone_data.model_dump(exclude_unset=True)
+                if req.zone_data is not None
+                else None
+            )
             res = apply_zone_to_live_run(
                 pd,
                 req.target_zone_idx,
                 preset_id=req.preset_id,
-                zone_data=req.zone_data,
+                zone_data=zone_data_dict,
                 seed=req.seed,
                 clear_run_on_boss=req.clear_run_on_boss,
                 ending_id=req.ending_id,
@@ -172,12 +303,14 @@ async def director_apply_zone(req: DirectorZoneApplyReq):
 async def director_splice_node(req: DirectorSpliceNodeReq):
     async with locked_player_data(_pick_player_arg(req.player_id, req.player)) as (pid, pd):
         try:
+            raw_spec = req.node if req.node is not None else req.node_spec
+            spec_dict = raw_spec.model_dump(exclude_unset=True) if raw_spec is not None else None
             res = splice_node_into_live_run(
                 pd,
                 zone_idx=req.zone_idx,
                 from_node_id=req.from_node_id,
                 template=req.template,
-                node_spec=req.node if req.node is not None else req.node_spec,
+                node_spec=spec_dict,
             )
             await pd.save()
             res["player_id"] = pid
@@ -207,7 +340,15 @@ async def director_patch_node(req: DirectorNodePatchReq):
                 "delete",
             ):
                 if key in fields_set:
-                    patch[key] = getattr(req, key)
+                    val = getattr(req, key)
+                    if key == "custom_rewards" and val is not None:
+                        val = val.model_dump(exclude_unset=True)
+                    elif key == "next" and isinstance(val, list):
+                        val = [
+                            item.model_dump() if isinstance(item, BaseModel) else item
+                            for item in val
+                        ]
+                    patch[key] = val
             res = patch_live_node(
                 pd,
                 zone_idx=req.zone_idx,
@@ -250,6 +391,7 @@ async def director_set_seed(req: DirectorSeedReq):
                 pd,
                 req.seed,
                 apply_to_rules=req.apply_to_rules,
+                clear=req.clear,
             )
             if res.get("applied_to_live"):
                 await pd.save()
@@ -266,19 +408,19 @@ async def director_list_archives():
 
 @router.post("/archives")
 async def director_create_archive(req: DirectorArchiveCreateReq):
-    pid, pd = await load_player_data(_pick_player_arg(req.player_id, req.player))
-    try:
-        archive = archive_run_from_player_data(
-            pd,
-            player_id=pid,
-            title=req.title,
-            note=req.note,
-            outcome=req.outcome,
-            ending_id=req.ending_id,
-        )
-        return {"ok": True, "player_id": pid, "archive": archive}
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
+    async with locked_player_data(_pick_player_arg(req.player_id, req.player)) as (pid, pd):
+        try:
+            archive = archive_run_from_player_data(
+                pd,
+                player_id=pid,
+                title=req.title,
+                note=req.note,
+                outcome=req.outcome,
+                ending_id=req.ending_id,
+            )
+            return {"ok": True, "player_id": pid, "archive": archive}
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
 
 
 # ---------------------------------------------------------------------------
@@ -328,7 +470,10 @@ async def director_convert_archive_to_pack(
             pack_id=body.pack_id,
             name=body.name,
             description=body.description,
+            overwrite=body.overwrite,
         )
+    except FileExistsError as e:
+        raise HTTPException(status_code=409, detail=str(e))
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except KeyError as e:
@@ -343,7 +488,12 @@ async def director_replay_archive(
     body = req or DirectorReplayArchiveReq()
     async with locked_player_data(_pick_player_arg(body.player_id, body.player)) as (pid, pd):
         try:
-            res = replay_archive(archive_id, pd, mode=body.mode)
+            res = replay_archive(
+                archive_id,
+                pd,
+                mode=body.mode,
+                allow_fallback_pack=body.allow_fallback_pack,
+            )
             if res.get("applied_to_live"):
                 await pd.save()
             res["player_id"] = pid

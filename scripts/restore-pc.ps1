@@ -21,6 +21,10 @@ if (-not $ResolvedExe) {
 if (-not $ResolvedExe) {
     throw "No recorded Arknights.exe path found. Pass -ExePath '<path>\Arknights.exe'."
 }
+$ResolvedExe = $ResolvedExe.Trim().Trim('"')
+if ($ResolvedExe.StartsWith("\\") -or $ResolvedExe.StartsWith("//") -or ((Split-Path -Leaf $ResolvedExe) -ine "Arknights.exe")) {
+    throw "Invalid Arknights.exe path: $ResolvedExe"
+}
 
 $GameDir = Split-Path -Parent $ResolvedExe
 $Victim = Join-Path $GameDir "hgdownloadsdk.dll"
@@ -93,7 +97,7 @@ try {
         throw "Temporary restored copy failed x64 PE validation."
     }
     if (Test-Path -LiteralPath $Victim -PathType Leaf) {
-        [System.IO.File]::Replace($tmpVictim, $Victim, $null)
+        [System.IO.File]::Replace($tmpVictim, $Victim, [NullString]::Value)
     } else {
         Move-Item -LiteralPath $tmpVictim -Destination $Victim -Force
     }
@@ -184,3 +188,4 @@ foreach ($txt in @(
 }
 
 Write-Host "==> Official/Bilibili Windows PC client cleanly restored!" -ForegroundColor Green
+exit 0

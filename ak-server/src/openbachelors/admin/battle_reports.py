@@ -12,6 +12,7 @@ from uuid import uuid4
 
 from ..const.filepath import CHARACTER_TABLE, ROGUELIKE_TOPIC_TABLE, STAGE_TABLE
 from ..util.const_json_loader import const_json_loader
+from ..util.save_lock import player_save_lock
 from .snapshots import _atomic_write_json
 
 BATTLE_REPORTS_DIR = Path("save/studio/battle_reports")
@@ -150,6 +151,8 @@ def _summarize_report(report: dict[str, Any]) -> dict[str, Any]:
     return {
         "id": report["id"],
         "created_at": report["created_at"],
+        "player_id": report.get("player_id") or "",
+        "run_id": report.get("run_id") or "",
         "stage_id": report["stage_id"],
         "stage_code": report["stage_code"],
         "stage_name": report["stage_name"],
@@ -172,6 +175,8 @@ def save_battle_report(payload: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("Report payload must be a JSON object")
 
     stage_id = str(payload.get("stage_id") or "").strip() or "unknown_stage"
+    player_id = str(payload.get("player_id") or "").strip()
+    run_id = str(payload.get("run_id") or "").strip()
     mode = str(payload.get("mode") or "NORMAL").strip() or "NORMAL"
     duration_sec = round(_to_number(payload.get("duration_sec")), 2)
     victory = bool(payload.get("victory", True))
@@ -246,6 +251,8 @@ def save_battle_report(payload: dict[str, Any]) -> dict[str, Any]:
     report: dict[str, Any] = {
         "id": report_id,
         "created_at": created_at,
+        "player_id": player_id,
+        "run_id": run_id,
         "stage_id": stage_id,
         "stage_code": stage_code,
         "stage_name": stage_name,
@@ -261,24 +268,24 @@ def save_battle_report(payload: dict[str, Any]) -> dict[str, Any]:
         "total_dps": total_dps,
     }
 
-    _atomic_write_json(_report_path(report_id), report, allow_nan=False)
+    with player_save_lock("studio_battle_reports"):
+        _atomic_write_json(_report_path(report_id), report, allow_nan=False)
 
-    entries = [_summarize_report(report)] + [
-        e for e in _read_index() if e.get("id") != report_id
-    ]
-    pruned = entries[MAX_BATTLE_REPORTS:]
-    kept = entries[:MAX_BATTLE_REPORTS]
-
-    for old in pruned:
-        old_id = str(old.get("id") or "")
-        if not old_id:
-            continue
-        try:
-            _report_path(old_id).unlink(missing_ok=True)
-        except Exception:
-            pass
-
-    _write_index(kept)
+        entries = [_summarize_report(report)] + [
+            e for e in _read_index() if e.get("id") != report_id
+        ]
+        pruned = entries[MAX_BATTLE_REPORTS:]
+        kept = entries[:MAX_BATTLE_REPORTS]
+        # Commit index before deleting unreferenced pruned files
+        _write_index(kept)
+        for old in pruned:
+            old_id = str(old.get("id") or "")
+            if not old_id:
+                continue
+            try:
+                _report_path(old_id).unlink(missing_ok=True)
+            except Exception:
+                pass
     return report
 
 
@@ -312,30 +319,32 @@ def delete_battle_report(report_id: str) -> dict[str, Any]:
     """Delete a battle report and update index.json."""
     safe_id = _sanitize_report_id(report_id)
     path = _report_path(safe_id)
-    entries = _read_index()
-    new_entries = [e for e in entries if e.get("id") != safe_id]
-    existed = path.is_file() or (len(new_entries) != len(entries))
-    if not existed:
-        raise KeyError(f"Battle report not found: {safe_id}")
+    with player_save_lock("studio_battle_reports"):
+        entries = _read_index()
+        new_entries = [e for e in entries if e.get("id") != safe_id]
+        existed = path.is_file() or (len(new_entries) != len(entries))
+        if not existed:
+            raise KeyError(f"Battle report not found: {safe_id}")
 
-    path.unlink(missing_ok=True)
-    _write_index(new_entries)
+        _write_index(new_entries)
+        path.unlink(missing_ok=True)
     return {"ok": True, "deleted": safe_id}
 
 
 def clear_battle_reports() -> dict[str, Any]:
     """Delete all stored battle reports and reset index.json."""
     removed = 0
-    if BATTLE_REPORTS_DIR.is_dir():
-        for p in BATTLE_REPORTS_DIR.glob("*.json"):
-            if p.name == _INDEX_FILENAME:
-                continue
-            try:
-                p.unlink(missing_ok=True)
-                removed += 1
-            except Exception:
-                pass
-    _write_index([])
+    with player_save_lock("studio_battle_reports"):
+        _write_index([])
+        if BATTLE_REPORTS_DIR.is_dir():
+            for p in BATTLE_REPORTS_DIR.glob("*.json"):
+                if p.name == _INDEX_FILENAME:
+                    continue
+                try:
+                    p.unlink(missing_ok=True)
+                    removed += 1
+                except Exception:
+                    pass
     return {"ok": True, "cleared": removed}
 
 
@@ -344,12 +353,17 @@ def aggregate_reports_for_run(
     end_ts: int = 0,
     stage_ids: list[str] | None = None,
     limit: int = 30,
+    *,
+    player_id: str = "",
+    run_id: str = "",
 ) -> dict[str, Any]:
-    """Aggregate saved battle reports matching a time window and/or stage IDs."""
+    """Aggregate saved battle reports matching player_id, run_id, time window, and stage IDs."""
     safe_limit = max(1, int(limit or 30))
     start_bound = max(0, int(start_ts or 0))
     end_bound = max(0, int(end_ts or 0))
     stage_filter = {str(s).strip() for s in (stage_ids or []) if str(s).strip()}
+    want_pid = str(player_id or "").strip()
+    want_rid = str(run_id or "").strip()
 
     entries = _read_index()
     matched_reports: list[dict[str, Any]] = []
@@ -357,6 +371,14 @@ def aggregate_reports_for_run(
         rid = str(entry.get("id") or "").strip()
         if not rid:
             continue
+        if want_pid:
+            entry_pid = str(entry.get("player_id") or "").strip()
+            if entry_pid != want_pid:
+                continue
+        if want_rid:
+            entry_rid = str(entry.get("run_id") or "").strip()
+            if entry_rid != want_rid:
+                continue
         created_at = _to_int(entry.get("created_at"))
         if start_bound > 0 and created_at < start_bound:
             continue
@@ -368,6 +390,10 @@ def aggregate_reports_for_run(
         try:
             full = get_battle_report(rid)
         except (KeyError, ValueError):
+            continue
+        if want_pid and str(full.get("player_id") or "").strip() != want_pid:
+            continue
+        if want_rid and str(full.get("run_id") or "").strip() != want_rid:
             continue
         matched_reports.append(full)
         if len(matched_reports) >= safe_limit:

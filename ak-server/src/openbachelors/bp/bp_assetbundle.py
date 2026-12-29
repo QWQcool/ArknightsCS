@@ -158,12 +158,17 @@ async def download_asset(res_version, asset_filename, platform_name):
                 return DownloadAssetResult.Redirect(url=url)
 
             client = get_httpx_client()
-            req = await client.head(url)
+            head_req = await client.head(url, follow_redirects=True)
 
-            if req.status_code != 200:
+            if head_req.status_code not in (200, 405, 501):
                 return DownloadAssetResult.HttpStatusCode(status_code=404)
 
-            await download_file(url, asset_filename, asset_dirpath)
+            try:
+                await download_file(url, asset_filename, asset_dirpath)
+            except ConnectionError:
+                if head_req.status_code != 200:
+                    return DownloadAssetResult.HttpStatusCode(status_code=404)
+                raise
 
         return DownloadAssetResult.SendFile(file_path=asset_abs_filepath)
     finally:

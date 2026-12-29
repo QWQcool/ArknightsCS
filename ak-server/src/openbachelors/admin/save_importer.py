@@ -28,7 +28,7 @@ from ..const.filepath import (
 )
 from ..util.const_json_loader import const_json_loader
 from ..util.helper import get_char_num_id, is_char_id
-from .snapshots import replace_overlay_dict
+from .snapshots import replace_overlay_dict, resolve_player_storage_dir
 
 IMPORT_BACKUPS_ROOT = Path("save/import_backups")
 MAX_IMPORT_BACKUPS_PER_PLAYER = 20
@@ -884,7 +884,84 @@ def preview_save_import(
 
 
 def _backup_dir(player_id: str) -> Path:
-    return IMPORT_BACKUPS_ROOT / _safe_segment(player_id)
+    return resolve_player_storage_dir(IMPORT_BACKUPS_ROOT, player_id)
+
+
+def replace_player_save_files_atomic(
+    delta_path: Path,
+    pending_path: Path,
+    extra_path: Path,
+    delta: dict[str, Any],
+    pending_delta: dict[str, Any],
+    extra: dict[str, Any],
+) -> dict[Path, bytes | None]:
+    """Stage, validate, and commit all 3 save files together with full rollback on failure.
+
+    Returns the previous generation bytes map so callers can also roll back if
+    post-commit PlayerData parsing fails.
+    """
+    tx_id = uuid4().hex[:8]
+    triples = [
+        (Path(delta_path), delta),
+        (Path(pending_path), pending_delta),
+        (Path(extra_path), extra),
+    ]
+    staged: list[tuple[Path, Path]] = []
+    previous_bytes: dict[Path, bytes | None] = {}
+
+    try:
+        # 1. Stage and fsync all 3 serialized JSON files + verify they parse cleanly
+        for target_path, payload in triples:
+            target_path.parent.mkdir(parents=True, exist_ok=True)
+            serialized = json.dumps(payload, indent=4, ensure_ascii=False)
+            json.loads(serialized)
+            stage_path = target_path.parent / f".{target_path.name}.{tx_id}.stage"
+            with open(stage_path, "w", encoding="utf-8") as f:
+                f.write(serialized)
+                f.flush()
+                os.fsync(f.fileno())
+            staged.append((stage_path, target_path))
+
+        # 2. Capture previous generation before mutating any live file
+        for _, target_path in staged:
+            previous_bytes[target_path] = (
+                target_path.read_bytes() if target_path.is_file() else None
+            )
+
+        # 3. Commit all 3 staged files; roll back every file on any error
+        committed: list[Path] = []
+        try:
+            for stage_path, target_path in staged:
+                os.replace(stage_path, target_path)
+                committed.append(target_path)
+        except BaseException:
+            rollback_player_save_files(previous_bytes)
+            raise
+        return previous_bytes
+    finally:
+        for stage_path, _ in staged:
+            try:
+                stage_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def rollback_player_save_files(previous_bytes: dict[Path, bytes | None]) -> None:
+    """Restore previous generation bytes for all save files."""
+    for target_path, raw in previous_bytes.items():
+        try:
+            if raw is None:
+                target_path.unlink(missing_ok=True)
+            else:
+                target_path.parent.mkdir(parents=True, exist_ok=True)
+                rb_tmp = target_path.parent / f".{target_path.name}.{uuid4().hex[:8]}.rb"
+                with open(rb_tmp, "wb") as f:
+                    f.write(raw)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(rb_tmp, target_path)
+        except OSError:
+            pass
 
 
 def create_import_backup(player_id: str, player_data: Any, reason: str = "pre_import") -> dict[str, Any]:
@@ -976,6 +1053,12 @@ def load_and_validate_import_backup(player_id: str, backup_id: str) -> dict[str,
 
     if not isinstance(data, dict):
         raise ValueError("Invalid import backup: payload must be a JSON object")
+
+    owner = data.get("player_id")
+    if owner is not None and str(owner).strip() != "" and str(owner) != str(player_id):
+        raise ValueError(
+            f"Import backup '{backup_id}' belongs to player '{owner}', not '{player_id}'"
+        )
 
     fmt = data.get("format")
     if fmt is not None and fmt != "openbachelors_player_export_v1":

@@ -389,7 +389,13 @@ def apply_custom_preset(
 # ---------------------------------------------------------------------------
 
 
-def list_gacha_pools(q: str = "", rule_type: str = "", limit: int = 80) -> dict[str, Any]:
+def list_gacha_pools(
+    q: str = "",
+    rule_type: str = "",
+    limit: int = 80,
+    player_data: PlayerData | None = None,
+    player_id: str | None = None,
+) -> dict[str, Any]:
     gt = const_json_loader[GACHA_TABLE]
     gd = const_json_loader[GACHA_DATA]
     raw_pools = gt["gachaPoolClient"].copy()
@@ -437,12 +443,17 @@ def list_gacha_pools(q: str = "", rule_type: str = "", limit: int = 80) -> dict[
             }
         )
 
-    return {
+    result: dict[str, Any] = {
         "ok": True,
         "total": total,
         "rule_types": rule_types,
         "pools": pools_out,
     }
+    if player_id is not None:
+        result["player_id"] = player_id
+    if player_data is not None:
+        result["stats"] = _read_gacha_sim_stats(player_data)
+    return result
 
 
 def _default_skin_for_new_char(char_id: str, skin_table: dict[str, Any]) -> str | None:
@@ -767,10 +778,22 @@ def simulate_gacha_pull(
     }
 
 
-def reset_gacha_pity(player_data: PlayerData) -> dict[str, Any]:
-    stats = dict(_GACHA_SIM_DEFAULT)
+def get_gacha_sim_stats(player_data: PlayerData) -> dict[str, int]:
+    return _read_gacha_sim_stats(player_data)
+
+
+def reset_gacha_pity(
+    player_data: PlayerData,
+    *,
+    reset_pity_only: bool = True,
+) -> dict[str, Any]:
+    if reset_pity_only:
+        stats = _read_gacha_sim_stats(player_data)
+        stats["pity_6"] = 0
+    else:
+        stats = dict(_GACHA_SIM_DEFAULT)
     player_data.extra_save.save_obj["admin_gacha_sim"] = stats
-    return {"ok": True, "stats": stats}
+    return {"ok": True, "reset_pity_only": bool(reset_pity_only), "stats": stats}
 
 
 def update_player_currencies(

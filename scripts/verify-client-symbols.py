@@ -566,18 +566,7 @@ class Il2CppMetadata:
             off = self.methods_offset + (td.method_start + j) * self.method_stride
             if off + self.method_stride > limit:
                 break
-            if self.method_stride == 32:
-                m_ni, m_dt, _rt, _ps, _gc, m_tok, _fl, _ifl, _slot, m_pc = struct.unpack_from(
-                    "<IiiiiIHHHH", self.data, off
-                )
-            elif self.method_stride == 36:
-                m_ni, m_dt, _rt, _ps, _gc, _ca, m_tok, _fl, _ifl, _slot, m_pc = struct.unpack_from(
-                    "<IiiiiiIHHHH", self.data, off
-                )
-            else:
-                m_ni, m_dt = struct.unpack_from("<Ii", self.data, off)
-                m_tok = struct.unpack_from("<I", self.data, off + self.method_stride - 12)[0]
-                m_pc = struct.unpack_from("<H", self.data, off + self.method_stride - 2)[0]
+            m_ni, m_dt, m_tok, m_pc = _unpack_method_row(self.data, off, self.method_stride)
             out.append(MethodDef(self.read_cstr(m_ni), m_dt, m_pc, m_tok))
         return out
 
@@ -664,12 +653,257 @@ def _score_typedef_layout(
     return score
 
 
-def _detect_method_stride(version: int, methods_size: int) -> int:
+def _unpack_method_row(data: bytes, off: int, stride: int) -> tuple[int, int, int, int]:
+    if stride == 32:
+        m_ni, m_dt, _rt, _ps, _gc, m_tok, _fl, _ifl, _slot, m_pc = struct.unpack_from(
+            "<IiiiiIHHHH", data, off
+        )
+    elif stride == 36:
+        m_ni, m_dt, _rt, _ps, _gc, _ca, m_tok, _fl, _ifl, _slot, m_pc = struct.unpack_from(
+            "<IiiiiiIHHHH", data, off
+        )
+    else:
+        m_ni, m_dt = struct.unpack_from("<Ii", data, off)
+        m_tok = struct.unpack_from("<I", data, off + stride - 12)[0]
+        m_pc = struct.unpack_from("<H", data, off + stride - 2)[0]
+    return m_ni, m_dt, m_tok, m_pc
+
+
+def _is_valid_cstr(data: bytes, string_offset: int, string_size: int, idx: int, *, allow_empty: bool) -> bool:
+    if idx < 0 or idx >= string_size:
+        return False
+    start = string_offset + idx
+    end_limit = string_offset + string_size
+    end = data.find(b"\x00", start, min(end_limit, start + 512))
+    if end == -1:
+        if start + 512 < end_limit:
+            return False
+        end = end_limit
+    raw = data[start:end]
+    if not raw:
+        return allow_empty
+    for b in raw:
+        if b < 32 or b == 127:
+            return False
+    return True
+
+
+def _extract_typedef_method_range(data: bytes, off: int, layout_name: str) -> tuple[int, int]:
+    if layout_name == "std_88":
+        u = struct.unpack_from("<16i", data, off)
+        h = struct.unpack_from("<8H", data, off + 64)
+        return u[9], h[0]
+    if layout_name == "ext_92":
+        u = struct.unpack_from("<16i", data, off)
+        h = struct.unpack_from("<8H", data, off + 68)
+        return u[9], h[0]
+    if layout_name == "v24_92":
+        u = struct.unpack_from("<17i", data, off)
+        h = struct.unpack_from("<8H", data, off + 68)
+        return u[10], h[0]
+    raise ValueError(f"Unknown typedef layout: {layout_name}")
+
+
+def _score_method_layout(
+    data: bytes,
+    string_offset: int,
+    string_size: int,
+    methods_offset: int,
+    methods_size: int,
+    method_stride: int,
+    type_defs_offset: int,
+    type_defs_size: int,
+    td_layout: str,
+    td_stride: int,
+) -> int:
+    if methods_size == 0 or methods_size % method_stride != 0:
+        return -1
+    if type_defs_size == 0 or type_defs_size % td_stride != 0:
+        return -1
+    methods_count = methods_size // method_stride
+    td_count = type_defs_size // td_stride
+
+    score = 0
+    max_end = 0
+    checked_td_indices: list[int]
+    if td_count <= 256:
+        checked_td_indices = list(range(td_count))
+    else:
+        step = max(1, td_count // 224)
+        checked_td_indices = sorted(set(range(32)) | set(range(0, td_count, step)))
+
+    for td_i in checked_td_indices:
+        td_off = type_defs_offset + td_i * td_stride
+        m_start, m_cnt = _extract_typedef_method_range(data, td_off, td_layout)
+        if m_cnt == 0:
+            continue
+        if m_start < 0 or m_start + m_cnt > methods_count:
+            return -1
+        if m_start + m_cnt > max_end:
+            max_end = m_start + m_cnt
+        for m_idx in {m_start, m_start + m_cnt - 1}:
+            m_off = methods_offset + m_idx * method_stride
+            m_ni, m_dt, m_tok, m_pc = _unpack_method_row(data, m_off, method_stride)
+            if m_dt != td_i:
+                return -1
+            if not _is_valid_cstr(data, string_offset, string_size, m_ni, allow_empty=False):
+                return -1
+            score += 5
+            if (m_tok >> 24) == 0x06 and (m_tok & 0x00FFFFFF) > 0:
+                score += 4
+            else:
+                score -= 6
+            if m_pc <= 64:
+                score += 1
+            elif m_pc > 255:
+                score -= 4
+
+    # Check coverage across all typedefs when cheap enough
+    if td_count > 256:
+        for td_i in range(td_count):
+            td_off = type_defs_offset + td_i * td_stride
+            m_start, m_cnt = _extract_typedef_method_range(data, td_off, td_layout)
+            if m_cnt > 0:
+                if m_start < 0 or m_start + m_cnt > methods_count:
+                    return -1
+                if m_start + m_cnt > max_end:
+                    max_end = m_start + m_cnt
+
+    if max_end == methods_count:
+        score += 20
+    elif max_end < methods_count:
+        score -= 4
+
+    # Sample method rows directly across the methods table
+    if methods_count <= 128:
+        sample_methods = list(range(methods_count))
+    else:
+        step = max(1, methods_count // 128)
+        sample_methods = list(range(0, methods_count, step))[:128]
+    for m_idx in sample_methods:
+        m_off = methods_offset + m_idx * method_stride
+        m_ni, m_dt, m_tok, m_pc = _unpack_method_row(data, m_off, method_stride)
+        if m_dt < 0 or m_dt >= td_count:
+            return -1
+        if not _is_valid_cstr(data, string_offset, string_size, m_ni, allow_empty=False):
+            return -1
+        if (m_tok >> 24) == 0x06 and (m_tok & 0x00FFFFFF) > 0:
+            score += 4
+        else:
+            score -= 6
+        if m_pc <= 64:
+            score += 1
+        elif m_pc > 255:
+            score -= 4
+
+    return score
+
+
+def _detect_method_stride(
+    version: int,
+    methods_size: int,
+    *,
+    data: Optional[bytes] = None,
+    string_offset: int = 0,
+    string_size: int = 0,
+    methods_offset: int = 0,
+    type_defs_offset: int = 0,
+    type_defs_size: int = 0,
+) -> int:
     candidates = [32, 36, 52, 56] if version <= 26 else [32, 36]
-    for stride in candidates:
-        if methods_size % stride == 0:
-            return stride
-    raise ValueError(f"Unsupported IL2CPP v{version} methodsSize={methods_size} (no known stride matches)")
+    divisible = [stride for stride in candidates if methods_size % stride == 0]
+    if not divisible:
+        raise ValueError(f"Unsupported IL2CPP v{version} methodsSize={methods_size} (no known stride matches)")
+    if data is None or methods_size == 0:
+        return divisible[0]
+    method_stride, _td_layout, _td_stride = _detect_metadata_layouts(
+        data,
+        version,
+        string_offset,
+        string_size,
+        methods_offset,
+        methods_size,
+        type_defs_offset,
+        type_defs_size,
+    )
+    return method_stride
+
+
+def _detect_metadata_layouts(
+    data: bytes,
+    version: int,
+    string_offset: int,
+    string_size: int,
+    methods_offset: int,
+    methods_size: int,
+    type_defs_offset: int,
+    type_defs_size: int,
+) -> tuple[int, str, int]:
+    method_candidates = [32, 36, 52, 56] if version <= 26 else [32, 36]
+    td_candidates = (
+        [("v24_92", 92), ("std_88", 88), ("ext_92", 92)]
+        if version <= 26
+        else [("std_88", 88), ("ext_92", 92)]
+    )
+
+    if methods_size == 0:
+        td_layout, td_stride = _detect_typedef_layout(
+            data, version, string_offset, string_size, 0, type_defs_offset, type_defs_size
+        )
+        return method_candidates[0], td_layout, td_stride
+
+    divisible_strides = [s for s in method_candidates if methods_size % s == 0]
+    if not divisible_strides:
+        raise ValueError(f"Unsupported IL2CPP v{version} methodsSize={methods_size} (no known stride matches)")
+
+    scored: list[tuple[int, int, str, int]] = []
+    for m_stride in divisible_strides:
+        methods_count = methods_size // m_stride
+        for td_layout, td_stride in td_candidates:
+            td_score = _score_typedef_layout(
+                data,
+                string_offset,
+                string_size,
+                methods_count,
+                type_defs_offset,
+                type_defs_size,
+                td_layout,
+                td_stride,
+            )
+            if td_score < 0:
+                continue
+            m_score = _score_method_layout(
+                data,
+                string_offset,
+                string_size,
+                methods_offset,
+                methods_size,
+                m_stride,
+                type_defs_offset,
+                type_defs_size,
+                td_layout,
+                td_stride,
+            )
+            if m_score < 0:
+                continue
+            scored.append((td_score + m_score, m_stride, td_layout, td_stride))
+
+    if not scored:
+        raise ValueError(
+            f"Unsupported IL2CPP v{version} layout: methodsSize={methods_size}, "
+            f"typeDefinitionsSize={type_defs_size} (no valid method/typedef layout matched)"
+        )
+
+    scored.sort(key=lambda item: item[0], reverse=True)
+    best_score = scored[0][0]
+    top = [item for item in scored if item[0] == best_score]
+    if len(top) > 1:
+        desc = ", ".join(f"method_stride={m}/{tl}({ts})" for _, m, tl, ts in top)
+        raise ValueError(
+            f"Ambiguous IL2CPP v{version} metadata layout (score={best_score}): {desc}"
+        )
+    _, best_m_stride, best_td_layout, best_td_stride = top[0]
+    return best_m_stride, best_td_layout, best_td_stride
 
 
 def _detect_typedef_layout(
@@ -729,10 +963,15 @@ def parse_il2cpp_metadata(data: bytes) -> Il2CppMetadata:
         if off + sz > len(data):
             raise ValueError(f"Section '{label}' out of bounds: {off}+{sz} > {len(data)}")
 
-    method_stride = _detect_method_stride(version, methods_size)
-    methods_count = methods_size // method_stride
-    typedef_layout, typedef_stride = _detect_typedef_layout(
-        data, version, string_offset, string_size, methods_count, typedef_offset, typedef_size
+    method_stride, typedef_layout, typedef_stride = _detect_metadata_layouts(
+        data,
+        version,
+        string_offset,
+        string_size,
+        methods_offset,
+        methods_size,
+        typedef_offset,
+        typedef_size,
     )
 
     meta = Il2CppMetadata(

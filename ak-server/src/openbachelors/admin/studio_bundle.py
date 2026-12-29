@@ -22,7 +22,7 @@ from ..const.filepath import (
 from ..util.const_json_loader import const_json_loader
 from . import studio_chars, studio_levels, studio_roguelike, studio_stories
 from .battle_reports import list_battle_reports
-from .snapshots import _atomic_write_json
+from .snapshots import _atomic_write_json, is_rlv2_active
 from .trainer_state import trainer_state_store
 
 OPERATOR_MODS_PATH = Path("save/operator_mods.json")
@@ -378,6 +378,8 @@ def validate_studio_bundle(bundle: dict[str, Any]) -> dict[str, Any]:
         packs_raw = []
     elif len(packs_raw) > MAX_BUNDLE_ITEMS:
         packs_raw = []
+    normalized_packs: list[dict[str, Any]] = []
+    incoming_pack_ids: set[str] = set()
     for idx, p_raw in enumerate(packs_raw):
         try:
             norm = studio_roguelike._normalize_pack(p_raw, builtin=False)
@@ -385,6 +387,8 @@ def validate_studio_bundle(bundle: dict[str, Any]) -> dict[str, Any]:
             errors.append(f"roguelike_packs[{idx}]: {exc}")
             continue
         pid = norm["id"]
+        normalized_packs.append(norm)
+        incoming_pack_ids.add(pid)
         if pid in studio_roguelike.BUILTIN_PACK_IDS:
             conflicts.append({"kind": "roguelike_pack", "id": pid, "reason": "builtin"})
         elif pid in existing_packs:
@@ -405,6 +409,7 @@ def validate_studio_bundle(bundle: dict[str, Any]) -> dict[str, Any]:
         stories_raw = []
     elif len(stories_raw) > MAX_BUNDLE_ITEMS:
         stories_raw = []
+    incoming_story_ids: set[str] = set()
     for idx, s_raw in enumerate(stories_raw):
         try:
             norm = studio_stories.validate_story_pack(s_raw)
@@ -412,6 +417,7 @@ def validate_studio_bundle(bundle: dict[str, Any]) -> dict[str, Any]:
             errors.append(f"story_packs[{idx}]: {exc}")
             continue
         sid = norm["id"]
+        incoming_story_ids.add(sid)
         if sid in studio_stories.BUILTIN_STORY_IDS:
             conflicts.append({"kind": "story_pack", "id": sid, "reason": "builtin"})
         elif sid in existing_stories:
@@ -459,6 +465,8 @@ def validate_studio_bundle(bundle: dict[str, Any]) -> dict[str, Any]:
                     missing_refs.append(
                         {"kind": "skill", "id": sk, "owner": f"custom_char:{cid_prof}"}
                     )
+        for ref_err in studio_chars.validate_custom_char_catalog_refs(norm):
+            errors.append(f"custom_chars[{idx}] ({cid_prof}): {ref_err}")
         illust = norm.get("illust_png") or ""
         if illust and "openbachelors.admin.slots_and_illusts" in sys.modules:
             from . import slots_and_illusts
@@ -473,6 +481,7 @@ def validate_studio_bundle(bundle: dict[str, Any]) -> dict[str, Any]:
         levels_raw = []
     elif len(levels_raw) > MAX_BUNDLE_ITEMS:
         levels_raw = []
+    incoming_level_ids: set[str] = set()
     for idx, lv_raw in enumerate(levels_raw):
         try:
             norm = studio_levels.validate_aklevel(lv_raw)
@@ -480,6 +489,7 @@ def validate_studio_bundle(bundle: dict[str, Any]) -> dict[str, Any]:
             errors.append(f"custom_levels[{idx}]: {exc}")
             continue
         lid = norm["id"]
+        incoming_level_ids.add(lid)
         if lid in studio_levels.BUILTIN_LEVEL_IDS:
             conflicts.append({"kind": "custom_level", "id": lid, "reason": "builtin"})
         elif lid in existing_levels:
@@ -491,6 +501,34 @@ def validate_studio_bundle(bundle: dict[str, Any]) -> dict[str, Any]:
                     missing_refs.append(
                         {"kind": "enemy", "id": eid, "owner": f"level:{lid}"}
                     )
+
+    # 3c. Cross-reference audit for roguelike pack node story_pack_id & custom_level_id
+    avail_story_ids = existing_stories | set(studio_stories.BUILTIN_STORY_IDS) | incoming_story_ids
+    avail_level_ids = existing_levels | set(studio_levels.BUILTIN_LEVEL_IDS) | incoming_level_ids
+    avail_pack_ids = existing_packs | set(studio_roguelike.BUILTIN_PACK_IDS) | incoming_pack_ids
+    is_campaign_bundle = str(bundle.get("bundle_type") or "").strip().lower() == "campaign"
+    for norm in normalized_packs:
+        pid = norm["id"]
+        for z in norm["zones"]:
+            for n in z["nodes"]:
+                ref_sid = str(n.get("story_pack_id") or "").strip()
+                if ref_sid and ref_sid not in avail_story_ids:
+                    missing_refs.append(
+                        {"kind": "story_pack", "id": ref_sid, "owner": f"pack:{pid}"}
+                    )
+                    if is_campaign_bundle:
+                        errors.append(
+                            f"Campaign pack '{pid}' references missing story_pack_id: {ref_sid}"
+                        )
+                ref_lid = str(n.get("custom_level_id") or "").strip()
+                if ref_lid and ref_lid not in avail_level_ids:
+                    missing_refs.append(
+                        {"kind": "custom_level", "id": ref_lid, "owner": f"pack:{pid}"}
+                    )
+                    if is_campaign_bundle:
+                        errors.append(
+                            f"Campaign pack '{pid}' references missing custom_level_id: {ref_lid}"
+                        )
 
     # 4. operator_mods
     mods_raw = payload.get("operator_mods")
@@ -540,6 +578,15 @@ def validate_studio_bundle(bundle: dict[str, Any]) -> dict[str, Any]:
             ]
             if unknown_rule_keys:
                 warnings.append(f"Ignored unknown runtime_rules keys: {sorted(unknown_rule_keys)}")
+            active_pid = str(rules_raw.get("active_pack_id") or "").strip()
+            if active_pid and active_pid not in avail_pack_ids:
+                missing_refs.append(
+                    {"kind": "roguelike_pack", "id": active_pid, "owner": "runtime_rules"}
+                )
+                if is_campaign_bundle:
+                    errors.append(
+                        f"Campaign runtime_rules.active_pack_id references missing pack: {active_pid}"
+                    )
 
     counts = {
         "roguelike_packs": len(packs_raw),
@@ -564,24 +611,27 @@ def validate_studio_bundle(bundle: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def import_studio_bundle(
+def _import_studio_bundle_with_txn(
     bundle: dict[str, Any],
+    *,
     mode: str = "merge",
     dry_run: bool = False,
     trigger_reload: bool = True,
+    txn: _FileRollbackTxn | None = None,
+    audit: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Validate and import an akbundle/v1 bundle in merge or overwrite mode."""
+    """Validate and import an akbundle/v1 bundle using an optional caller-owned rollback transaction."""
     use_mode = str(mode or "merge").strip().lower()
     if use_mode not in ("merge", "overwrite"):
         raise ValueError(f"Invalid import mode: {mode!r} (expected 'merge' or 'overwrite')")
 
-    audit = validate_studio_bundle(bundle)
-    if dry_run or not audit["ok"]:
+    effective_audit = audit if audit is not None else validate_studio_bundle(bundle)
+    if dry_run or not effective_audit["ok"]:
         return {
-            "ok": bool(audit["ok"]),
+            "ok": bool(effective_audit["ok"]),
             "dry_run": bool(dry_run),
             "mode": use_mode,
-            "audit": audit,
+            "audit": effective_audit,
             "imported": {},
             "skipped": {},
             "reload_queued": False,
@@ -603,7 +653,8 @@ def import_studio_bundle(
         "operator_mods": [],
     }
 
-    txn = _FileRollbackTxn()
+    owns_txn = txn is None
+    active_txn = txn if txn is not None else _FileRollbackTxn()
     tech_imported = False
     rules_imported = False
     try:
@@ -618,7 +669,7 @@ def import_studio_bundle(
             if pid in existing_packs and use_mode == "merge":
                 skipped["roguelike_packs"].append(pid)
                 continue
-            txn.track(studio_roguelike._pack_file(pid))
+            active_txn.track(studio_roguelike._pack_file(pid))
             studio_roguelike.save_pack(norm)
             existing_packs.add(pid)
             imported["roguelike_packs"].append(pid)
@@ -634,12 +685,12 @@ def import_studio_bundle(
             if sid in existing_stories and use_mode == "merge":
                 skipped["story_packs"].append(sid)
                 continue
-            txn.track(studio_stories._story_file(sid))
+            active_txn.track(studio_stories._story_file(sid))
             studio_stories.save_story(norm)
             existing_stories.add(sid)
             imported["story_packs"].append(sid)
 
-        # 3. custom_chars
+        # 3. custom_chars (shared catalog reference validation enforced via save_custom_char)
         existing_chars = _existing_user_char_ids()
         for c_raw in payload.get("custom_chars") or []:
             norm = studio_chars.validate_custom_char_pack(c_raw)
@@ -650,12 +701,12 @@ def import_studio_bundle(
             if cid_prof in existing_chars and use_mode == "merge":
                 skipped["custom_chars"].append(cid_prof)
                 continue
-            # Persist validated profile directly (save_custom_char validates refs when tables loaded)
-            norm["builtin"] = False
-            norm["updated_at"] = int(time.time())
+            ref_errors = studio_chars.validate_custom_char_catalog_refs(norm)
+            if ref_errors:
+                raise ValueError(f"custom_char '{cid_prof}': {'; '.join(ref_errors)}")
             char_path = studio_chars._char_file(cid_prof)
-            txn.track(char_path)
-            _atomic_write_json(char_path, norm)
+            active_txn.track(char_path)
+            studio_chars.save_custom_char(norm)
             existing_chars.add(cid_prof)
             imported["custom_chars"].append(cid_prof)
 
@@ -670,7 +721,7 @@ def import_studio_bundle(
             if lid in existing_levels and use_mode == "merge":
                 skipped["custom_levels"].append(lid)
                 continue
-            txn.track(studio_levels._level_file(lid))
+            active_txn.track(studio_levels._level_file(lid))
             studio_levels.save_level(norm)
             existing_levels.add(lid)
             imported["custom_levels"].append(lid)
@@ -691,7 +742,7 @@ def import_studio_bundle(
                     imported["operator_mods"].append(cid_s)
                     changed = True
                 if changed:
-                    txn.track(_mods_store_path())
+                    active_txn.track(_mods_store_path())
                     store["mods"] = cur_mods
                     store["revision"] = int(store.get("revision") or 0) + 1
                     _save_mods_store(store)
@@ -704,7 +755,7 @@ def import_studio_bundle(
             incoming_ids = {
                 str(tid) for tid in tech_raw if str(tid) in studio_roguelike.TECH_NODE_IDS
             }
-            txn.track(studio_roguelike.TECH_TREE_PATH)
+            active_txn.track(studio_roguelike.TECH_TREE_PATH)
             if use_mode == "overwrite":
                 studio_roguelike.update_tech_tree(enabled_ids=sorted(incoming_ids))
             else:
@@ -724,7 +775,7 @@ def import_studio_bundle(
                     if k in studio_roguelike.DEFAULT_STUDIO_RULES
                 }
                 if patch:
-                    txn.track(studio_roguelike.STUDIO_RULES_PATH)
+                    active_txn.track(studio_roguelike.STUDIO_RULES_PATH)
                     if use_mode == "overwrite":
                         full = dict(studio_roguelike.DEFAULT_STUDIO_RULES)
                         full.update(patch)
@@ -733,7 +784,8 @@ def import_studio_bundle(
                         studio_roguelike.update_studio_rules(patch)
                     rules_imported = True
     except Exception:
-        txn.rollback()
+        if owns_txn:
+            active_txn.rollback()
         raise
 
     reload_queued = False
@@ -748,7 +800,7 @@ def import_studio_bundle(
         "ok": True,
         "dry_run": False,
         "mode": use_mode,
-        "audit": audit,
+        "audit": effective_audit,
         "imported": {
             **imported,
             "tech_tree_updated": tech_imported,
@@ -759,9 +811,30 @@ def import_studio_bundle(
     }
 
 
-def get_studio_runtime_payload() -> dict[str, Any]:
+def import_studio_bundle(
+    bundle: dict[str, Any],
+    mode: str = "merge",
+    dry_run: bool = False,
+    trigger_reload: bool = True,
+) -> dict[str, Any]:
+    """Validate and import an akbundle/v1 bundle in merge or overwrite mode."""
+    return _import_studio_bundle_with_txn(
+        bundle,
+        mode=mode,
+        dry_run=dry_run,
+        trigger_reload=trigger_reload,
+    )
+
+
+def get_studio_runtime_payload(
+    player_id: str | None = None,
+    run_id: str | None = None,
+) -> dict[str, Any]:
     """Build the locked /api/admin/studio/runtime payload for native DLL consumption."""
-    story_state = studio_stories.get_story_state()
+    story_state = studio_stories.get_effective_story_runtime(
+        player_id=player_id,
+        run_id=run_id,
+    )
     return {
         "ok": True,
         "revision": int(story_state.get("revision") or 0),
@@ -823,16 +896,12 @@ def _has_active_rlv2_run(player_data: Any) -> bool:
     if player_data is None:
         return False
     try:
-        cur = player_data["rlv2"]["current"]
+        rlv2 = player_data["rlv2"]
+        cur = rlv2["current"] if rlv2 is not None and "current" in rlv2 else None
         if cur is None:
             return False
-        game = studio_roguelike._copy_mapping(studio_roguelike._mget(cur, "game"))
-        if not game:
-            return False
-        player = studio_roguelike._copy_mapping(studio_roguelike._mget(cur, "player"))
-        if player.get("state") == "NONE":
-            return False
-        return True
+        cur_plain = cur.copy() if hasattr(cur, "copy") else cur
+        return is_rlv2_active(cur_plain)
     except Exception:
         return False
 
@@ -912,19 +981,22 @@ def export_campaign_bundle(
     pack = studio_roguelike.get_pack(pack_id)
     resolved_pack_id = str(pack.get("id") or pack_id)
 
-    stories: list[dict[str, Any]] = []
-    for sid in info["story_ids"]:
-        try:
-            stories.append(studio_stories.get_story(sid))
-        except (KeyError, ValueError):
-            continue
+    missing_parts: list[str] = []
+    if info["missing_story_ids"]:
+        missing_parts.append(f"stories={info['missing_story_ids']}")
+    if info["missing_level_ids"]:
+        missing_parts.append(f"levels={info['missing_level_ids']}")
+    if missing_parts:
+        raise ValueError(
+            f"Campaign pack '{resolved_pack_id}' has unresolved dependencies: {', '.join(missing_parts)}"
+        )
 
-    levels: list[dict[str, Any]] = []
-    for lid in info["level_ids"]:
-        try:
-            levels.append(studio_levels.get_level(lid))
-        except (KeyError, ValueError):
-            continue
+    stories: list[dict[str, Any]] = [
+        studio_stories.get_story(sid) for sid in info["story_ids"]
+    ]
+    levels: list[dict[str, Any]] = [
+        studio_levels.get_level(lid) for lid in info["level_ids"]
+    ]
 
     payload: dict[str, Any] = {
         "roguelike_packs": [pack],
@@ -970,55 +1042,88 @@ def activate_campaign_bundle(
     player_data: Any = None,
     apply_live: bool = False,
 ) -> dict[str, Any]:
-    """Import a campaign bundle, activate its entry pack, auto-bind carrier levels, and optionally apply live."""
-    import_res = import_studio_bundle(
-        bundle,
-        mode="merge",
-        dry_run=False,
-        trigger_reload=True,
-    )
-    if not import_res.get("ok"):
+    """Validate, atomically import, activate entry pack, bind installed carriers, and optionally apply live."""
+    audit = validate_studio_bundle(bundle)
+    if not audit["ok"]:
         return {
             "ok": False,
             "entry_pack_id": "",
-            "import_result": import_res,
+            "import_result": {
+                "ok": False,
+                "dry_run": False,
+                "mode": "merge",
+                "audit": audit,
+                "imported": {},
+                "skipped": {},
+                "reload_queued": False,
+            },
             "bound_carriers": [],
             "live_applied": False,
             "live_zone_count": 0,
             "live_node_count": 0,
             "warnings": [],
-            "errors": list((import_res.get("audit") or {}).get("errors") or []),
+            "errors": list(audit.get("errors") or []),
         }
 
+    # Resolve & validate entry_pack_id BEFORE writing any files!
     campaign_meta = bundle.get("campaign_meta") if isinstance(bundle.get("campaign_meta"), dict) else {}
     entry_pack_id = str(campaign_meta.get("entry_pack_id") or "").strip()
     payload_packs = (bundle.get("payload") or {}).get("roguelike_packs") or []
-    if not entry_pack_id and isinstance(payload_packs, list) and payload_packs:
-        first_pack = payload_packs[0]
-        if isinstance(first_pack, dict):
-            entry_pack_id = str(first_pack.get("id") or "").strip()
+    incoming_pack_map: dict[str, dict[str, Any]] = {}
+    if isinstance(payload_packs, list):
+        for p_raw in payload_packs:
+            if isinstance(p_raw, dict):
+                norm_p = studio_roguelike._normalize_pack(p_raw, builtin=False)
+                incoming_pack_map[norm_p["id"]] = norm_p
+                if not entry_pack_id:
+                    entry_pack_id = norm_p["id"]
     if not entry_pack_id:
         raise ValueError("Campaign bundle does not specify an entry_pack_id or roguelike pack")
     entry_pack_id = studio_roguelike._sanitize_pack_id(entry_pack_id)
 
-    rules = studio_roguelike.update_studio_rules({"active_pack_id": entry_pack_id})
+    installed_pack_ids = _existing_user_pack_ids() | set(studio_roguelike.BUILTIN_PACK_IDS)
+    if entry_pack_id not in incoming_pack_map and entry_pack_id not in installed_pack_ids:
+        raise ValueError(
+            f"Campaign entry_pack_id '{entry_pack_id}' does not exist in bundle or installed packs"
+        )
 
-    # Collect pack candidates (installed pack + incoming bundle pack) to bind node custom_level_id -> carrier stage
-    candidate_packs: list[dict[str, Any]] = []
+    # Pre-validate live run theme compatibility before persisting any files
+    if apply_live and _has_active_rlv2_run(player_data):
+        if entry_pack_id in installed_pack_ids:
+            effective_pack_preview = studio_roguelike.get_pack(entry_pack_id)
+        else:
+            effective_pack_preview = incoming_pack_map[entry_pack_id]
+        live_game = studio_roguelike._copy_mapping(
+            studio_roguelike._mget(player_data["rlv2"]["current"], "game")
+        )
+        live_theme = str(live_game.get("theme") or "").strip()
+        pack_theme = str(effective_pack_preview.get("theme") or "").strip()
+        if live_theme and pack_theme and live_theme != pack_theme:
+            raise ValueError(
+                f"Campaign entry pack '{entry_pack_id}' theme ({pack_theme}) does not match active run theme ({live_theme})"
+            )
+
+    # Run import + rules activation + carrier binding under ONE shared rollback transaction
+    txn = _FileRollbackTxn()
     try:
-        candidate_packs.append(studio_roguelike.get_pack(entry_pack_id))
-    except (KeyError, ValueError):
-        pass
-    for p_raw in payload_packs:
-        if isinstance(p_raw, dict) and str(p_raw.get("id") or "").strip() == entry_pack_id:
-            candidate_packs.append(p_raw)
-            break
+        import_res = _import_studio_bundle_with_txn(
+            bundle,
+            mode="merge",
+            dry_run=False,
+            trigger_reload=False,
+            txn=txn,
+            audit=audit,
+        )
+        txn.track(studio_roguelike.STUDIO_RULES_PATH)
+        rules = studio_roguelike.update_studio_rules({"active_pack_id": entry_pack_id})
 
-    bound_carriers: list[dict[str, Any]] = []
-    warnings: list[str] = []
-    seen_binds: set[tuple[str, str]] = set()
-    for pack_obj in candidate_packs:
-        for z in pack_obj.get("zones") or []:
+        # Bind carrier levels EXCLUSIVELY from the installed entry pack selected by merge semantics
+        installed_pack = studio_roguelike.get_pack(entry_pack_id)
+        txn.track(studio_levels.LEVEL_RUNTIME_PATH)
+        bound_carriers: list[dict[str, Any]] = []
+        warnings: list[str] = []
+        seen_binds: set[tuple[str, str]] = set()
+        for z in installed_pack.get("zones") or []:
             if not isinstance(z, dict):
                 continue
             for node in z.get("nodes") or []:
@@ -1047,14 +1152,25 @@ def activate_campaign_bundle(
                         f"Failed to bind custom_level_id '{lid}' to stage '{stage_id}': {exc}"
                     )
 
-    live_applied = False
-    live_zone_count = 0
-    live_node_count = 0
-    if apply_live and _has_active_rlv2_run(player_data):
-        _, live_zone_count, live_node_count = studio_roguelike.apply_pack_to_player_data(
-            player_data, entry_pack_id
-        )
-        live_applied = True
+        live_applied = False
+        live_zone_count = 0
+        live_node_count = 0
+        if apply_live and _has_active_rlv2_run(player_data):
+            _, live_zone_count, live_node_count = studio_roguelike.apply_pack_to_player_data(
+                player_data, entry_pack_id
+            )
+            live_applied = True
+    except Exception:
+        txn.rollback()
+        raise
+
+    reload_queued = False
+    try:
+        trainer_state_store.update_state({"command": "reload_illusts"})
+        reload_queued = True
+    except Exception:
+        pass
+    import_res["reload_queued"] = reload_queued
 
     return {
         "ok": True,

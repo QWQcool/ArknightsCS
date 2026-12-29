@@ -205,15 +205,21 @@ export default function StudioReportsView() {
       if (!reportId) return;
       const targetId = String(reportId);
       const reqSeq = ++detailSeqRef.current;
+      const selectionChanged = selectedIdRef.current !== targetId;
       setSelectedId(targetId);
       selectedIdRef.current = targetId;
+      if (selectionChanged) {
+        setSelectedReport(null);
+      }
       setLoadingDetail(true);
       try {
         const data = await api<any>(`/api/admin/reports/${encodeURIComponent(targetId)}`);
         if (reqSeq !== detailSeqRef.current || selectedIdRef.current !== targetId) return;
-        setSelectedReport(data.report || data);
+        const reportObj = data.report || data;
+        setSelectedReport(reportObj ? { ...reportObj, id: String(reportObj.id || reportObj.report_id || targetId) } : null);
       } catch (e: any) {
         if (reqSeq !== detailSeqRef.current || selectedIdRef.current !== targetId) return;
+        setSelectedReport(null);
         if (!silent) toast(`读取战报详情失败: ${e.message}`, "err");
       } finally {
         if (reqSeq === detailSeqRef.current) setLoadingDetail(false);
@@ -256,8 +262,12 @@ export default function StudioReportsView() {
       if (!archiveId) return;
       const targetId = String(archiveId);
       const reqSeq = ++cardSeqRef.current;
+      const selectionChanged = selectedArchiveIdRef.current !== targetId;
       setSelectedArchiveId(targetId);
       selectedArchiveIdRef.current = targetId;
+      if (selectionChanged) {
+        setSelectedCard(null);
+      }
       setLoadingCard(true);
       try {
         const card = await getDirectorReportCard(targetId);
@@ -265,6 +275,7 @@ export default function StudioReportsView() {
         setSelectedCard(card);
       } catch (e: any) {
         if (reqSeq !== cardSeqRef.current || selectedArchiveIdRef.current !== targetId) return;
+        setSelectedCard(null);
         if (!silent) toast(`读取整局战报卡失败: ${e.message}`, "err");
       } finally {
         if (reqSeq === cardSeqRef.current) setLoadingCard(false);
@@ -304,7 +315,9 @@ export default function StudioReportsView() {
   }, [refreshTick, loadReports, loadArchives]);
 
   const handleDeleteReport = async (reportId: string) => {
-    if (!reportId) return;
+    if (!reportId || !selectedReport || selectedReport.id !== selectedId || reportId !== selectedId) {
+      return;
+    }
     try {
       await api(`/api/admin/reports/${encodeURIComponent(reportId)}`, { method: "DELETE" });
       toast("已删除战报", "ok");
@@ -458,6 +471,9 @@ export default function StudioReportsView() {
       endingMeta,
     };
   }, [selectedCard]);
+
+  const matchedReport =
+    selectedReport && selectedReport.id === selectedId ? selectedReport : null;
 
   return (
     <div className="flex flex-col gap-4 pb-6">
@@ -613,28 +629,29 @@ export default function StudioReportsView() {
           {/* Right: Report Detail Breakdown */}
           <Panel
             title={
-              selectedReport
-                ? `${selectedReport.stage_code || selectedReport.stage_id || "--"}${
-                    selectedReport.stage_name &&
-                    selectedReport.stage_name !==
-                      (selectedReport.stage_code || selectedReport.stage_id)
-                      ? ` · ${selectedReport.stage_name}`
+              matchedReport
+                ? `${matchedReport.stage_code || matchedReport.stage_id || "--"}${
+                    matchedReport.stage_name &&
+                    matchedReport.stage_name !==
+                      (matchedReport.stage_code || matchedReport.stage_id)
+                      ? ` · ${matchedReport.stage_name}`
                       : ""
                   }`
                 : "干员 DPS 构成与治疗 / 承伤明细"
             }
-            code={selectedReport ? selectedReport.mode || "NORMAL" : "DETAIL"}
-            accent={selectedReport ? (isVictory(selectedReport) ? "emerald" : "crimson") : "none"}
+            code={matchedReport ? matchedReport.mode || "NORMAL" : "DETAIL"}
+            accent={matchedReport ? (isVictory(matchedReport) ? "emerald" : "crimson") : "none"}
             actions={
-              selectedReport && (
+              matchedReport && (
                 <div className="flex items-center gap-2">
-                  <Badge tone={isVictory(selectedReport) ? "emerald" : "crimson"}>
-                    {isVictory(selectedReport) ? "MISSION ACCOMPLISHED" : "MISSION FAILED"}
+                  <Badge tone={isVictory(matchedReport) ? "emerald" : "crimson"}>
+                    {isVictory(matchedReport) ? "MISSION ACCOMPLISHED" : "MISSION FAILED"}
                   </Badge>
                   <Button
                     variant="danger"
                     size="xs"
-                    onClick={() => void handleDeleteReport(selectedReport.id)}
+                    disabled={loadingDetail || matchedReport.id !== selectedId}
+                    onClick={() => void handleDeleteReport(matchedReport.id)}
                   >
                     <Trash2 size={11} />
                     删除此战报
@@ -644,11 +661,21 @@ export default function StudioReportsView() {
             }
             bodyClassName="flex flex-col gap-4"
           >
-            {!selectedReport || !detailComputed ? (
+            {!matchedReport || !detailComputed ? (
               <EmptyState
                 icon={<BarChart3 size={24} />}
-                title={loadingDetail ? "正在读取战报详情..." : "未选择战报"}
-                description="请从左侧列表选择一份战斗战报，查看每位干员的伤害类型分布、治疗量与承伤数据。"
+                title={
+                  loadingDetail
+                    ? "正在读取战报详情..."
+                    : selectedId
+                      ? "战报详情加载失败"
+                      : "未选择战报"
+                }
+                description={
+                  selectedId && !loadingDetail
+                    ? "未能加载当前选中战报的详情，请重试或选择其他战报。"
+                    : "请从左侧列表选择一份战斗战报，查看每位干员的伤害类型分布、治疗量与承伤数据。"
+                }
               />
             ) : (
               <>
@@ -705,9 +732,9 @@ export default function StudioReportsView() {
                       </span>
                     ))}
                   </div>
-                  {selectedReport.note && (
+                  {matchedReport.note && (
                     <span className="text-[11px] text-[var(--text-muted)]">
-                      备注：{selectedReport.note}
+                      备注：{matchedReport.note}
                     </span>
                   )}
                 </div>

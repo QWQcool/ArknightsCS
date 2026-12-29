@@ -141,11 +141,12 @@ export default function BoxSaveView() {
   const [boxChars, setBoxChars] = useState<BoxCharItem[]>([]);
   const [boxLoading, setBoxLoading] = useState<boolean>(false);
   const [editingChar, setEditingChar] = useState<BoxCharItem | null>(null);
+  const [editingPlayerId, setEditingPlayerId] = useState<string>("");
   const [editEvolve, setEditEvolve] = useState<string>("2");
   const [editLevel, setEditLevel] = useState<string>("90");
   const [editPotential, setEditPotential] = useState<string>("5");
   const [editSkillLv, setEditSkillLv] = useState<string>("7");
-  const [editSpec, setEditSpec] = useState<string>("3");
+  const [editSpec, setEditSpec] = useState<string>("");
 
   // Right: Save I/O
   const [importMode, setImportMode] = useState<"strict" | "merge">("strict");
@@ -210,6 +211,11 @@ export default function BoxSaveView() {
   );
 
   useEffect(() => {
+    setEditingChar(null);
+    setEditingPlayerId("");
+  }, [playerId]);
+
+  useEffect(() => {
     setPreview(null);
     setFullRestoreOnly(false);
     setFullOnlyFmtName("");
@@ -248,36 +254,56 @@ export default function BoxSaveView() {
     }
   };
 
+  const closeEditModal = () => {
+    setEditingChar(null);
+    setEditingPlayerId("");
+  };
+
   const openEditModal = (c: BoxCharItem) => {
     setEditingChar(c);
+    setEditingPlayerId(playerId);
     setEditEvolve(String(c.evolvePhase ?? 2));
     setEditLevel(String(c.level ?? 90));
     setEditPotential(String(c.potentialRank ?? 0));
     setEditSkillLv(String(c.mainSkillLvl ?? 7));
-    setEditSpec("3");
+    setEditSpec("");
   };
 
   const handleConfirmCharEdit = async () => {
     if (!editingChar) return;
+    if (!editingPlayerId || editingPlayerId !== playerId) {
+      closeEditModal();
+      toast("当前玩家存档已切换，已取消本次干员编辑", "warn");
+      return;
+    }
     const reqEpoch = getPlayerEpoch();
-    const reqPlayer = playerId;
+    const reqPlayer = editingPlayerId;
+    const payload: Record<string, unknown> = {
+      player_id: reqPlayer,
+      char_id: editingChar.char_id,
+      evolvePhase: Number.parseInt(editEvolve, 10),
+      level: Number.parseInt(editLevel, 10),
+      potentialRank: Number.parseInt(editPotential, 10),
+      mainSkillLvl: Number.parseInt(editSkillLv, 10),
+    };
+    const trimmedSpec = editSpec.trim();
+    if (trimmedSpec !== "") {
+      const parsedSpec = Number.parseInt(trimmedSpec, 10);
+      if (Number.isNaN(parsedSpec) || parsedSpec < 0 || parsedSpec > 3) {
+        toast("批量专精等级必须为 0 – 3，或选择保持原样", "warn");
+        return;
+      }
+      payload.specializeLevel = parsedSpec;
+    }
     setBusy("edit-char");
     try {
       await api("/api/admin/player/char", {
         method: "POST",
-        body: {
-          player_id: reqPlayer,
-          char_id: editingChar.char_id,
-          evolvePhase: Number.parseInt(editEvolve, 10),
-          level: Number.parseInt(editLevel, 10),
-          potentialRank: Number.parseInt(editPotential, 10),
-          mainSkillLvl: Number.parseInt(editSkillLv, 10),
-          specializeLevel: Number.parseInt(editSpec, 10),
-        },
+        body: payload,
       });
       if (isStaleEpoch(reqEpoch, reqPlayer)) return;
       toast(`已修改 ${editingChar.name} (${editingChar.char_id})`, "ok");
-      setEditingChar(null);
+      closeEditModal();
       await searchBoxChars();
     } catch (e) {
       if (isStaleEpoch(reqEpoch, reqPlayer)) return;
@@ -296,6 +322,9 @@ export default function BoxSaveView() {
         `/api/admin/player/export${qp({ player_id: reqPlayer })}`,
       );
       if (isStaleEpoch(reqEpoch, reqPlayer)) return;
+      if (!data || typeof data !== "object" || Array.isArray(data) || Object.keys(data).length === 0) {
+        throw new Error("服务端返回了空的存档数据");
+      }
       const text = JSON.stringify(data, null, 2);
       setSaveJsonText(text);
       setPreview(null);
@@ -756,13 +785,13 @@ export default function BoxSaveView() {
       {/* Operator Edit Modal */}
       <Modal
         open={Boolean(editingChar)}
-        onClose={() => setEditingChar(null)}
+        onClose={closeEditModal}
         title={`编辑干员练度 — ${editingChar?.name || ""}`}
-        code={editingChar?.char_id}
+        code={editingChar ? `${editingPlayerId || playerId} · ${editingChar.char_id}` : undefined}
         widthClass="max-w-md"
         footer={
           <>
-            <Button variant="ghost" size="sm" onClick={() => setEditingChar(null)}>
+            <Button variant="ghost" size="sm" onClick={closeEditModal}>
               取消
             </Button>
             <Button
@@ -817,15 +846,18 @@ export default function BoxSaveView() {
               onChange={(e) => setEditSkillLv(e.target.value)}
             />
           </Field>
-          <Field label="全部技能专精" hint="0 – 3" className="col-span-2">
-            <Input
-              type="number"
+          <Field label="批量专精覆写" hint="默认保持原样（选择 0–3 会解锁全部技能）" className="col-span-2">
+            <Select
               mono
-              min={0}
-              max={3}
               value={editSpec}
               onChange={(e) => setEditSpec(e.target.value)}
-            />
+            >
+              <option value="">保持现有专精与技能解锁（不修改）</option>
+              <option value="0">全部技能设为 0 专精（批量覆写）</option>
+              <option value="1">全部技能设为 专精 I（批量覆写）</option>
+              <option value="2">全部技能设为 专精 II（批量覆写）</option>
+              <option value="3">全部技能设为 专精 III（批量覆写）</option>
+            </Select>
           </Field>
         </div>
       </Modal>

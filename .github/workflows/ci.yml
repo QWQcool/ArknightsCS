@@ -28,12 +28,26 @@ jobs:
       - name: Install Python test dependencies
         run: python -m pip install --upgrade pip pytest lief
 
-      - name: Typecheck and build React Web GM (ak-web-ui)
+      - name: Install React Web GM dependencies (ak-web-ui)
         working-directory: ak-web-ui
+        shell: pwsh
         run: |
           npm ci
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Typecheck React Web GM (ak-web-ui)
+        working-directory: ak-web-ui
+        shell: pwsh
+        run: |
           npm run typecheck
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build React Web GM (ak-web-ui)
+        working-directory: ak-web-ui
+        shell: pwsh
+        run: |
           npm run build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Syntax-check Web GM JavaScript
         shell: pwsh
@@ -98,6 +112,27 @@ jobs:
             exit 1
           }
           Write-Host "[OK] ak-launcher-ui (incl. vendor/spine-webgl.js) passed node --check ($($jsFiles.Count) JS files) and zero external URLs/xmlns ($($uiFiles.Count) text files)"
+
+      - name: Syntax-check and verify Companion UI (ak-ui) is 100% offline
+        shell: pwsh
+        run: |
+          $jsFiles = @(Get-ChildItem -Path "ak-ui" -Include "*.js","*.mjs" -Recurse -File)
+          if ($jsFiles.Count -eq 0) {
+            Write-Host "No JS files found in ak-ui" -ForegroundColor Red
+            exit 1
+          }
+          foreach ($f in $jsFiles) {
+            node --check $f.FullName
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+          }
+          $uiFiles = @(Get-ChildItem -Path "ak-ui" -Include "*.html","*.css","*.js","*.mjs","*.json","*.svg" -Recurse -File)
+          $hits = Select-String -Path ($uiFiles.FullName) -Pattern "https?://(?!127\.0\.0\.1(?::\d+)?\b|localhost(?::\d+)?\b)|xmlns"
+          if ($hits) {
+            Write-Host "Unexpected external URL(s) or xmlns reference(s) found in ak-ui:" -ForegroundColor Red
+            $hits | ForEach-Object { Write-Host "  $($_.Path):$($_.LineNumber): $($_.Line.Trim())" }
+            exit 1
+          }
+          Write-Host "[OK] ak-ui passed node --check ($($jsFiles.Count) JS files) and zero external URLs/xmlns ($($uiFiles.Count) text files)"
 
       - name: Compile-check Python helper scripts
         run: python -m py_compile scripts/import-save.py scripts/sync-gamedata.py scripts/verify-client-symbols.py scripts/extract-ak-assets.py
@@ -182,3 +217,69 @@ jobs:
               assert not bad, f'{path.name} has unexpected dynamic runtime deps: {bad}'
               print(f'[OK] {path.name}: {path.stat().st_size/1024:.1f} KB, exports={sorted(exports)}, imports={imports}')
           "@
+
+  companion-build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install lief
+        run: python -m pip install --upgrade pip lief
+
+      - name: Verify Rust MSVC toolchain
+        shell: pwsh
+        run: |
+          rustc --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run ak-companion unit tests (locked)
+        shell: pwsh
+        run: |
+          cargo test --locked --manifest-path ak-companion/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build ak-companion release binary (locked, embedded resources required)
+        shell: pwsh
+        env:
+          AK_REQUIRE_RESOURCES: "1"
+        run: |
+          cargo build --release --locked --manifest-path ak-companion/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify companion PE32+ x64, embedded icon/version resources, and static WebView2 loader
+        shell: pwsh
+        run: |
+          $verifyPy = @'
+          from pathlib import Path
+          import lief
+
+          exe = Path(r'ak-companion\target\release\ak-companion.exe')
+          assert exe.is_file(), f'Built companion binary not found: {exe}'
+          pe = lief.PE.parse(exe)
+          assert pe is not None, f'Failed to parse PE: {exe}'
+          assert str(pe.header.machine).endswith('AMD64'), f'Unexpected machine: {pe.header.machine}'
+          assert str(pe.optional_header.magic).endswith('PE32_PLUS'), f'Unexpected PE magic: {pe.optional_header.magic}'
+
+          assert pe.has_resources, f'{exe.name} missing PE .rsrc resource section'
+          rm = pe.resources_manager
+          assert rm is not None, f'{exe.name} missing PE resources manager'
+          assert rm.has_icons and len(rm.icons) >= 1, f'{exe.name} missing embedded PE icon resource'
+          assert rm.has_version, f'{exe.name} missing embedded PE version resource'
+
+          imports = sorted({i.name.lower() for i in pe.imports})
+          assert 'webview2loader.dll' not in imports, f'{exe.name} unexpectedly dynamically links WebView2Loader.dll: {imports}'
+          print(
+              f'[OK] {exe.name}: {exe.stat().st_size/1024:.1f} KB, x64 PE32+, '
+              f'icons={len(rm.icons)}, has_version={rm.has_version}, static WebView2Loader verified'
+          )
+          '@
+          python -c $verifyPy
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
