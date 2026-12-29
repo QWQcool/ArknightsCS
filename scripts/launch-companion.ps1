@@ -7,17 +7,27 @@ param(
 
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
-$PrimaryExe = Join-Path $Root "ak-companion\build\ArknightsCS.exe"
+$RootExe = Join-Path $Root "ArknightsCS.exe"
+$BuildPrimaryExe = Join-Path $Root "ak-companion\build\ArknightsCS.exe"
 $LegacyExe = Join-Path $Root "ak-companion\build\ak-companion.exe"
 
-$Exe = if (Test-Path -LiteralPath $PrimaryExe -PathType Leaf) {
-    $PrimaryExe
-} elseif (Test-Path -LiteralPath $LegacyExe -PathType Leaf) {
-    $LegacyExe
-} else {
+function Resolve-CompanionExe {
+    foreach ($cand in @($RootExe, $BuildPrimaryExe, $LegacyExe)) {
+        if (Test-Path -LiteralPath $cand -PathType Leaf) {
+            return $cand
+        }
+    }
+    return $null
+}
+
+$Exe = Resolve-CompanionExe
+if (-not $Exe) {
     Write-Host "[companion] Binary not built yet; building now..." -ForegroundColor Yellow
     & (Join-Path $PSScriptRoot "build-companion.ps1")
-    if (Test-Path -LiteralPath $PrimaryExe -PathType Leaf) { $PrimaryExe } else { $LegacyExe }
+    $Exe = Resolve-CompanionExe
+    if (-not $Exe) {
+        throw "ArknightsCS.exe not found after running build-companion.ps1"
+    }
 }
 
 $argsList = @("--mode", $Mode.ToLowerInvariant())

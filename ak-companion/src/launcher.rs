@@ -188,14 +188,15 @@ fn default_settings_map() -> Map<String, Value> {
     m.insert("custom_bg_kind".into(), json!(""));
     m.insert("custom_hero_url".into(), json!(""));
     m.insert("hide_hero".into(), json!(false));
-    m.insert("popout_enabled".into(), json!(true));
+    m.insert("popout_enabled".into(), json!(false));
+    m.insert("sidebar_default_open".into(), json!(false));
     m.insert("parallax_enabled".into(), json!(true));
     m.insert("particles_enabled".into(), json!(true));
     m.insert("bg_blur".into(), json!(0));
     m.insert("bg_brightness".into(), json!(100));
     m.insert(
         "hero_transform".into(),
-        json!({ "x": 0, "y": 0, "scale": 1.0, "flip_x": false }),
+        json!({ "x": 0.0, "y": 0.0, "scale": 1.0, "flip_x": false }),
     );
     m.insert("disable_imgui".into(), json!(false));
     m.insert("no_battle_trainer".into(), json!(false));
@@ -207,6 +208,45 @@ fn default_settings_map() -> Map<String, Value> {
     m
 }
 
+fn sanitize_hero_transform(raw: Option<&Value>, base: Option<&Value>) -> Value {
+    let base_obj = base.and_then(|v| v.as_object());
+    let raw_obj = raw.and_then(|v| v.as_object());
+
+    let pick_f64 = |key: &str, default: f64| -> f64 {
+        raw_obj
+            .and_then(|m| m.get(key))
+            .and_then(|v| v.as_f64())
+            .filter(|n| n.is_finite())
+            .or_else(|| {
+                base_obj
+                    .and_then(|m| m.get(key))
+                    .and_then(|v| v.as_f64())
+                    .filter(|n| n.is_finite())
+            })
+            .unwrap_or(default)
+    };
+
+    let x = pick_f64("x", 0.0).clamp(-500.0, 500.0);
+    let y = pick_f64("y", 0.0).clamp(-500.0, 500.0);
+    let scale = pick_f64("scale", 1.0).clamp(0.40, 2.40);
+    let flip_x = raw_obj
+        .and_then(|m| m.get("flip_x"))
+        .and_then(|v| v.as_bool())
+        .or_else(|| {
+            base_obj
+                .and_then(|m| m.get("flip_x"))
+                .and_then(|v| v.as_bool())
+        })
+        .unwrap_or(false);
+
+    json!({
+        "x": x,
+        "y": y,
+        "scale": scale,
+        "flip_x": flip_x,
+    })
+}
+
 fn merge_settings_with_defaults(existing: Option<Map<String, Value>>) -> Map<String, Value> {
     let mut merged = default_settings_map();
     if let Some(obj) = existing {
@@ -214,7 +254,23 @@ fn merge_settings_with_defaults(existing: Option<Map<String, Value>>) -> Map<Str
             merged.insert(k, v);
         }
     }
+    let sanitized_ht = sanitize_hero_transform(merged.get("hero_transform"), None);
+    merged.insert("hero_transform".into(), sanitized_ht);
     merged
+}
+
+fn apply_settings_patch(mut base: Map<String, Value>, patch: &Map<String, Value>) -> Map<String, Value> {
+    for (k, v) in patch {
+        if k == "hero_transform" {
+            let sanitized_ht = sanitize_hero_transform(Some(v), base.get("hero_transform"));
+            base.insert(k.clone(), sanitized_ht);
+        } else {
+            base.insert(k.clone(), v.clone());
+        }
+    }
+    let sanitized_ht = sanitize_hero_transform(base.get("hero_transform"), None);
+    base.insert("hero_transform".into(), sanitized_ht);
+    base
 }
 
 pub fn load_settings_map(ctx: &LauncherContext) -> Map<String, Value> {
@@ -236,24 +292,22 @@ pub fn save_settings_patch(
 ) -> Result<Map<String, Value>, String> {
     let _guard = ctx.settings_lock.lock().ok();
     let path = config_file_path();
-    let mut merged = default_settings_map();
-    if let Ok(raw) = fs::read_to_string(&path) {
-        if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&raw) {
-            for (k, v) in obj {
-                merged.insert(k, v);
-            }
-        }
-    }
+    let existing = fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|v| match v {
+            Value::Object(obj) => Some(obj),
+            _ => None,
+        });
+    let base = merge_settings_with_defaults(existing);
 
-    let prev_exe = merged
+    let prev_exe = base
         .get("exe_path")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
 
-    for (k, v) in patch {
-        merged.insert(k.clone(), v.clone());
-    }
+    let merged = apply_settings_patch(base, patch);
 
     let serialized = serde_json::to_string_pretty(&Value::Object(merged.clone()))
         .map_err(|e| format!("Failed to serialize settings: {e}"))?;
@@ -3174,6 +3228,60 @@ mod tests {
         assert_eq!(upgraded["voice_lang"], json!("cn"));
         assert_eq!(upgraded["voice_volume"], json!(0.85));
         assert_eq!(upgraded["spine_anim_speed"], json!(1.0));
+        assert_eq!(upgraded["sidebar_default_open"], json!(false));
+    }
+
+    #[test]
+    fn minimal_ui_settings_and_hero_transform_clamps() {
+        // Default sidebar is collapsed, and legacy popout_enabled=true still loads cleanly
+        let defaults = default_settings_map();
+        assert_eq!(defaults["sidebar_default_open"], json!(false));
+
+        let mut legacy_with_popout = Map::new();
+        legacy_with_popout.insert("popout_enabled".into(), json!(true));
+        let merged = merge_settings_with_defaults(Some(legacy_with_popout));
+        assert_eq!(merged["popout_enabled"], json!(true));
+        assert_eq!(merged["sidebar_default_open"], json!(false));
+
+        // Full mouse drag (-500..=500) + wheel zoom (0.40..=2.40) persists without unexpected clamping
+        let mut patch_in_range = Map::new();
+        patch_in_range.insert(
+            "hero_transform".into(),
+            json!({ "x": -480.5, "y": 495.25, "scale": 2.40, "flip_x": true }),
+        );
+        let applied = apply_settings_patch(merged, &patch_in_range);
+        assert_eq!(applied["hero_transform"]["x"], json!(-480.5));
+        assert_eq!(applied["hero_transform"]["y"], json!(495.25));
+        assert_eq!(applied["hero_transform"]["scale"], json!(2.40));
+        assert_eq!(applied["hero_transform"]["flip_x"], json!(true));
+
+        let mut patch_min_scale = Map::new();
+        patch_min_scale.insert(
+            "hero_transform".into(),
+            json!({ "x": 500.0, "y": -500.0, "scale": 0.40, "flip_x": false }),
+        );
+        let applied_min = apply_settings_patch(applied, &patch_min_scale);
+        assert_eq!(applied_min["hero_transform"]["x"], json!(500.0));
+        assert_eq!(applied_min["hero_transform"]["y"], json!(-500.0));
+        assert_eq!(applied_min["hero_transform"]["scale"], json!(0.40));
+        assert_eq!(applied_min["hero_transform"]["flip_x"], json!(false));
+
+        // Out-of-bounds values clamp cleanly to [-500..=500] and [0.40..=2.40]
+        let mut patch_oob = Map::new();
+        patch_oob.insert(
+            "hero_transform".into(),
+            json!({ "x": -999.0, "y": 1200.0, "scale": 0.05 }),
+        );
+        let clamped_low = apply_settings_patch(applied_min, &patch_oob);
+        assert_eq!(clamped_low["hero_transform"]["x"], json!(-500.0));
+        assert_eq!(clamped_low["hero_transform"]["y"], json!(500.0));
+        assert_eq!(clamped_low["hero_transform"]["scale"], json!(0.40));
+
+        let mut patch_high = Map::new();
+        patch_high.insert("hero_transform".into(), json!({ "scale": 9.99 }));
+        let clamped_high = apply_settings_patch(clamped_low, &patch_high);
+        assert_eq!(clamped_high["hero_transform"]["scale"], json!(2.40));
+        assert_eq!(clamped_high["hero_transform"]["x"], json!(-500.0));
     }
 
     #[test]

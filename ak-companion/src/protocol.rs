@@ -694,4 +694,52 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn resolves_repo_root_directly_when_exe_lives_in_repo_root() {
+        let root = make_temp_repo();
+        fs::create_dir_all(root.join("scripts")).unwrap();
+        let nested_build = root.join("ak-companion").join("build");
+        let nested_target = root
+            .join("ak-companion")
+            .join("target")
+            .join("release");
+        fs::create_dir_all(&nested_build).unwrap();
+        fs::create_dir_all(&nested_target).unwrap();
+
+        // Primary case: ArknightsCS.exe placed directly at <repo_root>\ArknightsCS.exe
+        let root_exe = root.join("ArknightsCS.exe");
+        let root_exe_dir = root_exe.parent().unwrap();
+        assert!(looks_like_repo_root(root_exe_dir));
+        assert_eq!(find_repo_root_from(root_exe_dir), Some(root.clone()));
+
+        // Secondary case: ak-companion\build\ArknightsCS.exe
+        let build_exe = nested_build.join("ArknightsCS.exe");
+        assert_eq!(
+            find_repo_root_from(build_exe.parent().unwrap()),
+            Some(root.clone())
+        );
+
+        // Cargo build dir case: ak-companion\target\release\ak-companion.exe
+        let target_exe = nested_target.join("ak-companion.exe");
+        assert_eq!(
+            find_repo_root_from(target_exe.parent().unwrap()),
+            Some(root.clone())
+        );
+
+        // Unrelated directory without scripts/ should not match
+        let unrelated = env::temp_dir().join(format!(
+            "akcs_not_repo_{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(unrelated.join("ak-launcher-ui")).unwrap();
+        assert!(!looks_like_repo_root(&unrelated));
+        assert_eq!(find_repo_root_from(&unrelated), None);
+
+        let _ = fs::remove_dir_all(&unrelated);
+        let _ = fs::remove_dir_all(&root);
+    }
 }

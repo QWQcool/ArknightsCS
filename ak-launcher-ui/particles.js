@@ -28,7 +28,7 @@
       this.enabled = true;
       this.pausedByVisibility = false;
       this.width = 1120;
-      this.height = 626;
+      this.height = 640;
       this.dpr = Math.min(global.devicePixelRatio || 1, 2);
       this.particles = [];
       this.rafId = 0;
@@ -56,7 +56,7 @@
       if (!this.canvas || !this.ctx) return;
       const rect = this.canvas.getBoundingClientRect();
       this.width = Math.max(320, Math.round(rect.width || 1120));
-      this.height = Math.max(200, Math.round(rect.height || 626));
+      this.height = Math.max(200, Math.round(rect.height || 640));
       this.dpr = Math.min(global.devicePixelRatio || 1, 2);
       this.canvas.width = Math.round(this.width * this.dpr);
       this.canvas.height = Math.round(this.height * this.dpr);

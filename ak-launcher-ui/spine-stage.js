@@ -1,11 +1,11 @@
 /* ============================================================================
  * ArknightsCS Terra Luminous Glass Launcher — Offline Spine 2D WebGL Stage
  * Renders official Spine 3.8 dynamic characters (.skel / .json + .atlas + PNG)
- * inside the transparent 1140 × 700 Pop-Out canvas with:
+ * inside the full-bleed 1120 × 640 canvas with:
  *   - Artifact-free premultiplied WebGL compositing for both straight & PMA PNGs
- *   - Auto-framing bounding-box anchor with Pop-Out headroom for all 101+ operators
+ *   - Auto-framing bounding-box anchor (~44% X, generous headroom, balanced bottom)
  *   - Smooth Start -> Idle & click-to-poke Interact / Special crossfades
- *   - Live hero_transform (x, y, scale, flip_x), mouse parallax, speed & DPR support
+ *   - Live hero_transform (x, y, scale 0.40..2.40, flip_x), mouse parallax, speed & DPR
  *   - Visibility pause (0% idle GPU/CPU when hidden) & clean WebGL texture disposal
  * 100% Offline: Uses local vendor/spine-webgl.js (Spine 3.8.75) only.
  * ============================================================================ */
@@ -13,11 +13,13 @@
 (function attachSpineStage(global) {
   "use strict";
 
-  const VIEWPORT_W = 1140;
-  const VIEWPORT_H = 700;
-  const STAGE_CENTER_X = 374;
-  const TARGET_HERO_H = 678;
-  const MAX_HERO_W = 860;
+  const VIEWPORT_W = 1120;
+  const VIEWPORT_H = 640;
+  const STAGE_CENTER_X = Math.round(VIEWPORT_W * 0.44); // 493px — slightly left-of-center
+  const TOP_HEADROOM = Math.round(VIEWPORT_H * 0.05); // 32px (~5% generous headroom)
+  const BOTTOM_MARGIN = 4;
+  const TARGET_HERO_H = VIEWPORT_H - TOP_HEADROOM - BOTTOM_MARGIN; // 604px
+  const MAX_HERO_W = Math.round(VIEWPORT_W * 0.88); // 986px — lets wide E2 arts breathe
 
   function isPowerOfTwo(v) {
     return v > 0 && (v & (v - 1)) === 0;
@@ -99,6 +101,7 @@
       this.activeKey = "";
       this.speed = 1.0;
       this.popoutEnabled = true;
+      this.isDragging = false;
       this.transform = { x: 0, y: 0, scale: 1.0, flip_x: false };
       this.parallax = { targetX: 0, targetY: 0, curX: 0, curY: 0 };
 
@@ -211,6 +214,10 @@
     setParallax(nx, ny) {
       this.parallax.targetX = Number.isFinite(nx) ? nx : 0;
       this.parallax.targetY = Number.isFinite(ny) ? ny : 0;
+    }
+
+    setDragging(dragging) {
+      this.isDragging = Boolean(dragging);
     }
 
     setSpeed(speed) {
@@ -479,18 +486,19 @@
       const finalScale = autoScale * userScale;
       const flip = this.transform.flip_x ? -1 : 1;
 
-      const moveX = -this.parallax.curX * 14;
-      const moveY = -this.parallax.curY * 8;
+      const moveX = -this.parallax.curX * 13;
+      const moveY = -this.parallax.curY * 7;
 
       const cx = b.x + b.w * 0.5;
       const baseH = b.h * autoScale;
-      const topLimit = this.popoutEnabled ? VIEWPORT_H - 12 : VIEWPORT_H - 72;
-      const maxFitH = topLimit - 12;
+      const maxFitH = VIEWPORT_H - TOP_HEADROOM - BOTTOM_MARGIN;
       const extraSpace = Math.max(0, maxFitH - baseH);
-      const baseBottomY = 12 + extraSpace * 0.3;
+      const baseBottomY = BOTTOM_MARGIN + extraSpace * 0.28;
 
-      const anchorLocalY = b.y + b.h * 0.18;
-      const anchorScreenY = baseBottomY + b.h * 0.18 * autoScale;
+      // Anchor scale around chest/torso height (~44%) so wheel zoom feels centered and natural
+      const anchorRatioY = 0.44;
+      const anchorLocalY = b.y + b.h * anchorRatioY;
+      const anchorScreenY = baseBottomY + b.h * anchorRatioY * autoScale;
 
       skel.scaleX = finalScale * flip;
       skel.scaleY = finalScale;
@@ -545,9 +553,11 @@
       const m = this.activeModel;
       if (!m || !this.gl || !this.shader || !this.batcher || !this.skeletonRenderer) return;
 
-      // Smoothly ease mouse parallax
-      this.parallax.curX += (this.parallax.targetX - this.parallax.curX) * 0.085;
-      this.parallax.curY += (this.parallax.targetY - this.parallax.curY) * 0.085;
+      // Smoothly ease mouse parallax (paused cleanly while user drags heroine)
+      if (!this.isDragging) {
+        this.parallax.curX += (this.parallax.targetX - this.parallax.curX) * 0.085;
+        this.parallax.curY += (this.parallax.targetY - this.parallax.curY) * 0.085;
+      }
 
       this.resize();
       this._applySkeletonLayout(m);

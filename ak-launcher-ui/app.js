@@ -49,21 +49,22 @@
     voice_enabled: true,
     voice_lang: "cn",
     voice_volume: 0.85,
-    spine_anim_speed: 1.0
+    spine_anim_speed: 1.0,
+    sidebar_default_open: false
   };
 
   const MODE_META = {
     Native: {
       desc: "本地私服 + Web GM + 肉鸽导演 + 修改器",
-      ctaSub: "私服完整模式 · Native"
+      ctaSub: "私服 · Native"
     },
     Both: {
       desc: "私服双通道 · Native + Frida 兼容模式",
-      ctaSub: "私服双通道模式 · Both"
+      ctaSub: "私服 · Both (Frida)"
     },
     Standalone: {
       desc: "不改官服联网 · 仅挂 DPS 监视 / 修改器 / 伴侣 HUD",
-      ctaSub: "官服独立模式 · Standalone"
+      ctaSub: "官服 · Standalone"
     }
   };
 
@@ -101,21 +102,27 @@
 
   let reqSeq = 0;
   let saveTimer = 0;
+  let latestSettingsSaveReqId = "";
   let restoreConfirmTimer = 0;
   let restoreConfirming = false;
   let heroLoadToken = 0;
   let bgLoadToken = 0;
   let pendingDropPath = "";
   let quoteIndex = 0;
-  let activePanel = ""; // "" | "studio" | "settings"
+  let activePanel = ""; // "" | "dock" | "studio" | "settings"
   let activeStudioTab = "operators"; // "operators" | "scenes" | "custom"
   let activeOpSubtab = "spine"; // "spine" | "charart"
   let opSearchQuery = "";
   let sceneSearchQuery = "";
   let opRenderLimit = 60;
   let logOpen = false;
+  let pureMode = false;
+  let initialSidebarApplied = false;
   let unlockBannerDismissed = false;
   let lastPokeMs = 0;
+  let isHeroDragging = false;
+  let transformHudTimer = 0;
+  let subtitleFadeTimer = 0;
 
   let particleEngine = null;
   let spineStage = null;
@@ -126,7 +133,10 @@
     spineBase: "",
     homebgUrl: "",
     voiceBase: "",
-    noClient: false
+    noClient: false,
+    previewStage: false,
+    panelParam: "",
+    pureParam: false
   };
 
   // In-memory extracted official asset caches
@@ -236,9 +246,9 @@
       bg_blur: clampNum(s.bg_blur, 0, 12, 0),
       bg_brightness: clampNum(s.bg_brightness, 60, 120, 100),
       hero_transform: {
-        x: clampNum(ht.x, -220, 220, 0),
-        y: clampNum(ht.y, -120, 160, 0),
-        scale: clampNum(ht.scale, 0.6, 1.6, 1),
+        x: clampNum(ht.x, -500, 500, 0),
+        y: clampNum(ht.y, -500, 500, 0),
+        scale: clampNum(ht.scale, 0.4, 2.4, 1),
         flip_x: Boolean(ht.flip_x)
       },
       disable_imgui: Boolean(s.disable_imgui),
@@ -266,7 +276,8 @@
       voice_enabled: s.voice_enabled === undefined ? true : Boolean(s.voice_enabled),
       voice_lang: typeof s.voice_lang === "string" && s.voice_lang ? s.voice_lang : "cn",
       voice_volume: clampNum(s.voice_volume, 0, 1, 0.85),
-      spine_anim_speed: clampNum(s.spine_anim_speed, 0.5, 1.5, 1.0)
+      spine_anim_speed: clampNum(s.spine_anim_speed, 0.5, 1.5, 1.0),
+      sidebar_default_open: Boolean(s.sidebar_default_open)
     };
   }
 
@@ -382,6 +393,19 @@
         rarity: 5,
         profession: "MEDIC",
         is_default: true
+      },
+      {
+        id: "char_113_cqbw_2",
+        safe_id: "char_113_cqbw_2",
+        char_id: "char_113_cqbw",
+        name: "W",
+        appellation: "W",
+        skin_name: "精英二阶",
+        skin_group: "默认",
+        label: "W · 精英二阶",
+        rarity: 6,
+        profession: "SNIPER",
+        is_default: false
       },
       {
         id: "char_1012_skadi2_2",
@@ -1060,6 +1084,14 @@
           showToast(errText, "err");
           break;
         }
+        // Ignore stale save replies if a newer edit/drag is already pending or sent
+        if (
+          isHeroDragging ||
+          saveTimer ||
+          (msg.reqId && latestSettingsSaveReqId && msg.reqId !== latestSettingsSaveReqId)
+        ) {
+          break;
+        }
         if (msg.settings && typeof msg.settings === "object") {
           appState.settings = cloneSettings(msg.settings);
           renderVisualStage();
@@ -1250,7 +1282,12 @@
             : null;
     }
     if (s.settings && typeof s.settings === "object") {
-      appState.settings = cloneSettings(s.settings);
+      const nextSettings = cloneSettings(s.settings);
+      // Preserve live in-progress hero drag / pending debounced transform edits across 8s state polls
+      if (isHeroDragging || saveTimer) {
+        nextSettings.hero_transform = Object.assign({}, appState.settings.hero_transform);
+      }
+      appState.settings = nextSettings;
       if (!appState.settings.exe_path && appState.exe_path) {
         appState.settings.exe_path = appState.exe_path;
       }
@@ -1262,6 +1299,20 @@
     }
 
     renderAll();
+
+    // Honor settings.sidebar_default_open (default false) once on initial state hydration
+    if (!initialSidebarApplied) {
+      initialSidebarApplied = true;
+      if (
+        appState.settings.sidebar_default_open &&
+        !previewHints.panelParam &&
+        !previewHints.pureParam &&
+        !pureMode &&
+        !activePanel
+      ) {
+        setActivePanel("dock", true);
+      }
+    }
 
     // Auto-load local official Arknights asset catalog once client or bundled preview is ready
     if (
@@ -1671,26 +1722,59 @@
   }
 
   /* ==========================================================================
-   * Official Voice Player & Interactive Poke
+   * Official Voice Player, Auto-Fading Subtitle Bubble & Interactive Poke
    * ========================================================================== */
+  function showSubtitleBubble(autoFadeMs) {
+    if (subtitleFadeTimer) {
+      global.clearTimeout(subtitleFadeTimer);
+      subtitleFadeTimer = 0;
+    }
+    dom.quotePill.classList.add("is-visible");
+    if (autoFadeMs > 0) {
+      subtitleFadeTimer = global.setTimeout(() => {
+        subtitleFadeTimer = 0;
+        if (!voicePlayer.playing) {
+          dom.quotePill.classList.remove("is-visible");
+        }
+      }, autoFadeMs);
+    }
+  }
+
+  function scheduleSubtitleFade(ms) {
+    if (subtitleFadeTimer) {
+      global.clearTimeout(subtitleFadeTimer);
+      subtitleFadeTimer = 0;
+    }
+    subtitleFadeTimer = global.setTimeout(() => {
+      subtitleFadeTimer = 0;
+      if (!voicePlayer.playing) {
+        dom.quotePill.classList.remove("is-visible");
+      }
+    }, Math.max(200, ms || 1500));
+  }
+
   function setupVoiceAudio() {
     if (!voicePlayer.audio) return;
     const a = voicePlayer.audio;
     a.addEventListener("play", () => {
       voicePlayer.playing = true;
       updateVoiceUiState();
+      showSubtitleBubble(0);
     });
     a.addEventListener("ended", () => {
       voicePlayer.playing = false;
       updateVoiceUiState();
+      scheduleSubtitleFade(1500);
     });
     a.addEventListener("pause", () => {
       voicePlayer.playing = false;
       updateVoiceUiState();
+      scheduleSubtitleFade(1500);
     });
     a.addEventListener("error", () => {
       voicePlayer.playing = false;
       updateVoiceUiState();
+      scheduleSubtitleFade(1500);
     });
   }
 
@@ -1705,6 +1789,7 @@
     }
     voicePlayer.playing = false;
     updateVoiceUiState();
+    dom.quotePill.classList.remove("is-visible");
   }
 
   function updateVoiceUiState() {
@@ -1747,6 +1832,7 @@
       quoteIndex = (quoteIndex + 1) % Math.max(1, theme.quotes.length);
       dom.quoteThemeTag.textContent = theme.name;
       dom.quoteText.textContent = theme.quotes[quoteIndex] || "";
+      showSubtitleBubble(3200);
       return;
     }
 
@@ -1761,6 +1847,7 @@
         quoteIndex = (quoteIndex + 1) % quotes.length;
         dom.quoteThemeTag.textContent = "舰桥通讯";
         dom.quoteText.textContent = quotes[quoteIndex];
+        showSubtitleBubble(3200);
       }
       return;
     }
@@ -1780,6 +1867,7 @@
     dom.quoteText.textContent = clip.text || "";
 
     if (!appState.settings.voice_enabled) {
+      showSubtitleBubble(3200);
       if (!fromPoke) {
         showToast("语音已静音，已切换台词字幕", "info");
       }
@@ -1788,6 +1876,7 @@
 
     if (voicePlayer.audio && bundle.base_url && clip.file) {
       const src = joinCacheUrl(bundle.base_url, clip.file);
+      showSubtitleBubble(0);
       try {
         voicePlayer.audio.pause();
         voicePlayer.audio.src = src;
@@ -1798,24 +1887,50 @@
           p.catch(() => {
             voicePlayer.playing = false;
             updateVoiceUiState();
+            scheduleSubtitleFade(2600);
           });
         }
       } catch (_) {
         voicePlayer.playing = false;
         updateVoiceUiState();
+        scheduleSubtitleFade(2600);
       }
     } else if (!HAS_NATIVE_IPC) {
       // Visual wave animation preview in standalone browser mock mode
       voicePlayer.playing = true;
       updateVoiceUiState();
+      showSubtitleBubble(0);
       global.setTimeout(() => {
         voicePlayer.playing = false;
         updateVoiceUiState();
+        scheduleSubtitleFade(1500);
       }, 2200);
+    } else {
+      showSubtitleBubble(3200);
     }
   }
 
-  function handleHeroStagePoke() {
+  function spawnPokeRipple(clientX, clientY) {
+    if (!dom.stageFxLayer || !dom.viewport) return;
+    const rect = dom.viewport.getBoundingClientRect();
+    const x = Math.round(clientX - rect.left);
+    const y = Math.round(clientY - rect.top);
+    const ring = document.createElement("span");
+    ring.className = "poke-ripple";
+    ring.style.left = `${x}px`;
+    ring.style.top = `${y}px`;
+    dom.stageFxLayer.appendChild(ring);
+    const cleanup = () => {
+      if (ring.parentNode) ring.parentNode.removeChild(ring);
+    };
+    ring.addEventListener("animationend", cleanup, { once: true });
+    global.setTimeout(cleanup, 650);
+  }
+
+  function handleHeroStagePoke(clientX, clientY) {
+    if (typeof clientX === "number" && typeof clientY === "number") {
+      spawnPokeRipple(clientX, clientY);
+    }
     const now = Date.now();
     if (now - lastPokeMs < 1500) return;
     lastPokeMs = now;
@@ -1834,6 +1949,167 @@
     }
 
     playOperatorVoice("touch", true);
+  }
+
+  /* ==========================================================================
+   * Scheme A: Direct Mouse Drag + Wheel Zoom + Double-Click / R Reset
+   * ========================================================================== */
+  function showTransformHud(text, autoHideMs) {
+    if (!dom.stageTransformHud || !dom.stageTransformHudText) return;
+    if (transformHudTimer) {
+      global.clearTimeout(transformHudTimer);
+      transformHudTimer = 0;
+    }
+    dom.stageTransformHudText.textContent = text;
+    dom.stageTransformHud.classList.add("is-visible");
+    if (autoHideMs > 0) {
+      transformHudTimer = global.setTimeout(() => {
+        transformHudTimer = 0;
+        dom.stageTransformHud.classList.remove("is-visible");
+      }, autoHideMs);
+    }
+  }
+
+  function syncHeroTransformSliders() {
+    const ht = appState.settings.hero_transform;
+    if (dom.rangeHeroX) dom.rangeHeroX.value = String(Math.round(ht.x));
+    if (dom.valHeroX) dom.valHeroX.textContent = `${Math.round(ht.x)}px`;
+    if (dom.rangeHeroY) dom.rangeHeroY.value = String(Math.round(ht.y));
+    if (dom.valHeroY) dom.valHeroY.textContent = `${Math.round(ht.y)}px`;
+    if (dom.rangeHeroScale) dom.rangeHeroScale.value = String(Math.round(ht.scale * 100));
+    if (dom.valHeroScale) dom.valHeroScale.textContent = `${ht.scale.toFixed(2)}x`;
+  }
+
+  function resetHeroTransform() {
+    appState.settings.hero_transform = { x: 0, y: 0, scale: 1.0, flip_x: false };
+    applyHeroTransform();
+    syncHeroTransformSliders();
+    if (dom.chkFlipX) dom.chkFlipX.checked = false;
+    showTransformHud("立绘构图已复位", 1200);
+    persistSettings(true);
+  }
+
+  function setupHeroStageGestures() {
+    let dragSession = null;
+
+    const endDrag = (e, allowPoke) => {
+      if (!dragSession) return;
+      if (e && e.pointerId !== undefined && e.pointerId !== dragSession.pointerId) return;
+      const wasMoved = dragSession.moved;
+      const pid = dragSession.pointerId;
+      const upX = e ? e.clientX : dragSession.startX;
+      const upY = e ? e.clientY : dragSession.startY;
+      dragSession = null;
+
+      if (wasMoved) {
+        isHeroDragging = false;
+        dom.heroPokeZone.classList.remove("is-dragging");
+        dom.viewport.classList.remove("is-hero-dragging");
+        if (spineStage) spineStage.setDragging(false);
+        try {
+          dom.heroPokeZone.releasePointerCapture(pid);
+        } catch (_) {
+          // ignore
+        }
+        const ht = appState.settings.hero_transform;
+        showTransformHud(`位置 ${Math.round(ht.x)}, ${Math.round(ht.y)} · 双击或按 R 复位`, 1200);
+        persistSettings(false);
+      } else if (allowPoke && !appState.settings.hide_hero) {
+        handleHeroStagePoke(upX, upY);
+      }
+    };
+
+    dom.heroPokeZone.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0) return;
+      if (activePanel || appState.settings.hide_hero) return;
+      const ht = appState.settings.hero_transform;
+      dragSession = {
+        pointerId: e.pointerId,
+        startX: e.clientX,
+        startY: e.clientY,
+        origX: Number(ht.x) || 0,
+        origY: Number(ht.y) || 0,
+        moved: false
+      };
+    });
+
+    dom.heroPokeZone.addEventListener("pointermove", (e) => {
+      if (!dragSession || e.pointerId !== dragSession.pointerId) return;
+      const dx = e.clientX - dragSession.startX;
+      const dy = e.clientY - dragSession.startY;
+
+      if (!dragSession.moved && Math.hypot(dx, dy) >= 6) {
+        dragSession.moved = true;
+        isHeroDragging = true;
+        dom.heroPokeZone.classList.add("is-dragging");
+        dom.viewport.classList.add("is-hero-dragging");
+        if (spineStage) spineStage.setDragging(true);
+        try {
+          dom.heroPokeZone.setPointerCapture(e.pointerId);
+        } catch (_) {
+          // ignore
+        }
+      }
+
+      if (dragSession.moved) {
+        const nx = Math.round(clampNum(dragSession.origX + dx, -500, 500, 0));
+        const ny = Math.round(clampNum(dragSession.origY + dy, -500, 500, 0));
+        appState.settings.hero_transform.x = nx;
+        appState.settings.hero_transform.y = ny;
+        applyHeroTransform();
+        syncHeroTransformSliders();
+        showTransformHud(`位置 ${nx}, ${ny} · 双击或按 R 复位`, 0);
+      }
+    });
+
+    dom.heroPokeZone.addEventListener("pointerup", (e) => endDrag(e, true));
+    dom.heroPokeZone.addEventListener("pointercancel", (e) => endDrag(e, false));
+
+    dom.heroPokeZone.addEventListener("dblclick", (e) => {
+      if (e.button !== 0 || activePanel || appState.settings.hide_hero) return;
+      resetHeroTransform();
+    });
+
+    const handleStageWheel = (e) => {
+      if (appState.settings.hide_hero || !e.deltaY) return;
+      if (!isHeroDragging) {
+        if (activePanel) return;
+        if (
+          e.target &&
+          e.target.closest &&
+          e.target.closest(
+            ".slide-drawer, .slide-panel, .log-drawer, .studio-list, .panel-body, .dock-body, .log-list, select, textarea, input"
+          )
+        ) {
+          return;
+        }
+      }
+      e.preventDefault();
+      const steps = clampNum(-e.deltaY / 100, -3, 3, 0);
+      const factor = Math.pow(1.06, steps);
+      const curScale = Number(appState.settings.hero_transform.scale) || 1.0;
+      const nextScale = Math.round(clampNum(curScale * factor, 0.4, 2.4, 1.0) * 1000) / 1000;
+      appState.settings.hero_transform.scale = nextScale;
+      applyHeroTransform();
+      syncHeroTransformSliders();
+      showTransformHud(
+        `缩放 ${Math.round(nextScale * 100)}% · 拖拽移动 · 双击或按 R 复位`,
+        isHeroDragging ? 0 : 1200
+      );
+      persistSettings(false);
+    };
+
+    dom.heroPokeZone.addEventListener("wheel", handleStageWheel, { passive: false });
+    // Also allow mouse-wheel zoom seamlessly while actively dragging with left button held
+    global.addEventListener(
+      "wheel",
+      (e) => {
+        if (isHeroDragging && e.target !== dom.heroPokeZone) {
+          handleStageWheel(e);
+        }
+      },
+      { passive: false }
+    );
   }
 
   /* ==========================================================================
@@ -1930,7 +2206,11 @@
       saveTimer = 0;
     }
     const emit = () => {
-      sendIpc({ type: "save_settings", settings: cloneSettings(appState.settings) });
+      saveTimer = 0;
+      latestSettingsSaveReqId = sendIpc({
+        type: "save_settings",
+        settings: cloneSettings(appState.settings)
+      });
     };
     if (immediate) {
       emit();
@@ -1987,7 +2267,6 @@
     dom.viewport.setAttribute("data-theme", theme.id);
     dom.viewport.setAttribute("data-glass", effectiveGlass);
     dom.viewport.setAttribute("data-visual", terraActive ? "terra" : "builtin");
-    dom.viewport.classList.toggle("no-popout", !s.popout_enabled);
     dom.viewport.classList.toggle("hide-hero", Boolean(s.hide_hero));
 
     // Zero-config unlock prompt banner when no local Arknights client is configured
@@ -2113,18 +2392,24 @@
 
     if (terraActive && s.visual_mode === "ak_spine") {
       const op = appState.catalog.dynchars.find((d) => d.id === s.ak_dynchar_id);
-      dom.opModeBadge.textContent = "✦ Spine 动态";
+      const cached = dyncharCache.get(s.ak_dynchar_id);
+      const mf = cached && cached.manifest ? cached.manifest : null;
+      dom.opModeBadge.textContent = "✦ Spine";
       dom.opModeBadge.className = "op-mode-badge is-spine";
-      dom.opName.textContent = (op && op.name) || "阿米娅(医疗)";
+      dom.opName.textContent =
+        (op && op.name) ||
+        (mf && mf.name) ||
+        (s.ak_dynchar_id === DEFAULT_DYNCHAR_ID ? "阿米娅(医疗)" : s.ak_dynchar_id);
       dom.opSkinBadge.textContent =
         (op && (op.skin_name || op.appellation)) ||
-        (s.ak_dynchar_id === DEFAULT_DYNCHAR_ID ? "寰宇独奏" : s.ak_dynchar_id);
+        (mf && (mf.skin_name || mf.appellation)) ||
+        (s.ak_dynchar_id === DEFAULT_DYNCHAR_ID ? "寰宇独奏" : "动态立绘");
     } else if (terraActive && s.visual_mode === "ak_static") {
       const op = appState.catalog.chararts.find((c) => c.id === s.ak_charart_id);
-      dom.opModeBadge.textContent = "高清立绘";
+      dom.opModeBadge.textContent = "静态";
       dom.opModeBadge.className = "op-mode-badge is-static";
       dom.opName.textContent = (op && op.name) || s.ak_charart_id;
-      dom.opSkinBadge.textContent = (op && op.appellation) || "全干员静态立绘";
+      dom.opSkinBadge.textContent = (op && op.appellation) || "高清立绘";
     } else if (s.visual_mode === "custom" && s.custom_hero_url) {
       dom.opModeBadge.textContent = "自定义";
       dom.opModeBadge.className = "op-mode-badge";
@@ -2291,6 +2576,12 @@
     dom.btnModeStandalone.classList.toggle("is-active", isStandalone);
     dom.btnModeStandalone.setAttribute("aria-selected", String(isStandalone));
 
+    dom.btnMiniModeNative.classList.toggle("is-active", !isStandalone);
+    dom.btnMiniModeNative.setAttribute("aria-selected", String(!isStandalone));
+    dom.btnMiniModeStandalone.classList.toggle("is-active", isStandalone);
+    dom.btnMiniModeStandalone.setAttribute("aria-selected", String(isStandalone));
+    dom.miniBothBadge.classList.toggle("is-hidden", !isBoth);
+
     dom.chkBothMode.checked = isBoth;
     dom.fridaCompatWrap.classList.toggle("is-disabled", isStandalone);
 
@@ -2307,12 +2598,7 @@
     });
 
     // Studio sliders & toggles
-    dom.rangeHeroX.value = String(s.hero_transform.x);
-    dom.valHeroX.textContent = `${s.hero_transform.x}px`;
-    dom.rangeHeroY.value = String(s.hero_transform.y);
-    dom.valHeroY.textContent = `${s.hero_transform.y}px`;
-    dom.rangeHeroScale.value = String(Math.round(s.hero_transform.scale * 100));
-    dom.valHeroScale.textContent = `${s.hero_transform.scale.toFixed(2)}x`;
+    syncHeroTransformSliders();
     dom.rangeSpineSpeed.value = String(Math.round(s.spine_anim_speed * 100));
     dom.valSpineSpeed.textContent = `${s.spine_anim_speed.toFixed(2)}x`;
     dom.rangeVoiceVol.value = String(Math.round(s.voice_volume * 100));
@@ -2322,13 +2608,13 @@
     dom.rangeBgBright.value = String(s.bg_brightness);
     dom.valBgBright.textContent = `${s.bg_brightness}%`;
 
-    dom.chkPopout.checked = s.popout_enabled;
     dom.chkFlipX.checked = s.hero_transform.flip_x;
     dom.chkParallax.checked = s.parallax_enabled;
     dom.chkParticles.checked = s.particles_enabled;
     dom.chkHideHero.checked = s.hide_hero;
 
     // Settings switches
+    dom.chkSidebarDefaultOpen.checked = Boolean(s.sidebar_default_open);
     dom.chkDisableImgui.checked = s.disable_imgui;
     dom.chkNoTrainer.checked = s.no_battle_trainer;
     dom.chkAutoHud.checked = s.auto_open_hud;
@@ -2706,7 +2992,8 @@
       appState.exe_path,
       appState.exe_exists
     );
-    dom.envClientVal.textContent = clientShort.replace("客户端", "");
+    const clientMini = clientShort.replace("客户端", "");
+    dom.envClientVal.textContent = clientMini;
     setDotClass(dom.dotClient, appState.exe_exists ? "is-ok" : "is-warn");
 
     const dllBuilt = appState.dll_boot_ok && appState.dll_mod_ok;
@@ -2725,21 +3012,37 @@
     dom.settingsExePath.title = appState.exe_path || "";
     dom.settingsClientBadge.textContent = clientShort;
 
+    syncDockLiveDot();
+
     if (!appState.active_task) {
       if (!appState.exe_exists) {
         setDotClass(dom.statusDot, "is-warn");
-        dom.statusLabel.textContent = "待配置 · 请先选择本机 Arknights.exe";
+        setDotClass(dom.topbarStatusDot, "is-warn");
+        dom.statusLabel.textContent = "待配置 · 选择 Arknights.exe";
       } else if (appState.game_running) {
         setDotClass(dom.statusDot, "is-ok");
-        dom.statusLabel.textContent = `运行中 · ${clientShort} 已启动`;
+        setDotClass(dom.topbarStatusDot, "is-ok");
+        dom.statusLabel.textContent = `运行中 · ${clientMini}`;
       } else if (!dllReady) {
         setDotClass(dom.statusDot, "is-warn");
-        dom.statusLabel.textContent = `就绪 · ${clientShort}（启动时将自动同步 DLL）`;
+        setDotClass(dom.topbarStatusDot, "is-warn");
+        dom.statusLabel.textContent = `就绪 · ${clientMini} · 需同步 DLL`;
       } else {
         setDotClass(dom.statusDot, "is-ok");
-        dom.statusLabel.textContent = `就绪 · ${clientShort}${srvOnline ? " · 本地服务在线" : ""}`;
+        setDotClass(dom.topbarStatusDot, "is-ok");
+        dom.statusLabel.textContent = `就绪 · ${clientMini}${srvOnline ? " · 服务在线" : ""}`;
       }
     }
+  }
+
+  function syncDockLiveDot() {
+    if (!dom.dockLiveDot) return;
+    const isBusy = Boolean(appState.active_task);
+    const isLive = Boolean(
+      appState.server_running || appState.admin_running || appState.game_running
+    );
+    dom.dockLiveDot.classList.toggle("is-busy", isBusy);
+    dom.dockLiveDot.classList.toggle("is-live", !isBusy && isLive);
   }
 
   function renderCompanionButtons() {
@@ -2749,9 +3052,11 @@
 
   function renderTaskProgress() {
     const t = appState.active_task;
+    syncDockLiveDot();
     if (t) {
       const pct = clampNum(t.percent, 0, 100, 0);
       setDotClass(dom.statusDot, "is-busy");
+      setDotClass(dom.topbarStatusDot, "is-busy");
       dom.statusLabel.textContent = t.label || `正在执行 ${ACTION_LABELS[t.task] || t.task}...`;
       dom.progressTrackWrap.classList.remove("is-idle");
       dom.progressFill.style.width = `${pct}%`;
@@ -2760,7 +3065,7 @@
       dom.btnLaunch.disabled = true;
       dom.btnLaunch.classList.add("is-busy");
       dom.ctaMainLabel.textContent =
-        t.task === "launch" ? "正在启动游戏..." : `${ACTION_LABELS[t.task] || "任务执行中"}...`;
+        t.task === "launch" ? "启动中..." : `${ACTION_LABELS[t.task] || "执行中"}...`;
       dom.ctaSubLabel.textContent = t.label || "后台无黑窗执行中";
       dom.ctaBadge.textContent = `${Math.round(pct)}%`;
     } else {
@@ -2770,9 +3075,7 @@
 
       dom.btnLaunch.disabled = false;
       dom.btnLaunch.classList.remove("is-busy");
-      dom.ctaMainLabel.textContent = appState.game_running
-        ? "重新唤起 · 启动游戏"
-        : "开始出击 · 启动游戏";
+      dom.ctaMainLabel.textContent = appState.game_running ? "重新唤起" : "启动游戏";
       const meta = MODE_META[appState.settings.mode] || MODE_META.Native;
       dom.ctaSubLabel.textContent = meta.ctaSub;
       dom.ctaBadge.textContent = "START";
@@ -3100,11 +3403,47 @@
   }
 
   function setActivePanel(panelName, forceOpen) {
-    activePanel = !forceOpen && panelName === activePanel ? "" : panelName;
+    const next = !forceOpen && panelName === activePanel ? "" : panelName;
+    if (next && pureMode) {
+      setPureMode(false);
+    }
+    activePanel = next;
     dom.viewport.classList.toggle("panel-open", Boolean(activePanel));
-    dom.studioPanel.classList.toggle("is-hidden", activePanel !== "studio");
-    dom.settingsPanel.classList.toggle("is-hidden", activePanel !== "settings");
+    dom.viewport.setAttribute("data-panel", activePanel);
+
+    const isDock = activePanel === "dock";
+    const isStudio = activePanel === "studio";
+    const isSettings = activePanel === "settings";
+
+    dom.commandDeck.classList.toggle("is-open", isDock);
+    dom.commandDeck.setAttribute("aria-hidden", String(!isDock));
+    dom.studioPanel.classList.toggle("is-open", isStudio);
+    dom.studioPanel.setAttribute("aria-hidden", String(!isStudio));
+    dom.settingsPanel.classList.toggle("is-open", isSettings);
+    dom.settingsPanel.setAttribute("aria-hidden", String(!isSettings));
     dom.panelScrim.classList.toggle("is-hidden", !activePanel);
+
+    dom.btnToggleDock.classList.toggle("is-active", isDock);
+    dom.btnToggleDock.setAttribute("aria-expanded", String(isDock));
+    dom.btnOpenStudio.classList.toggle("is-active", isStudio);
+  }
+
+  function setPureMode(enabled) {
+    pureMode = Boolean(enabled);
+    if (pureMode) {
+      if (activePanel) setActivePanel("");
+      if (logOpen) setLogDrawerOpen(false);
+    }
+    dom.viewport.classList.toggle("pure-mode", pureMode);
+    if (dom.btnPureMode) {
+      dom.btnPureMode.classList.toggle("is-active", pureMode);
+    }
+  }
+
+  function isTypingElement(el) {
+    if (!el || !el.tagName) return false;
+    const tag = el.tagName.toUpperCase();
+    return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || Boolean(el.isContentEditable);
   }
 
   function showToast(text, kind) {
@@ -3213,29 +3552,32 @@
 
     function stepParallax() {
       if (!document.hidden) {
-        const enabled = appState.settings.parallax_enabled && !appState.settings.hide_hero;
-        const tx = enabled ? targetX : 0;
-        const ty = enabled ? targetY : 0;
-        curX += (tx - curX) * 0.085;
-        curY += (ty - curY) * 0.085;
+        const enabled =
+          appState.settings.parallax_enabled && !appState.settings.hide_hero && !isHeroDragging;
+        if (!isHeroDragging) {
+          const tx = enabled ? targetX : 0;
+          const ty = enabled ? targetY : 0;
+          curX += (tx - curX) * 0.085;
+          curY += (ty - curY) * 0.085;
 
-        if (!dom.viewport.classList.contains("is-spine-active")) {
-          if (Math.abs(curX) > 0.0005 || Math.abs(curY) > 0.0005) {
-            const moveX = (-curX * 13).toFixed(2);
-            const moveY = (-curY * 8).toFixed(2);
-            const rotY = (curX * 3.0).toFixed(2);
-            const rotX = (-curY * 1.6).toFixed(2);
-            dom.heroParallaxBox.style.transform = `perspective(960px) translate3d(${moveX}px, ${moveY}px, 0) rotateY(${rotY}deg) rotateX(${rotX}deg)`;
-          } else {
-            dom.heroParallaxBox.style.transform = "none";
+          if (!dom.viewport.classList.contains("is-spine-active")) {
+            if (Math.abs(curX) > 0.0005 || Math.abs(curY) > 0.0005) {
+              const moveX = (-curX * 13).toFixed(2);
+              const moveY = (-curY * 8).toFixed(2);
+              const rotY = (curX * 3.0).toFixed(2);
+              const rotX = (-curY * 1.6).toFixed(2);
+              dom.heroParallaxBox.style.transform = `perspective(960px) translate3d(${moveX}px, ${moveY}px, 0) rotateY(${rotY}deg) rotateX(${rotX}deg)`;
+            } else {
+              dom.heroParallaxBox.style.transform = "none";
+            }
           }
-        }
 
-        if (spineStage) {
-          spineStage.setParallax(tx, ty);
-        }
-        if (particleEngine) {
-          particleEngine.setPointerOffset(curX, curY);
+          if (spineStage) {
+            spineStage.setParallax(tx, ty);
+          }
+          if (particleEngine) {
+            particleEngine.setPointerOffset(curX, curY);
+          }
         }
       }
       global.requestAnimationFrame(stepParallax);
@@ -3335,20 +3677,41 @@
     dom.btnWinClose.addEventListener("click", () => sendIpc({ type: "window_close" }));
 
     dom.btnOpenStudio.addEventListener("click", () => setActivePanel("studio"));
-    dom.btnQuickStudio.addEventListener("click", () => setActivePanel("studio"));
-    dom.btnOpenSettings.addEventListener("click", () => setActivePanel("settings"));
+    dom.btnToggleDock.addEventListener("click", () => setActivePanel("dock"));
+    dom.btnCloseDock.addEventListener("click", () => setActivePanel(""));
+    dom.btnOpenSettings.addEventListener("click", () => setActivePanel("settings", true));
     dom.btnCloseStudio.addEventListener("click", () => setActivePanel(""));
     dom.btnCloseSettings.addEventListener("click", () => setActivePanel(""));
     dom.panelScrim.addEventListener("click", () => setActivePanel(""));
 
-    // Escape closes active drawers/popovers
+    // Tier 3 Pure Mode toggle & exit
+    dom.btnPureMode.addEventListener("click", () => setPureMode(!pureMode));
+    dom.btnExitPure.addEventListener("click", () => setPureMode(false));
+
+    // Global Keyboard Shortcuts: Esc (exit Pure/Drawer/Log), H (Pure Mode), R (Reset Hero Transform)
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape") {
-        if (activePanel) setActivePanel("");
-        else if (logOpen) setLogDrawerOpen(false);
-        else if (!dom.dropChoiceBar.classList.contains("is-hidden")) {
+        if (pureMode) {
+          setPureMode(false);
+        } else if (activePanel) {
+          setActivePanel("");
+        } else if (logOpen) {
+          setLogDrawerOpen(false);
+        } else if (!dom.dropChoiceBar.classList.contains("is-hidden")) {
           dom.dropChoiceBar.classList.add("is-hidden");
           pendingDropPath = "";
+        }
+        return;
+      }
+
+      if (e.ctrlKey || e.metaKey || e.altKey || isTypingElement(e.target)) return;
+      if (e.key === "h" || e.key === "H") {
+        e.preventDefault();
+        setPureMode(!pureMode);
+      } else if (e.key === "r" || e.key === "R") {
+        if (!appState.settings.hide_hero) {
+          e.preventDefault();
+          resetHeroTransform();
         }
       }
     });
@@ -3359,9 +3722,6 @@
       unlockBannerDismissed = true;
       dom.clientUnlockBanner.classList.add("is-hidden");
     });
-
-    // Character Stage Click-to-Poke
-    dom.heroPokeZone.addEventListener("click", handleHeroStagePoke);
 
     // Operator Nameplate & Voice Controls
     dom.btnPlayVoice.addEventListener("click", () => playOperatorVoice("talk", false));
@@ -3407,8 +3767,11 @@
       selectTheme(btn.dataset.themeId);
     });
 
-    // Log Drawer Toggle
+    // Log Drawer Toggle (status pill + right control drawer shortcut)
     dom.btnToggleLog.addEventListener("click", () => setLogDrawerOpen(!logOpen));
+    dom.btnDockLog.addEventListener("click", () => {
+      setLogDrawerOpen(!logOpen);
+    });
     dom.btnCloseLog.addEventListener("click", () => setLogDrawerOpen(false));
     dom.btnClearLog.addEventListener("click", () => {
       appState.logs = [];
@@ -3416,17 +3779,21 @@
       renderLogList();
     });
 
-    // Mode Segmented Switch
-    dom.btnModeNative.addEventListener("click", () => {
+    // Mode Segmented Switch (both Drawer & Bottom-Right Inline Mini-Pill)
+    const switchToPrivateMode = () => {
       appState.settings.mode = dom.chkBothMode.checked ? "Both" : "Native";
       persistSettings(true);
       renderControlsFromSettings();
-    });
-    dom.btnModeStandalone.addEventListener("click", () => {
+    };
+    const switchToStandaloneMode = () => {
       appState.settings.mode = "Standalone";
       persistSettings(true);
       renderControlsFromSettings();
-    });
+    };
+    dom.btnModeNative.addEventListener("click", switchToPrivateMode);
+    dom.btnMiniModeNative.addEventListener("click", switchToPrivateMode);
+    dom.btnModeStandalone.addEventListener("click", switchToStandaloneMode);
+    dom.btnMiniModeStandalone.addEventListener("click", switchToStandaloneMode);
     dom.chkBothMode.addEventListener("change", () => {
       if (appState.settings.mode !== "Standalone") {
         appState.settings.mode = dom.chkBothMode.checked ? "Both" : "Native";
@@ -3675,11 +4042,6 @@
     });
 
     // Studio Visual FX Toggles
-    dom.chkPopout.addEventListener("change", () => {
-      appState.settings.popout_enabled = dom.chkPopout.checked;
-      persistSettings(true);
-      renderVisualStage();
-    });
     dom.chkFlipX.addEventListener("change", () => {
       appState.settings.hero_transform.flip_x = dom.chkFlipX.checked;
       applyHeroTransform();
@@ -3711,6 +4073,7 @@
     });
 
     const settingBindMap = [
+      [dom.chkSidebarDefaultOpen, "sidebar_default_open"],
       [dom.chkDisableImgui, "disable_imgui"],
       [dom.chkNoTrainer, "no_battle_trainer"],
       [dom.chkAutoHud, "auto_open_hud"],
@@ -3773,14 +4136,22 @@
   }
 
   function updatePreviewBodyClass() {
-    const isDesktopTab = global.innerWidth > 1160 || global.innerHeight > 720;
-    document.body.classList.toggle("browser-preview-stage", !HAS_NATIVE_IPC && isDesktopTab);
+    const isDesktopTab = global.innerWidth > 1136 || global.innerHeight > 656;
+    document.body.classList.toggle(
+      "browser-preview-stage",
+      !HAS_NATIVE_IPC && (previewHints.previewStage || isDesktopTab)
+    );
   }
 
   function applyQueryPreviewHints() {
     if (HAS_NATIVE_IPC) return;
     try {
       const params = new URLSearchParams(global.location.search || "");
+      if (params.get("preview") === "1") {
+        previewHints.previewStage = true;
+        updatePreviewBodyClass();
+      }
+
       const glass = params.get("glass");
       if (glass === "light" || glass === "dark") {
         previewHints.glassOverride = glass;
@@ -3829,14 +4200,21 @@
         }
       }
 
-      const tab = params.get("tab");
+      const tabRaw = params.get("tab");
+      const tab = tabRaw === "official" ? "operators" : tabRaw;
       if (tab === "operators" || tab === "scenes" || tab === "custom") {
         setStudioTab(tab);
       }
 
       const panel = params.get("panel");
-      if (panel === "studio" || panel === "settings") {
+      if (panel === "studio" || panel === "settings" || panel === "dock") {
+        previewHints.panelParam = panel;
         setActivePanel(panel, true);
+      }
+
+      if (params.get("pure") === "1") {
+        previewHints.pureParam = true;
+        setPureMode(true);
       }
 
       if (params.get("logs") === "1") {
@@ -3868,10 +4246,17 @@
       "hero-fallback-aura",
       "fallback-theme-en",
       "hero-poke-zone",
+      "stage-fx-layer",
       "stage-loading-pill",
       "stage-loading-text",
+      "stage-transform-hud",
+      "stage-transform-hud-text",
       "topbar-drag",
+      "topbar-status-dot",
       "btn-open-studio",
+      "btn-toggle-dock",
+      "dock-live-dot",
+      "btn-pure-mode",
       "btn-open-settings",
       "btn-win-min",
       "btn-win-close",
@@ -3899,11 +4284,17 @@
       "progress-pct",
       "btn-toggle-log",
       "log-count-badge",
+      "stage-launch-cluster",
+      "btn-mini-mode-native",
+      "mini-both-badge",
+      "btn-mini-mode-standalone",
       "log-drawer",
       "log-task-badge",
       "btn-clear-log",
       "btn-close-log",
       "log-list",
+      "command-deck",
+      "btn-close-dock",
       "btn-mode-native",
       "btn-mode-standalone",
       "mode-desc",
@@ -3929,9 +4320,9 @@
       "btn-quick-webgm",
       "btn-quick-hud",
       "btn-quick-rail",
-      "btn-quick-studio",
       "btn-quick-restore",
       "restore-btn-label",
+      "btn-dock-log",
       "btn-launch",
       "cta-main-label",
       "cta-sub-label",
@@ -3995,7 +4386,6 @@
       "val-bg-blur",
       "range-bg-bright",
       "val-bg-bright",
-      "chk-popout",
       "chk-flip-x",
       "chk-parallax",
       "chk-particles",
@@ -4008,6 +4398,7 @@
       "cache-size-badge",
       "btn-open-cache-dir",
       "btn-clear-cache",
+      "chk-sidebar-default-open",
       "chk-disable-imgui",
       "chk-no-trainer",
       "chk-auto-hud",
@@ -4021,6 +4412,7 @@
       "btn-drop-as-hero",
       "btn-drop-as-bg",
       "btn-drop-cancel",
+      "btn-exit-pure",
       "toast-stack"
     ];
 
@@ -4050,6 +4442,7 @@
     }
 
     bindEvents();
+    setupHeroStageGestures();
     setupParallax();
     setupDragAndDrop();
     applyQueryPreviewHints();

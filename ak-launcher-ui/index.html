@@ -11,7 +11,7 @@
   <div id="launcher-viewport" class="launcher-viewport" data-theme="sky_academy" data-glass="light" data-visual="builtin">
 
     <!-- ====================================================================
-         LAYER 1: Main Rounded Card Shell Background (1120 × 626, below 64px Pop-Out)
+         LAYER 1: Full-Bleed 1120 × 640 Edge-to-Edge Background Shell
          ==================================================================== -->
     <div class="launcher-shell-bg" aria-hidden="true">
       <div id="backdrop-gradient" class="backdrop-gradient"></div>
@@ -30,21 +30,22 @@
       <!-- 60fps Lightweight Particle Canvas -->
       <canvas id="particles-canvas" class="particles-canvas"></canvas>
 
-      <!-- Cinematic Light-Integration Vignettes for WCAG Contrast Over Any Scene -->
+      <!-- Whisper-Soft Edge Scrims (auto-fade in Pure Mode; veil appears only when drawer opens) -->
+      <div class="top-bar-scrim"></div>
       <div class="terra-bottom-vignette"></div>
       <div class="deck-readability-veil"></div>
 
-      <!-- Luminous Inner Glass Rim (Heroine naturally overlaps top rim for 3D Pop-Out) -->
+      <!-- Crisp Edge Glass Rim -->
       <div class="shell-glass-rim"></div>
     </div>
 
     <!-- ====================================================================
-         LAYER 2: Pop-Out Hero Layer (Full 1140 × 700, bottom clipped to card)
+         LAYER 2: Full-Bleed Hero Stage Layer (1120 × 640 Edge-to-Edge)
          Supports Official Spine 2D WebGL Stage + Static HD / Built-in / Custom Portraits
          ==================================================================== -->
-    <div id="hero-popout-layer" class="hero-popout-layer" aria-hidden="true">
-      <!-- Dedicated Transparent Spine 2D WebGL Canvas (full 1140 × 700 Pop-Out geometry) -->
-      <canvas id="spineCanvas" class="spine-canvas is-hidden" width="1140" height="700"></canvas>
+    <div id="hero-popout-layer" class="hero-stage-layer hero-popout-layer" aria-hidden="true">
+      <!-- Dedicated Full-Bleed 1120 × 640 Transparent Spine 2D WebGL Canvas -->
+      <canvas id="spineCanvas" class="spine-canvas is-hidden" width="1120" height="640"></canvas>
 
       <div id="hero-parallax-box" class="hero-parallax-box">
         <div class="hero-float-box">
@@ -70,12 +71,15 @@
     </div>
 
     <!-- ====================================================================
-         LAYER 3: Interactive Terra Glass UI Shell (1120 × 626)
+         LAYER 3: 3-Tier Progressive Minimal Terra Glass UI Shell (1120 × 640)
          ==================================================================== -->
     <div class="launcher-shell-ui">
 
-      <!-- Transparent Click-to-Poke Interaction Zone over Left Character Stage -->
-      <div id="hero-poke-zone" class="hero-poke-zone" title="点击与干员互动 · 触发动作与语音"></div>
+      <!-- Full-Stage Direct Interactive Zone (Scheme A: Short-click Poke · Drag Move · Wheel Zoom · Dblclick/R Reset) -->
+      <div id="hero-poke-zone" class="hero-poke-zone" title="点击互动 · 拖拽移动 · 滚轮缩放 · 双击或按 R 复位"></div>
+
+      <!-- Subtle Click-to-Poke Ripple FX Layer -->
+      <div id="stage-fx-layer" class="stage-fx-layer" aria-hidden="true"></div>
 
       <!-- Subtle Extraction / Spine Loading Indicator -->
       <div id="stage-loading-pill" class="stage-loading-pill is-hidden" role="status" aria-live="polite">
@@ -83,23 +87,28 @@
         <span id="stage-loading-text" class="stage-loading-text">正在解包本地官方资源...</span>
       </div>
 
-      <!-- Top Minimal Frosted Drag Bar (Middle stays transparent so heroine pops out cleanly) -->
+      <!-- Auto-Fading Top-Center Transform HUD Pill (visible during drag / wheel zoom / reset) -->
+      <div id="stage-transform-hud" class="stage-transform-hud" role="status" aria-live="polite">
+        <span id="stage-transform-hud-text">缩放 100% · 拖拽移动 · 双击或按 R 复位</span>
+      </div>
+
+      <!-- TIER 1: Top Minimal 46px Translucent Drag Bar -->
       <header id="topbar-drag" class="topbar">
-        <div class="brand-pill">
+        <div class="brand-pill" title="按住拖动窗口">
           <span class="brand-emblem" aria-hidden="true">
             <svg viewBox="0 0 24 24" fill="none">
               <path d="M12 2L14.7 9.3L22 12L14.7 14.7L12 22L9.3 14.7L2 12L9.3 9.3L12 2Z" fill="currentColor" />
             </svg>
           </span>
           <span class="brand-title">ArknightsCS</span>
-          <span class="brand-version">Terra v3</span>
+          <span id="topbar-status-dot" class="topbar-status-dot is-ok" title="本地环境状态"></span>
         </div>
 
         <div class="topbar-drag-spacer" title="按住拖动窗口"></div>
 
         <div class="topbar-controls">
           <button id="btn-open-studio" type="button" class="glass-pill-btn accent-pill" title="切换官方动态 Spine、泰拉场景与主题">
-            <svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <svg class="ui-icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
               <circle cx="13.5" cy="6.5" r="1.2" fill="currentColor" stroke="none" />
               <circle cx="17.5" cy="10.5" r="1.2" fill="currentColor" stroke="none" />
               <circle cx="8.5" cy="7.5" r="1.2" fill="currentColor" stroke="none" />
@@ -109,10 +118,20 @@
             <span>看板 / 场景</span>
           </button>
 
-          <button id="btn-open-settings" type="button" class="glass-icon-btn" title="高级设置与维护工具" aria-label="高级设置">
-            <svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <button id="btn-toggle-dock" type="button" class="glass-pill-btn dock-toggle-btn" title="展开 / 收起右侧控制台 (环境 · 存档 · 工具)" aria-expanded="false">
+            <svg class="ui-icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+              <line x1="4" y1="7" x2="20" y2="7" />
+              <line x1="4" y1="12" x2="20" y2="12" />
+              <line x1="4" y1="17" x2="20" y2="17" />
+            </svg>
+            <span>控制台</span>
+            <span id="dock-live-dot" class="dock-live-dot" aria-hidden="true"></span>
+          </button>
+
+          <button id="btn-pure-mode" type="button" class="glass-icon-btn" title="纯净赏鉴模式 (快捷键 H)" aria-label="纯净赏鉴模式">
+            <svg class="ui-icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7-11-7-11-7z" />
               <circle cx="12" cy="12" r="3" />
-              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
             </svg>
           </button>
 
@@ -132,17 +151,24 @@
         </div>
       </header>
 
-      <!-- Bottom-Left Operator Nameplate, Voice Player, Subtitle & Live Status Pill -->
+      <!-- TIER 1: Bottom-Left Ultra-Compact Operator Strip (max-width 460px) -->
       <section class="stage-bottom-bar" aria-label="干员看板与任务状态">
+        <!-- Auto-Fading 1-Line Subtitle Bubble (floats above bar during voice / click / hover) -->
+        <button id="quote-pill" type="button" class="quote-pill" title="点击切换台词并播放语音">
+          <span class="quote-spark" aria-hidden="true"></span>
+          <span id="quote-theme-tag" class="quote-tag">晴空学园</span>
+          <span id="quote-text" class="quote-text">晴空万里！今天也要稳步启航哦，博士！</span>
+        </button>
+
         <!-- Zero-Config Client Unlock Prompt Banner (only shown when no local Arknights.exe detected) -->
         <div id="client-unlock-banner" class="client-unlock-banner is-hidden" role="region" aria-label="解锁官方资源">
           <span class="unlock-banner-spark" aria-hidden="true">✦</span>
-          <span class="unlock-banner-text">选择本机 Arknights.exe · 解锁 100+ 套官方动态立绘 / 35+ 套泰拉场景 / 干员语音</span>
+          <span class="unlock-banner-text">选择 Arknights.exe · 解锁 100+ 官方动态 Spine 与语音</span>
           <button id="btn-unlock-pick-exe" type="button" class="unlock-banner-btn">立即选择</button>
           <button id="btn-unlock-dismiss" type="button" class="unlock-banner-close" title="暂不提示" aria-label="关闭提示">×</button>
         </div>
 
-        <!-- Translucent Operator Nameplate & Voice Card -->
+        <!-- Single-Row Compact Operator Bar -->
         <div class="operator-nameplate-card">
           <div class="nameplate-main-row">
             <div class="nameplate-identity">
@@ -184,42 +210,32 @@
                 </svg>
               </button>
 
-              <!-- Switch Operator Shortcut -->
-              <button id="btn-switch-operator" type="button" class="nameplate-switch-btn" title="打开干员与泰拉场景工坊">
-                <span>⇄ 切换干员</span>
+              <!-- Quick-Switch Operator Icon Button -->
+              <button id="btn-switch-operator" type="button" class="nameplate-switch-btn" title="切换干员与泰拉场景" aria-label="切换干员">
+                <span>⇄</span>
               </button>
 
               <!-- Compact 1-Click Built-in Theme Dots (shown cleanly in Built-in mode) -->
               <div id="theme-dots-pill" class="theme-dots-pill" role="group" aria-label="快速切换内置主题">
                 <button type="button" class="theme-dot-btn is-active" data-theme-id="sky_academy" title="晴空学园">
                   <span class="theme-dot-swatch swatch-sky"></span>
-                  <span class="theme-dot-num">1</span>
                 </button>
                 <button type="button" class="theme-dot-btn" data-theme-id="sakura_breeze" title="樱吹雪">
                   <span class="theme-dot-swatch swatch-sakura"></span>
-                  <span class="theme-dot-num">2</span>
                 </button>
                 <button type="button" class="theme-dot-btn" data-theme-id="starlight_harbor" title="星夜晴港">
                   <span class="theme-dot-swatch swatch-star"></span>
-                  <span class="theme-dot-num">3</span>
                 </button>
               </div>
             </div>
           </div>
-
-          <!-- Refined Translucent Subtitle Quote Strip -->
-          <button id="quote-pill" type="button" class="quote-pill" title="点击切换台词并播放语音">
-            <span class="quote-spark" aria-hidden="true"></span>
-            <span id="quote-theme-tag" class="quote-tag">晴空学园</span>
-            <span id="quote-text" class="quote-text">晴空万里！今天也要稳步启航哦，博士！</span>
-          </button>
         </div>
 
-        <!-- Live Status & Progress Pill -->
+        <!-- Tiny Subtle Status & Log Pill (progress bar expands ONLY during active task) -->
         <div class="status-progress-pill">
           <div class="status-left">
             <span id="status-dot" class="status-dot is-ok"></span>
-            <span id="status-label" class="status-label">就绪 · 正在检测环境...</span>
+            <span id="status-label" class="status-label">就绪 · 检测环境中...</span>
           </div>
 
           <div id="progress-track-wrap" class="progress-track-wrap is-idle">
@@ -235,6 +251,34 @@
             <span id="log-count-badge" class="log-count-badge">0</span>
           </button>
         </div>
+      </section>
+
+      <!-- TIER 1: Bottom-Right Minimal Launch Cluster (Inline Mode Mini-Pill + Flagship CTA) -->
+      <section id="stage-launch-cluster" class="stage-launch-cluster" aria-label="快速启动">
+        <div class="mini-mode-pill" role="tablist" aria-label="快速切换私服/官服">
+          <button id="btn-mini-mode-native" type="button" class="mini-mode-btn is-active" data-mode="Native" role="tab" aria-selected="true" title="私服完整模式 (Native / Both)">
+            <span>私服</span>
+            <span id="mini-both-badge" class="mini-both-badge is-hidden" title="已启用 Frida 双通道兼容">+F</span>
+          </button>
+          <button id="btn-mini-mode-standalone" type="button" class="mini-mode-btn" data-mode="Standalone" role="tab" aria-selected="false" title="官服独立模式 (Standalone)">
+            <span>官服</span>
+          </button>
+        </div>
+
+        <button id="btn-launch" type="button" class="launch-cta-btn">
+          <span class="cta-sheen" aria-hidden="true"></span>
+          <span id="cta-icon-wrap" class="cta-icon-wrap" aria-hidden="true">
+            <svg class="cta-play-svg" viewBox="0 0 24 24" fill="currentColor">
+              <path d="M7 5.2c0-1.1 1.2-1.8 2.2-1.2l10.6 6.8c.9.6.9 1.9 0 2.4L9.2 20c-1 .6-2.2-.1-2.2-1.2V5.2z" />
+            </svg>
+            <span class="cta-spinner"></span>
+          </span>
+          <span class="cta-text-col">
+            <span id="cta-main-label" class="cta-main">启动游戏</span>
+            <span id="cta-sub-label" class="cta-sub">私服 · Native</span>
+          </span>
+          <span id="cta-badge" class="cta-badge">START</span>
+        </button>
       </section>
 
       <!-- Expandable Translucent Live Colored Log Drawer -->
@@ -254,145 +298,152 @@
       </section>
 
       <!-- ==================================================================
-           Right Floating Glass Command Deck (362px wide, Terra Luminous Glass)
+           TIER 2: Slide-Over Right Frosted-Glass Control Drawer (368px wide)
+           COLLAPSED by default — opens smoothly via 「☰ 控制台」
            ================================================================== -->
-      <aside id="command-deck" class="command-deck" aria-label="启动控制台">
-
-        <!-- Card 1: Launch Mode Segmented Pill -->
-        <div class="deck-card mode-card">
-          <div class="mode-segmented" role="tablist" aria-label="启动模式">
-            <button id="btn-mode-native" type="button" class="mode-seg-btn is-active" data-mode="Native" role="tab" aria-selected="true">
-              <span class="mode-seg-title">私服完整模式</span>
-              <span class="mode-seg-sub">Native · 本地服 + GM</span>
-            </button>
-            <button id="btn-mode-standalone" type="button" class="mode-seg-btn" data-mode="Standalone" role="tab" aria-selected="false">
-              <span class="mode-seg-title">官服独立模式</span>
-              <span class="mode-seg-sub">Standalone · 伴侣/DPS</span>
-            </button>
+      <aside id="command-deck" class="command-deck slide-drawer" aria-label="启动控制台" aria-hidden="true">
+        <div class="panel-header dock-header">
+          <div>
+            <h2 class="panel-title">控制台</h2>
+            <p class="panel-subtitle">运行模式 · 环境自检 · 存档槽位与工具</p>
           </div>
-          <div class="mode-subrow">
-            <span id="mode-desc" class="mode-desc">本地私服 + Web GM + 肉鸽导演 + 修改器</span>
-            <label id="frida-compat-wrap" class="mini-check-pill" title="启用 Both 模式（Native + Frida 双通道兼容）">
-              <input id="chk-both-mode" type="checkbox" />
-              <span>Frida 兼容</span>
-            </label>
-          </div>
+          <button id="btn-close-dock" type="button" class="panel-close-btn" aria-label="收起控制台">
+            <svg class="ui-icon-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+              <line x1="4" y1="4" x2="12" y2="12" />
+              <line x1="12" y1="4" x2="4" y2="12" />
+            </svg>
+          </button>
         </div>
 
-        <!-- Card 2: 2×2 Environment Health Pills -->
-        <div class="deck-card env-card">
-          <div class="card-head-row">
-            <span class="card-title">环境自检</span>
-            <button id="btn-refresh-state" type="button" class="micro-icon-btn" title="重新检测本地环境" aria-label="刷新环境状态">
-              <svg class="ui-icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-                <polyline points="23 4 23 10 17 10" />
-                <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10" />
-              </svg>
-            </button>
-          </div>
-          <div class="env-grid">
-            <button id="pill-client" type="button" class="env-pill" title="点击选择 Arknights.exe 路径">
-              <span id="dot-client" class="env-dot is-warn"></span>
-              <span class="env-key">客户端</span>
-              <span id="env-client-val" class="env-val">检测中</span>
-            </button>
-            <button id="pill-dll" type="button" class="env-pill" title="点击查看或同步客户端 DLL 注入">
-              <span id="dot-dll" class="env-dot is-warn"></span>
-              <span class="env-key">DLL 注入</span>
-              <span id="env-dll-val" class="env-val">检测中</span>
-            </button>
-            <button id="pill-server" type="button" class="env-pill" title="本地服务端 :8443 与 Web GM :8444">
-              <span id="dot-server" class="env-dot is-idle"></span>
-              <span class="env-key">本地服务</span>
-              <span id="env-server-val" class="env-val">待机</span>
-            </button>
-            <button id="pill-bridge" type="button" class="env-pill" title="伴侣数据桥接 :18445">
-              <span id="dot-bridge" class="env-dot is-idle"></span>
-              <span class="env-key">伴侣桥接</span>
-              <span id="env-bridge-val" class="env-val">待机</span>
-            </button>
-          </div>
-        </div>
-
-        <!-- Card 3: Save Slot Quick-Switcher -->
-        <div class="deck-card slot-card">
-          <div class="card-head-row">
-            <div class="card-head-left">
-              <span class="card-title">存档槽位快切</span>
-              <span id="slot-player-badge" class="mini-pill-tag">加载中</span>
+        <div class="dock-body">
+          <!-- Card 1: Launch Mode Segmented Pill -->
+          <div class="deck-card mode-card">
+            <div class="mode-segmented" role="tablist" aria-label="启动模式">
+              <button id="btn-mode-native" type="button" class="mode-seg-btn is-active" data-mode="Native" role="tab" aria-selected="true">
+                <span class="mode-seg-title">私服完整模式</span>
+                <span class="mode-seg-sub">Native · 本地服 + GM</span>
+              </button>
+              <button id="btn-mode-standalone" type="button" class="mode-seg-btn" data-mode="Standalone" role="tab" aria-selected="false">
+                <span class="mode-seg-title">官服独立模式</span>
+                <span class="mode-seg-sub">Standalone · 伴侣/DPS</span>
+              </button>
             </div>
-            <button id="btn-refresh-slots" type="button" class="micro-icon-btn" title="刷新存档列表" aria-label="刷新存档列表">
-              <svg class="ui-icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-                <polyline points="23 4 23 10 17 10" />
-                <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10" />
-              </svg>
-            </button>
+            <div class="mode-subrow">
+              <span id="mode-desc" class="mode-desc">本地私服 + Web GM + 肉鸽导演 + 修改器</span>
+              <label id="frida-compat-wrap" class="mini-check-pill" title="启用 Both 模式（Native + Frida 双通道兼容）">
+                <input id="chk-both-mode" type="checkbox" />
+                <span>Frida 兼容</span>
+              </label>
+            </div>
           </div>
-          <div class="slot-row">
-            <select id="slot-select" class="glass-select" aria-label="选择存档槽位">
-              <option value="">正在读取存档槽位...</option>
-            </select>
-            <button id="btn-activate-slot" type="button" class="slot-apply-btn">切换</button>
+
+          <!-- Card 2: 2×2 Environment Health Pills -->
+          <div class="deck-card env-card">
+            <div class="card-head-row">
+              <span class="card-title">环境自检</span>
+              <button id="btn-refresh-state" type="button" class="micro-icon-btn" title="重新检测本地环境" aria-label="刷新环境状态">
+                <svg class="ui-icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                  <polyline points="23 4 23 10 17 10" />
+                  <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10" />
+                </svg>
+              </button>
+            </div>
+            <div class="env-grid">
+              <button id="pill-client" type="button" class="env-pill" title="点击选择 Arknights.exe 路径">
+                <span id="dot-client" class="env-dot is-warn"></span>
+                <span class="env-key">客户端</span>
+                <span id="env-client-val" class="env-val">检测中</span>
+              </button>
+              <button id="pill-dll" type="button" class="env-pill" title="点击查看或同步客户端 DLL 注入">
+                <span id="dot-dll" class="env-dot is-warn"></span>
+                <span class="env-key">DLL 注入</span>
+                <span id="env-dll-val" class="env-val">检测中</span>
+              </button>
+              <button id="pill-server" type="button" class="env-pill" title="本地服务端 :8443 与 Web GM :8444">
+                <span id="dot-server" class="env-dot is-idle"></span>
+                <span class="env-key">本地服务</span>
+                <span id="env-server-val" class="env-val">待机</span>
+              </button>
+              <button id="pill-bridge" type="button" class="env-pill" title="伴侣数据桥接 :18445">
+                <span id="dot-bridge" class="env-dot is-idle"></span>
+                <span class="env-key">伴侣桥接</span>
+                <span id="env-bridge-val" class="env-val">待机</span>
+              </button>
+            </div>
           </div>
-        </div>
 
-        <!-- Card 4: Quick Actions 2×2 Glass Grid -->
-        <div class="deck-card quick-card">
-          <div class="quick-grid">
-            <button id="btn-quick-webgm" type="button" class="quick-btn" title="在浏览器中打开本地 Web GM 控制台">
-              <svg class="ui-icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                <rect x="3" y="4" width="18" height="14" rx="2" />
-                <line x1="8" y1="21" x2="16" y2="21" />
-                <line x1="12" y1="18" x2="12" y2="21" />
-              </svg>
-              <span>Web GM 控制台</span>
-            </button>
+          <!-- Card 3: Save Slot Quick-Switcher -->
+          <div class="deck-card slot-card">
+            <div class="card-head-row">
+              <div class="card-head-left">
+                <span class="card-title">存档槽位快切</span>
+                <span id="slot-player-badge" class="mini-pill-tag">加载中</span>
+              </div>
+              <button id="btn-refresh-slots" type="button" class="micro-icon-btn" title="刷新存档列表" aria-label="刷新存档列表">
+                <svg class="ui-icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                  <polyline points="23 4 23 10 17 10" />
+                  <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10" />
+                </svg>
+              </button>
+            </div>
+            <div class="slot-row">
+              <select id="slot-select" class="glass-select" aria-label="选择存档槽位">
+                <option value="">正在读取存档槽位...</option>
+              </select>
+              <button id="btn-activate-slot" type="button" class="slot-apply-btn">切换</button>
+            </div>
+          </div>
 
-            <div class="quick-split-wrap">
-              <button id="btn-quick-hud" type="button" class="quick-split-btn" title="开关游戏内透明伴侣 HUD (Ctrl+Shift+H)">
+          <!-- Card 4: Quick Tools 2×3 Grid -->
+          <div class="deck-card quick-card">
+            <div class="quick-grid">
+              <button id="btn-quick-webgm" type="button" class="quick-btn" title="在浏览器中打开本地 Web GM 控制台">
+                <svg class="ui-icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <rect x="3" y="4" width="18" height="14" rx="2" />
+                  <line x1="8" y1="21" x2="16" y2="21" />
+                  <line x1="12" y1="18" x2="12" y2="21" />
+                </svg>
+                <span>Web GM 控制台</span>
+              </button>
+
+              <button id="btn-quick-hud" type="button" class="quick-btn quick-toggle-btn" title="开关游戏内透明伴侣 HUD (Ctrl+Shift+H)">
                 <span id="dot-hud" class="mini-live-dot"></span>
                 <span>伴侣 HUD</span>
               </button>
-              <button id="btn-quick-rail" type="button" class="quick-split-btn quick-split-sub" title="开关停靠侧栏 (Ctrl+Shift+R)">
+
+              <button id="btn-quick-rail" type="button" class="quick-btn quick-toggle-btn" title="开关停靠侧栏 (Ctrl+Shift+R)">
                 <span id="dot-rail" class="mini-live-dot"></span>
-                <span>侧栏</span>
+                <span>贴靠侧栏</span>
+              </button>
+
+              <button id="btn-quick-restore" type="button" class="quick-btn quick-warn-btn" title="移除客户端 DLL 注入并恢复原版文件">
+                <svg class="ui-icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M3 12a9 9 0 1 0 3-6.7L3 8" />
+                  <polyline points="3 3 3 8 8 8" />
+                </svg>
+                <span id="restore-btn-label">还原原版备份</span>
+              </button>
+
+              <button id="btn-open-settings" type="button" class="quick-btn" title="打开高级设置、缓存管理与一键维护工具">
+                <svg class="ui-icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <circle cx="12" cy="12" r="3" />
+                  <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+                </svg>
+                <span>高级设置</span>
+              </button>
+
+              <button id="btn-dock-log" type="button" class="quick-btn" title="展开 / 收起实时任务日志">
+                <svg class="ui-icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+                  <polyline points="14 2 14 8 20 8" />
+                  <line x1="8" y1="13" x2="16" y2="13" />
+                  <line x1="8" y1="17" x2="13" y2="17" />
+                </svg>
+                <span>展开日志</span>
               </button>
             </div>
-
-            <button id="btn-quick-studio" type="button" class="quick-btn" title="切换官方动态 Spine、泰拉场景与主题">
-              <svg class="ui-icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                <rect x="3" y="3" width="18" height="18" rx="3" />
-                <circle cx="8.5" cy="8.5" r="1.5" />
-                <polyline points="21 15 16 10 5 21" />
-              </svg>
-              <span>看板 &amp; 场景</span>
-            </button>
-
-            <button id="btn-quick-restore" type="button" class="quick-btn quick-warn-btn" title="移除客户端 DLL 注入并恢复原版文件">
-              <svg class="ui-icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M3 12a9 9 0 1 0 3-6.7L3 8" />
-                <polyline points="3 3 3 8 8 8" />
-              </svg>
-              <span id="restore-btn-label">还原原版备份</span>
-            </button>
           </div>
         </div>
-
-        <!-- Flagship Luminous Terra Launch CTA Button -->
-        <button id="btn-launch" type="button" class="launch-cta-btn">
-          <span class="cta-sheen" aria-hidden="true"></span>
-          <span id="cta-icon-wrap" class="cta-icon-wrap" aria-hidden="true">
-            <svg class="cta-play-svg" viewBox="0 0 24 24" fill="currentColor">
-              <path d="M7 5.2c0-1.1 1.2-1.8 2.2-1.2l10.6 6.8c.9.6.9 1.9 0 2.4L9.2 20c-1 .6-2.2-.1-2.2-1.2V5.2z" />
-            </svg>
-            <span class="cta-spinner"></span>
-          </span>
-          <span class="cta-text-col">
-            <span id="cta-main-label" class="cta-main">开始出击 · 启动游戏</span>
-            <span id="cta-sub-label" class="cta-sub">私服完整模式 · Native</span>
-          </span>
-          <span id="cta-badge" class="cta-badge">START</span>
-        </button>
       </aside>
 
       <!-- Click-Outside Scrim for Slide-Over Panels -->
@@ -401,7 +452,7 @@
       <!-- ==================================================================
            POPOVER PANEL 1: 3-Tab 「看板娘与泰拉场景工坊」 (400px wide)
            ================================================================== -->
-      <aside id="studio-panel" class="slide-panel studio-panel is-hidden" aria-label="看板娘与泰拉场景工坊">
+      <aside id="studio-panel" class="slide-panel slide-drawer studio-panel" aria-label="看板娘与泰拉场景工坊" aria-hidden="true">
         <div class="panel-header">
           <div>
             <h2 class="panel-title">看板娘与泰拉场景工坊</h2>
@@ -579,24 +630,25 @@
             <!-- Hero Position, Spine Speed & Visual FX Controls -->
             <div class="panel-section">
               <div class="section-head">
-                <span class="section-title">立绘微调与画面特效</span>
+                <span class="section-title">立绘构图与画面特效</span>
                 <button id="btn-reset-transform" type="button" class="micro-link-btn">重置默认</button>
               </div>
+              <div class="stage-gesture-hint">舞台支持直接鼠标拖拽移动、滚轮缩放，双击或按 R 键一键复位</div>
 
               <div class="slider-stack">
                 <label class="slider-row">
                   <span class="slider-name">水平偏移 X</span>
-                  <input id="range-hero-x" type="range" min="-220" max="220" step="2" value="0" />
+                  <input id="range-hero-x" type="range" min="-500" max="500" step="2" value="0" />
                   <span id="val-hero-x" class="slider-val">0px</span>
                 </label>
                 <label class="slider-row">
                   <span class="slider-name">垂直偏移 Y</span>
-                  <input id="range-hero-y" type="range" min="-120" max="160" step="2" value="0" />
+                  <input id="range-hero-y" type="range" min="-500" max="500" step="2" value="0" />
                   <span id="val-hero-y" class="slider-val">0px</span>
                 </label>
                 <label class="slider-row">
                   <span class="slider-name">立绘缩放</span>
-                  <input id="range-hero-scale" type="range" min="60" max="160" step="2" value="100" />
+                  <input id="range-hero-scale" type="range" min="40" max="240" step="2" value="100" />
                   <span id="val-hero-scale" class="slider-val">1.00x</span>
                 </label>
                 <label class="slider-row">
@@ -623,11 +675,6 @@
 
               <div class="toggle-grid">
                 <label class="toggle-pill">
-                  <input id="chk-popout" type="checkbox" checked />
-                  <span class="toggle-track"></span>
-                  <span>立绘破框 Pop-out</span>
-                </label>
-                <label class="toggle-pill">
                   <input id="chk-flip-x" type="checkbox" />
                   <span class="toggle-track"></span>
                   <span>水平镜像</span>
@@ -642,10 +689,10 @@
                   <span class="toggle-track"></span>
                   <span>氛围光尘粒子</span>
                 </label>
-                <label class="toggle-pill toggle-pill-full">
+                <label class="toggle-pill">
                   <input id="chk-hide-hero" type="checkbox" />
                   <span class="toggle-track"></span>
-                  <span>纯壁纸模式（隐藏前景立绘）</span>
+                  <span>隐藏前景立绘</span>
                 </label>
               </div>
             </div>
@@ -656,7 +703,7 @@
       <!-- ==================================================================
            POPOVER PANEL 2: Advanced Settings & Maintenance Drawer (400px wide)
            ================================================================== -->
-      <aside id="settings-panel" class="slide-panel settings-panel is-hidden" aria-label="高级设置与维护">
+      <aside id="settings-panel" class="slide-panel slide-drawer settings-panel" aria-label="高级设置与维护" aria-hidden="true">
         <div class="panel-header">
           <div>
             <h2 class="panel-title">高级设置与维护</h2>
@@ -702,6 +749,14 @@
               <span class="section-hint">自动保存</span>
             </div>
             <div class="settings-switch-list">
+              <label class="switch-row">
+                <div class="switch-copy">
+                  <span class="switch-title">启动时默认展开右侧控制台</span>
+                  <span class="switch-sub">关闭时默认收起，留出 92%+ 纯净看板与场景视野</span>
+                </div>
+                <input id="chk-sidebar-default-open" type="checkbox" class="ios-switch" />
+              </label>
+
               <label class="switch-row">
                 <div class="switch-copy">
                   <span class="switch-title">禁用局内 ImGui 菜单</span>
@@ -823,6 +878,15 @@
           <button id="btn-drop-cancel" type="button" class="micro-link-btn">取消</button>
         </div>
       </div>
+
+      <!-- TIER 3: Pure Mode Whisper-Translucent Floating Exit Button -->
+      <button id="btn-exit-pure" type="button" class="exit-pure-btn" title="退出纯净赏鉴模式 (快捷键 H / Esc)">
+        <svg class="ui-icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7-11-7-11-7z" />
+          <circle cx="12" cy="12" r="3" />
+        </svg>
+        <span>恢复界面 (H)</span>
+      </button>
 
       <!-- Toast Stack -->
       <div id="toast-stack" class="toast-stack" aria-live="polite"></div>

@@ -17,7 +17,9 @@ use tao::window::{Window, WindowBuilder};
 use wry::{DragDropEvent, WebContext, WebView, WebViewBuilder};
 
 use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT};
-use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
+use windows_sys::Win32::Graphics::Dwm::{
+    DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS,
+};
 use windows_sys::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
     MONITOR_DEFAULTTOPRIMARY,
@@ -169,6 +171,22 @@ fn apply_ex_style(window: &Window, add_flags: isize) {
     }
 }
 
+fn apply_win11_rounded_corners(window: &Window) {
+    // Windows 11 native DWM rounded corners + subtle DWM drop shadow.
+    // DWMWA_WINDOW_CORNER_PREFERENCE = 33, DWMWCP_ROUND = 2.
+    // Silently ignored on Windows 10 (returns E_INVALIDARG).
+    unsafe {
+        let hwnd = window.hwnd() as HWND;
+        let corner_preference: u32 = 2; // DWMWCP_ROUND
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            33, // DWMWA_WINDOW_CORNER_PREFERENCE
+            &corner_preference as *const u32 as *const _,
+            std::mem::size_of::<u32>() as u32,
+        );
+    }
+}
+
 fn dock_rail_to_game(rail: &Window, side: RailSide) -> bool {
     let Some((_game_hwnd, grc, work)) = find_arknights_window_rect() else {
         return false;
@@ -250,13 +268,14 @@ fn create_launcher(
     let window = WindowBuilder::new()
         .with_title("ArknightsCS")
         .with_decorations(false)
-        .with_transparent(true)
-        .with_inner_size(LogicalSize::new(1140.0, 700.0))
+        .with_transparent(false)
+        .with_inner_size(LogicalSize::new(1120.0, 640.0))
         .with_resizable(false)
         .with_visible(false)
         .build(elwt)
         .expect("Failed to create frameless launcher window");
 
+    apply_win11_rounded_corners(&window);
     center_window_on_primary_work_area(&window);
 
     let proto_root = repo_root.to_path_buf();
@@ -264,8 +283,8 @@ fn create_launcher(
     let dnd_proxy = proxy;
 
     let webview = WebViewBuilder::new_with_web_context(web_ctx)
-        .with_transparent(true)
-        .with_background_color((0, 0, 0, 0))
+        .with_transparent(false)
+        .with_background_color((15, 23, 42, 255))
         .with_devtools(cfg!(debug_assertions))
         .with_custom_protocol("aklauncher".to_string(), move |_id, req| {
             protocol::handle_aklauncher_request(&proto_root, req)
