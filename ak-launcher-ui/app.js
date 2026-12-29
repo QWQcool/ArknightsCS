@@ -1444,6 +1444,13 @@
       appState.catalog.available = false;
       appState.catalog.reason = msg.error || "catalog_failed";
       appendLog("assets", `扫描官方资源索引失败: ${msg.error || "未知错误"}`, "warn");
+      if (isMissingAssetExtractorDepError(msg.error)) {
+        assetMissingDepDetected = true;
+        if (!assetMissingDepToastShown) {
+          assetMissingDepToastShown = true;
+          showToast(ASSET_MISSING_DEP_HINT, "err", 6800);
+        }
+      }
       renderCatalogOnboardingState();
       renderVisualStage();
       return;
@@ -1642,6 +1649,22 @@
     return true;
   }
 
+  const ASSET_MISSING_DEP_HINT =
+    "缺少官方资源解包依赖（UnityPy / Pillow）或 .venv，请先运行 .\\scripts\\setup.ps1 补装依赖（装完后语音与全量立绘将自动提取）";
+  let assetMissingDepDetected = false;
+  let assetMissingDepToastShown = false;
+
+  function isMissingAssetExtractorDepError(rawErr) {
+    const text = String(rawErr || "");
+    return (
+      /No module named\s+['"]?(UnityPy|PIL|Pillow|fmod_toolkit|pyfmodex|lz4|texture2ddecoder)/i.test(
+        text
+      ) ||
+      /ModuleNotFoundError/i.test(text) ||
+      text.includes("未找到 ak-server/.venv")
+    );
+  }
+
   function handleAkDyncharReady(msg) {
     if (
       appState.loadingDyncharId === msg.id ||
@@ -1654,7 +1677,13 @@
     if (msg.ok === false || !msg.base_url || !msg.manifest) {
       const errText = msg.error || msg.message || "解包动态 Spine 失败";
       appendLog("assets", `动态立绘 ${msg.id || ""} 解包失败: ${errText}`, "error");
-      showToast(`动态立绘加载失败: ${errText}`, "err");
+      if (isMissingAssetExtractorDepError(errText)) {
+        assetMissingDepDetected = true;
+        assetMissingDepToastShown = true;
+        showToast(ASSET_MISSING_DEP_HINT, "err", 6800);
+      } else {
+        showToast(`动态立绘加载失败: ${errText}`, "err");
+      }
       renderOperatorCatalog();
       renderVisualStage();
       return;
@@ -1678,6 +1707,7 @@
     });
 
     if (!msg.cached) {
+      assetMissingDepDetected = false;
       appendLog("assets", `已解包动态 Spine: ${msg.id}`, "ok");
       sendIpc({ type: "get_state" });
     }
@@ -1704,7 +1734,13 @@
     if (msg.ok === false || !msg.base_url || !msg.manifest) {
       const errText = msg.error || msg.message || "解包静态高清立绘失败";
       appendLog("assets", `静态立绘 ${msg.id || ""} 解包失败: ${errText}`, "error");
-      showToast(`静态立绘加载失败: ${errText}`, "err");
+      if (isMissingAssetExtractorDepError(errText)) {
+        assetMissingDepDetected = true;
+        assetMissingDepToastShown = true;
+        showToast(ASSET_MISSING_DEP_HINT, "err", 6800);
+      } else {
+        showToast(`静态立绘加载失败: ${errText}`, "err");
+      }
       renderOperatorCatalog();
       return;
     }
@@ -1721,6 +1757,7 @@
     });
 
     if (!msg.cached) {
+      assetMissingDepDetected = false;
       appendLog("assets", `已解包高清静态立绘: ${msg.id}`, "ok");
       sendIpc({ type: "get_state" });
     }
@@ -1740,7 +1777,13 @@
     if (msg.ok === false || !msg.url) {
       const errText = msg.error || msg.message || "解包泰拉场景失败";
       appendLog("assets", `泰拉场景 ${msg.id || ""} 解包失败: ${errText}`, "error");
-      showToast(`泰拉场景加载失败: ${errText}`, "err");
+      if (isMissingAssetExtractorDepError(errText)) {
+        assetMissingDepDetected = true;
+        assetMissingDepToastShown = true;
+        showToast(ASSET_MISSING_DEP_HINT, "err", 6800);
+      } else {
+        showToast(`泰拉场景加载失败: ${errText}`, "err");
+      }
       renderSceneCatalog();
       return;
     }
@@ -1757,6 +1800,7 @@
     });
 
     if (!msg.cached) {
+      assetMissingDepDetected = false;
       appendLog("assets", `已解包官方泰拉场景: ${msg.id}`, "ok");
       sendIpc({ type: "get_state" });
     }
@@ -1788,19 +1832,29 @@
       if (requestedKey) voiceCache.delete(requestedKey);
       voiceFetchAttempted.add(resolvedKey);
       if (requestedKey) voiceFetchAttempted.add(requestedKey);
-      if (
+      const wasPendingPlay = Boolean(
         pendingVoicePlay.key &&
-        (pendingVoicePlay.key === resolvedKey || pendingVoicePlay.key === requestedKey)
-      ) {
+          (pendingVoicePlay.key === resolvedKey || pendingVoicePlay.key === requestedKey)
+      );
+      if (wasPendingPlay) {
         pendingVoicePlay.key = "";
         pendingVoicePlay.kind = "";
         showTerraFallbackQuote();
       }
       if (msg.error) {
         appendLog("voice", `干员语音 ${msg.char_id || ""} (${resolvedLang}) 不可用: ${msg.error}`, "warn");
+        if (isMissingAssetExtractorDepError(msg.error)) {
+          assetMissingDepDetected = true;
+          if (!assetMissingDepToastShown || wasPendingPlay) {
+            assetMissingDepToastShown = true;
+            showToast(ASSET_MISSING_DEP_HINT, "err", 6800);
+          }
+        }
       }
       return;
     }
+
+    assetMissingDepDetected = false;
 
     const cleanBase = msg.base_url ? sanitizeLocalMediaUrl(ensureTrailingSlash(msg.base_url)) : "";
     const entry = {
@@ -1844,6 +1898,8 @@
     failedSpineCharartAttempted.clear();
     voiceFetchAttempted.clear();
     voiceFetchInFlight.clear();
+    assetMissingDepDetected = false;
+    assetMissingDepToastShown = false;
     spineLoadGen += 1;
     appState.activeSpineBaseKey = "";
     appState.pendingSpineBaseKey = "";
@@ -2115,7 +2171,14 @@
           voiceCache.delete(key);
         }
         if (!skipReload) {
-          ensureVoiceLoaded(cid, appState.settings.voice_lang, preferredKind || "talk");
+          const triggered = ensureVoiceLoaded(
+            cid,
+            appState.settings.voice_lang,
+            preferredKind || "talk"
+          );
+          if (!triggered && assetMissingDepDetected && !fromPoke) {
+            showToast(ASSET_MISSING_DEP_HINT, "err", 6800);
+          }
         }
       }
       showTerraFallbackQuote();
@@ -3880,7 +3943,7 @@
     return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || Boolean(el.isContentEditable);
   }
 
-  function showToast(text, kind) {
+  function showToast(text, kind, durationMs) {
     const pill = document.createElement("div");
     pill.className = `toast-pill ${kind ? "is-" + kind : ""}`;
 
@@ -3897,11 +3960,12 @@
       dom.toastStack.removeChild(dom.toastStack.firstChild);
     }
 
+    const ttl = typeof durationMs === "number" && durationMs > 0 ? durationMs : 3200;
     global.setTimeout(() => {
       if (pill.parentNode) {
         pill.parentNode.removeChild(pill);
       }
-    }, 3200);
+    }, ttl);
   }
 
   function setDotClass(el, cls) {

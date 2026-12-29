@@ -47,7 +47,7 @@
   </tr>
 </table>
 
-> **资源说明**：为免去首次开箱等待，随仓预置了 1 套轻量默认体验包（`ak-launcher-ui/assets/bundled_cache/`：医疗升变阿米娅 Spine 2D + 拉特兰「澄空」/ 孤星「星迹」场景，合计 6.86 MB）；其余 100+ 套官方 Spine 2D 立绘、470+ 静态高清立绘、35+ 泰拉主界面场景与中/日官方语音均由 `scripts/extract-ak-assets.py` 在本机从用户自有 `Arknights.exe` 按需提取并缓存至 `%LOCALAPPDATA%\ArknightsCS\asset_cache\`。
+> **资源与语音说明**：为免去首次开箱等待，随仓仅预置了 1 套轻量默认视觉体验包（`ak-launcher-ui/assets/bundled_cache/`：医疗升变阿米娅 Spine 2D + 拉特兰「澄空」/ 孤星「星迹」场景，合计 6.86 MB，**不含版权音频**）；**中/日官方语音**及剩余 100+ 套官方 Spine 2D 立绘、470+ 静态高清立绘、35+ 泰拉主界面场景均由启动器调用 `scripts/extract-ak-assets.py` 在本机从用户自有 `Arknights.exe` **自动按需提取**并缓存至 `%LOCALAPPDATA%\ArknightsCS\asset_cache\`（**无需手动解包**，但需先运行 `.\scripts\setup.ps1` 安装 `UnityPy` 与 `Pillow` 依赖）。
 
 > 以下截图来自本地真实运行的 **ArknightsCS 离线 Web GM 控制台**（`127.0.0.1:8444`，基于 **React 19 + TypeScript + Tailwind CSS v4** 重构，支持 **罗德岛 PRTS 暗黑 / 明日方舟终末地冷白工业** 一键双主题切换、`Ctrl+K` 全局快捷指令面板与 16 个顶层直达工作台，使用临时合成演示存档 `demo_doctor` 截取，100% 离线零 CDN）。
 
@@ -228,7 +228,7 @@ ArknightsCS/
 - **肉鸽 SL 存档快照**：随时命名保存/一键回滚 `rlv2.current` 快照，支持开启 `auto_sl` 在 `moveTo` / `moveAndBattleStart` 前自动滚动保留最近 15 份节点存档。
 
 ### 3. 原生 C++ 方案 C 改良双 DLL（`ak-native/`）
-- **`ak_bootstrap.dll` + `ak_mod.dll`**：由系统加载器随 `hgdownloadsdk.dll` 导入表启动（零手动映射限制、零外部 MinGW/GCC 动态运行库依赖），通过 Shadow Copy 副本加载支持游戏内 **`Ctrl+Shift+R` 秒级热重载 `ak_mod.dll`**。
+- **`ak_bootstrap.dll` + `ak_mod.dll`**：由系统加载器随 `hgdownloadsdk.dll` 导入表启动（零手动映射限制、零外部 MinGW/GCC 动态运行库依赖），通过 Shadow Copy 副本加载支持游戏内 **`Ctrl+Alt+Shift+R` 秒级热重载 `ak_mod.dll`**。
 - **游戏内 6 页中文 ImGui 菜单（`Insert` 开关）**：总览与联动（含全关卡三星、无限货币、多存档槽位切换与干员魔改徽标）/ 肉鸽构筑（含隐藏结局一键锁定）/ 藏品与套装（含自定义藏品预设）/ 特殊干员 & SL / 立绘替换 / 内置 IL2CPP 工具箱——全部通过后台非阻塞 WinHTTP 线程直连 `:8444`，绝不卡顿渲染线程。
 - **原生立绘兜底与本地 PNG 替换**：当“暴躁铁皮”（`char_618_acrbot`）等特殊干员在客户端 AB 清单中缺失立绘时，自动回退至 **阿米娅**（`char_002_amiya` 精一/精二）防止换装页 `NullReferenceException` 卡死，并支持在 [assets/custom_illusts/](assets/custom_illusts/) 放入 `<illustId>.png` 或 `<charId>.png` 运行时替换贴图（内置 `1024×1024` 透明底 `_placeholder.png`，默认映射给 `illust_char_618_acrbot_2`）。
 - **Wave 2 纯原生网络重定向（去 Frida，`AK_ABI_VERSION=3`）**：`ak_bootstrap.dll` 内置 `Qt5Network.dll` + `libcurl.dll` 早期 inline detour，`ak_mod.dll` 内置 `UnityWebRequest.InternalSetUrl` 与证书校验旁路钩子；支持 `redirect_asset=0` 自动放行静态资源 CDN、`net_bypass_hosts` 自定义直连域名与 ACE/遥测域名默认豁免，使用 `-Mode Native` 时自动启用 `enable_net_redirect=1` 脱离 Frida；使用 **`-Mode Standalone`**（或 `.\scripts\start-pc.ps1 -Standalone`）可在**官服/B服独立模式**下关闭网络重定向与 `:8444` 轮询，仅保留离线战斗修改器、立绘替换与 IL2CPP 工具箱。
@@ -250,7 +250,9 @@ git clone --recursive https://github.com/QWQcool/ArknightsCS.git
 cd ArknightsCS
 .\scripts\setup.ps1
 ```
-`setup.ps1` 会自动创建 `ak-server/.venv` 与 `client/.venv`，并直接复用随仓内置的 `ak-server/res/excel/` 与预编译 `ak_bootstrap.dll` + `ak_mod.dll`（免编译器开箱直玩）；仅在缺失或传入 `-RebuildNative` 时才会自动同步数据表或下载便携 Zig 0.17.0 重新编译。
+`setup.ps1` 会自动创建并更新 `ak-server/.venv`（含用于自动提取官方语音、Spine 2D 与泰拉场景的 `UnityPy`、`Pillow` 依赖）与 `client/.venv`，并直接复用随仓内置的 `ak-server/res/excel/` 与预编译 `ak_bootstrap.dll` + `ak_mod.dll`（免编译器开箱直玩）；仅在缺失或传入 `-RebuildNative` 时才会自动同步数据表或下载便携 Zig 0.17.0 重新编译。
+
+> **老用户 / 多机同步提示**：通过 `git pull` 拉取更新后，请再次执行 `.\scripts\setup.ps1`（若仅补装 Python 依赖可运行 `.\scripts\setup.ps1 -SkipGamedata -SkipNative -SkipClient`）。未安装 `UnityPy` / `Pillow` 时，启动器仍可正常显示内置阿米娅 Spine，但无法自动提取干员语音与其他官方立绘/场景（语音与全量资源均在首次使用时自动按需提取到 `%LOCALAPPDATA%\ArknightsCS\asset_cache\`，**无需手动执行解包命令**）。
 
 ### 2. 为官服 / B 服 PC 客户端打补丁（可逆，自动备份 `.bak`）
 ```powershell
@@ -295,7 +297,7 @@ cd ArknightsCS
   ```
 - 进入游戏后：
   - 按 **`Insert`** 开关游戏内中文 ImGui 肉鸽/GM 菜单；
-  - 按 **`Ctrl+Shift+R`** 在不关游戏的情况下热重载重新编译后的 `ak_mod.dll`；
+  - 按 **`Ctrl+Alt+Shift+R`** 在不关游戏的情况下热重载重新编译后的 `ak_mod.dll`；
   - 浏览器打开 **`http://127.0.0.1:8444`** 随时使用完整离线 Web GM 控制台。
 
 ---
@@ -315,7 +317,7 @@ ak-server\.venv\Scripts\python.exe scripts\import-save.py --file my_bili_save.js
 # 离线扫描客户端大版本升级后的 Qt5/libcurl 与 IL2CPP global-metadata.dat 符号兼容性
 ak-server\.venv\Scripts\python.exe scripts\verify-client-symbols.py
 
-# 仅增量重编 ak_mod.dll（配合游戏内 Ctrl+Shift+R 热重载）
+# 仅增量重编 ak_mod.dll（配合游戏内 Ctrl+Alt+Shift+R 热重载）
 .\scripts\build-native.ps1 -Target Mod
 
 # 运行全量自动化验收（加 -NativeSmoke 附加无头 ABI v3 WinHTTP + 热重载冒烟测试）
