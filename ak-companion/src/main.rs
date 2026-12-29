@@ -12,8 +12,8 @@ use serde_json::{json, Value};
 use tao::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize};
 use tao::event::{Event, StartCause, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy, EventLoopWindowTarget};
-use tao::platform::windows::WindowExtWindows;
-use tao::window::{Window, WindowBuilder};
+use tao::platform::windows::{IconExtWindows, WindowBuilderExtWindows, WindowExtWindows};
+use tao::window::{Icon, Window, WindowBuilder};
 use wry::{DragDropEvent, WebContext, WebView, WebViewBuilder};
 
 use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT};
@@ -171,6 +171,27 @@ fn apply_ex_style(window: &Window, add_flags: isize) {
     }
 }
 
+const APP_ICON_RESOURCE_ID: u16 = 1;
+const FALLBACK_ICON_64_RGBA: &[u8] = include_bytes!("../assets/app_icon_64.rgba");
+
+fn load_fallback_rgba_icon() -> Option<Icon> {
+    Icon::from_rgba(FALLBACK_ICON_64_RGBA.to_vec(), 64, 64).ok()
+}
+
+fn load_window_icon() -> Option<Icon> {
+    Icon::from_resource(APP_ICON_RESOURCE_ID, Some(PhysicalSize::new(32, 32)))
+        .or_else(|_| Icon::from_resource(APP_ICON_RESOURCE_ID, None))
+        .ok()
+        .or_else(load_fallback_rgba_icon)
+}
+
+fn load_taskbar_icon() -> Option<Icon> {
+    Icon::from_resource(APP_ICON_RESOURCE_ID, Some(PhysicalSize::new(256, 256)))
+        .or_else(|_| Icon::from_resource(APP_ICON_RESOURCE_ID, None))
+        .ok()
+        .or_else(load_fallback_rgba_icon)
+}
+
 fn apply_win11_rounded_corners(window: &Window) {
     // Windows 11 native DWM rounded corners + subtle DWM drop shadow.
     // DWMWA_WINDOW_CORNER_PREFERENCE = 33, DWMWCP_ROUND = 2.
@@ -267,6 +288,8 @@ fn create_launcher(
 ) -> ManagedPane {
     let window = WindowBuilder::new()
         .with_title("ArknightsCS")
+        .with_window_icon(load_window_icon())
+        .with_taskbar_icon(load_taskbar_icon())
         .with_decorations(false)
         .with_transparent(false)
         .with_inner_size(LogicalSize::new(1120.0, 640.0))
@@ -332,6 +355,8 @@ fn create_console(
 ) -> ManagedPane {
     let window = WindowBuilder::new()
         .with_title("ArknightsCS PRTS 战况台")
+        .with_window_icon(load_window_icon())
+        .with_taskbar_icon(load_taskbar_icon())
         .with_inner_size(LogicalSize::new(1240.0, 780.0))
         .with_min_inner_size(LogicalSize::new(640.0, 480.0))
         .with_visible(visible)
@@ -355,6 +380,7 @@ fn create_rail(
 ) -> ManagedPane {
     let window = WindowBuilder::new()
         .with_title("ArknightsCS 侧栏")
+        .with_window_icon(load_window_icon())
         .with_decorations(false)
         .with_always_on_top(true)
         .with_inner_size(PhysicalSize::new(344u32, 720u32))
@@ -381,6 +407,7 @@ fn create_hud(
 ) -> ManagedPane {
     let window = WindowBuilder::new()
         .with_title("ArknightsCS HUD")
+        .with_window_icon(load_window_icon())
         .with_decorations(false)
         .with_transparent(true)
         .with_always_on_top(true)
@@ -1046,4 +1073,15 @@ fn main() {
             _ => {}
         }
     });
+}
+
+#[cfg(test)]
+mod icon_tests {
+    use super::*;
+
+    #[test]
+    fn fallback_rgba_icon_has_exact_64x64_dimensions() {
+        assert_eq!(FALLBACK_ICON_64_RGBA.len(), 64 * 64 * 4);
+        assert!(load_fallback_rgba_icon().is_some());
+    }
 }

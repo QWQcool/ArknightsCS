@@ -27,12 +27,12 @@ function Test-PeX64Binary {
             throw "PE verification failed: missing MZ signature: $Path"
         }
         $peOffset = [System.BitConverter]::ToUInt32($dos, 0x3C)
-        if ($peOffset + 26 -gt $stream.Length) {
+        if ($peOffset + 160 -gt $stream.Length) {
             throw "PE verification failed: invalid e_lfanew ($peOffset): $Path"
         }
         $null = $stream.Seek([int64]$peOffset, [System.IO.SeekOrigin]::Begin)
-        $peHdr = New-Object byte[] 26
-        $null = $stream.Read($peHdr, 0, 26)
+        $peHdr = New-Object byte[] 160
+        $null = $stream.Read($peHdr, 0, 160)
         if ($peHdr[0] -ne 0x50 -or $peHdr[1] -ne 0x45 -or $peHdr[2] -ne 0x00 -or $peHdr[3] -ne 0x00) {
             throw "PE verification failed: missing PE\0\0 signature: $Path"
         }
@@ -43,6 +43,11 @@ function Test-PeX64Binary {
         }
         if ($optMagic -ne 0x020B) {
             throw ("PE verification failed: expected PE32+ magic 0x020B, got 0x{0:X4}: {1}" -f $optMagic, $Path)
+        }
+        $resRva = [System.BitConverter]::ToUInt32($peHdr, 152)
+        $resSize = [System.BitConverter]::ToUInt32($peHdr, 156)
+        if ($resRva -eq 0 -or $resSize -eq 0) {
+            Write-Warning "PE resource table (.rsrc) is empty in $Path (embedded app icon may be missing)"
         }
     } finally {
         $stream.Dispose()
