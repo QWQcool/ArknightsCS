@@ -1,5 +1,6 @@
 import os
 import json
+import shutil
 from base64 import urlsafe_b64encode, urlsafe_b64decode
 from base64 import b64encode, b64decode
 import io
@@ -197,34 +198,44 @@ async def download_file(url: str, filename: str, dirpath: str):
     os.makedirs(TMP_DIRPATH, exist_ok=True)
 
     tmp_filename = str(uuid4())
+    tmp_filepath = os.path.join(TMP_DIRPATH, tmp_filename)
 
     try:
-        proc = await asyncio.to_thread(
-            lambda: subprocess.run(
-                [
-                    "aria2c",
-                    "-q",
-                    "-d",
-                    TMP_DIRPATH,
-                    "-o",
-                    tmp_filename,
-                    "--auto-file-renaming=false",
-                    url,
-                ]
+        aria2_bin = shutil.which("aria2c")
+        downloaded = False
+        if aria2_bin:
+            proc = await asyncio.to_thread(
+                lambda: subprocess.run(
+                    [
+                        aria2_bin,
+                        "-q",
+                        "-d",
+                        TMP_DIRPATH,
+                        "-o",
+                        tmp_filename,
+                        "--auto-file-renaming=false",
+                        url,
+                    ]
+                )
             )
-        )
+            if proc.returncode == 0 and os.path.isfile(tmp_filepath):
+                downloaded = True
 
-        if proc.returncode:
-            raise ConnectionError(f"download_file: file {filename} failed")
+        if not downloaded:
+            client = get_httpx_client()
+            async with client.stream(
+                "GET", url, follow_redirects=True, timeout=60.0
+            ) as resp:
+                if resp.status_code != 200:
+                    raise ConnectionError(
+                        f"download_file: file {filename} failed (HTTP {resp.status_code})"
+                    )
+                async with aiofiles.open(tmp_filepath, "wb") as f:
+                    async for chunk in resp.aiter_bytes(chunk_size=65536):
+                        await f.write(chunk)
 
         os.makedirs(dirpath, exist_ok=True)
-
-        try:
-            os.replace(
-                os.path.join(TMP_DIRPATH, tmp_filename), os.path.join(dirpath, filename)
-            )
-        except Exception:
-            raise
+        os.replace(tmp_filepath, os.path.join(dirpath, filename))
     finally:
         remove_aria2_tmpfile(tmp_filename)
 

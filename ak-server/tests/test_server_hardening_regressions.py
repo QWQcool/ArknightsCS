@@ -909,3 +909,45 @@ def test_search_studio_enemies_all_level_type_unfiltered():
         r = client.get("/api/admin/studio/enemies", params={"level_type": "ALL", "limit": 50})
         assert r.status_code == 200
         assert r.json()["total"] == unfiltered["total"]
+
+
+def test_download_file_falls_back_to_httpx_without_aria2c(tmp_path, monkeypatch):
+    """Ensure asset downloads succeed via httpx streaming when aria2c is absent on Windows."""
+    from openbachelors.util import helper as helper_mod
+
+    monkeypatch.setattr(helper_mod, "TMP_DIRPATH", str(tmp_path / "tmp"))
+    monkeypatch.setattr(helper_mod.shutil, "which", lambda _name: None)
+
+    class _FakeResp:
+        status_code = 200
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def aiter_bytes(self, chunk_size=65536):
+            yield b'{"versionId":"26-12-23",'
+            yield b'"abInfos":[]}'
+
+    class _FakeClient:
+        def stream(self, method, url, **kwargs):
+            assert method == "GET"
+            assert url == "https://ak.hycdn.cn/test/hot_update_list.json"
+            return _FakeResp()
+
+    monkeypatch.setattr(helper_mod, "get_httpx_client", lambda: _FakeClient())
+
+    out_dir = tmp_path / "assets" / "26-12-23"
+    asyncio.run(
+        helper_mod.download_file(
+            "https://ak.hycdn.cn/test/hot_update_list.json",
+            "hot_update_list.json",
+            str(out_dir),
+        )
+    )
+    saved = out_dir / "hot_update_list.json"
+    assert saved.is_file()
+    assert saved.read_bytes() == b'{"versionId":"26-12-23","abInfos":[]}'
+
