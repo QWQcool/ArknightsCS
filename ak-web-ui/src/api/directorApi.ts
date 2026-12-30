@@ -79,6 +79,85 @@ export interface DirectorLiveState {
     level?: number;
     evolvePhase?: number;
   }>;
+  trigger_log: DirectorTriggerLogEntry[];
+  fired_triggers: string[];
+}
+
+export type DirectorTriggerEvent =
+  | "run_start"
+  | "enter_zone"
+  | "battle_win"
+  | "node_complete";
+
+export interface DirectorTriggerWhen {
+  event: DirectorTriggerEvent;
+  zone?: number | null;
+  stage_id?: string;
+  node_type?: string;
+  has_relic?: string;
+  missing_relic?: string;
+  min_gold?: number | null;
+  min_hope?: number | null;
+}
+
+export type DirectorTriggerActionKind =
+  | "grant_rewards"
+  | "trigger_story"
+  | "apply_zone_preset"
+  | "splice_shortcut"
+  | "set_ending"
+  | "banner_note";
+
+export interface DirectorTriggerAction {
+  kind: DirectorTriggerActionKind;
+  // grant_rewards
+  gold?: number;
+  hope?: number;
+  hp?: number;
+  shield?: number;
+  relics?: string[];
+  tickets?: string[];
+  // trigger_story
+  story_pack_id?: string;
+  // apply_zone_preset & splice_shortcut
+  target_zone?: number;
+  preset_key?: string;
+  template?: "boss_shortcut" | "relic_shop" | "recruit_supply";
+  boss_stage_id?: string;
+  ending_id?: string;
+  clear_run_on_win?: boolean;
+  bonus_gold?: number;
+  bonus_hope?: number;
+  // banner_note
+  text?: string;
+}
+
+export interface DirectorTriggerRule {
+  id: string;
+  name: string;
+  enabled: boolean;
+  theme: string;
+  once_per_run: boolean;
+  description: string;
+  when: DirectorTriggerWhen;
+  then: DirectorTriggerAction[];
+}
+
+export interface DirectorTriggerLogEntry {
+  ts: number;
+  rule_id: string;
+  rule_name: string;
+  event: string;
+  zone: number;
+  summary: string;
+}
+
+export interface DirectorTriggersListResp {
+  ok: boolean;
+  rules: DirectorTriggerRule[];
+  templates: DirectorTriggerRule[];
+  trigger_log: DirectorTriggerLogEntry[];
+  fired_triggers: string[];
 }
 
 export interface DirectorZoneReq {
@@ -590,6 +669,22 @@ export function normalizeDirectorLive(raw: any): DirectorLiveState {
     evolvePhase: c?.evolvePhase != null ? Math.round(safeNum(c.evolvePhase, 0)) : undefined,
   }));
 
+  const triggerLogRaw = Array.isArray(src?.trigger_log) ? src.trigger_log : [];
+  const triggerLog: DirectorTriggerLogEntry[] = triggerLogRaw
+    .filter((item: any) => item && typeof item === "object")
+    .map((item: any) => ({
+      ts: Math.round(safeNum(item.ts, 0)),
+      rule_id: String(item.rule_id || ""),
+      rule_name: String(item.rule_name || item.rule_id || "剧本规则"),
+      event: String(item.event || ""),
+      zone: Math.max(1, Math.round(safeNum(item.zone, 1))),
+      summary: String(item.summary || ""),
+    }));
+
+  const firedTriggers = Array.isArray(src?.fired_triggers)
+    ? src.fired_triggers.map((x: unknown) => String(x)).filter(Boolean)
+    : [];
+
   return {
     active,
     player_id: String(src?.player_id ?? src?.player ?? ""),
@@ -613,6 +708,8 @@ export function normalizeDirectorLive(raw: any): DirectorLiveState {
     started_at: src?.started_at != null ? safeNum(src.started_at, 0) : undefined,
     relics,
     squad,
+    trigger_log: triggerLog,
+    fired_triggers: firedTriggers,
   };
 }
 
@@ -1086,6 +1183,166 @@ export async function searchDirectorStages(
     kind: st?.kind,
     is_boss: Boolean(st?.is_boss || st?.kind === "boss"),
   }));
+}
+
+/* ==========================================================================
+   Module 2C-1: Conditional Scripted Trigger Rules APIs
+   ========================================================================== */
+
+function normalizeTriggerRule(raw: any): DirectorTriggerRule {
+  const whenRaw = raw?.when && typeof raw.when === "object" ? raw.when : {};
+  const thenRaw = Array.isArray(raw?.then) ? raw.then : [];
+  return {
+    id: String(raw?.id || ""),
+    name: String(raw?.name || raw?.id || "条件触发规则"),
+    enabled: raw?.enabled !== false,
+    theme: String(raw?.theme || ""),
+    once_per_run: raw?.once_per_run !== false,
+    description: String(raw?.description || ""),
+    when: {
+      event: (whenRaw.event as DirectorTriggerEvent) || "enter_zone",
+      zone: whenRaw.zone != null && whenRaw.zone !== "" ? Number(whenRaw.zone) : null,
+      stage_id: whenRaw.stage_id ? String(whenRaw.stage_id) : "",
+      node_type: whenRaw.node_type ? String(whenRaw.node_type) : "",
+      has_relic: whenRaw.has_relic ? String(whenRaw.has_relic) : "",
+      missing_relic: whenRaw.missing_relic ? String(whenRaw.missing_relic) : "",
+      min_gold:
+        whenRaw.min_gold != null && whenRaw.min_gold !== "" ? Number(whenRaw.min_gold) : null,
+      min_hope:
+        whenRaw.min_hope != null && whenRaw.min_hope !== "" ? Number(whenRaw.min_hope) : null,
+    },
+    then: thenRaw
+      .filter((a: any) => a && typeof a === "object" && a.kind)
+      .map((a: any) => ({ ...a, kind: a.kind as DirectorTriggerActionKind })),
+  };
+}
+
+export async function listDirectorTriggers(playerId?: string): Promise<DirectorTriggersListResp> {
+  const data = await api<any>(
+    `/api/admin/studio/director/triggers${qp({ player_id: playerId || undefined })}`,
+  );
+  const rulesRaw = Array.isArray(data?.rules) ? data.rules : [];
+  const tplRaw = Array.isArray(data?.templates) ? data.templates : [];
+  const logRaw = Array.isArray(data?.trigger_log) ? data.trigger_log : [];
+  const firedRaw = Array.isArray(data?.fired_triggers) ? data.fired_triggers : [];
+  return {
+    ok: data?.ok !== false,
+    rules: rulesRaw.map(normalizeTriggerRule),
+    templates: tplRaw.map(normalizeTriggerRule),
+    trigger_log: logRaw
+      .filter((item: any) => item && typeof item === "object")
+      .map((item: any) => ({
+        ts: Math.round(safeNum(item.ts, 0)),
+        rule_id: String(item.rule_id || ""),
+        rule_name: String(item.rule_name || item.rule_id || ""),
+        event: String(item.event || ""),
+        zone: Math.max(1, Math.round(safeNum(item.zone, 1))),
+        summary: String(item.summary || ""),
+      })),
+    fired_triggers: firedRaw.map((x: unknown) => String(x)).filter(Boolean),
+  };
+}
+
+export async function saveDirectorTrigger(
+  rule: DirectorTriggerRule,
+): Promise<{ ok: boolean; rule: DirectorTriggerRule; rules: DirectorTriggerRule[] }> {
+  const data = await api<any>("/api/admin/studio/director/triggers", {
+    method: "POST",
+    body: rule,
+  });
+  return {
+    ok: data?.ok !== false,
+    rule: normalizeTriggerRule(data?.rule || rule),
+    rules: Array.isArray(data?.rules) ? data.rules.map(normalizeTriggerRule) : [],
+  };
+}
+
+export async function createDirectorTriggerFromTemplate(
+  templateId: string,
+): Promise<{ ok: boolean; rule: DirectorTriggerRule; rules: DirectorTriggerRule[] }> {
+  const data = await api<any>("/api/admin/studio/director/triggers/from-template", {
+    method: "POST",
+    body: { template_id: templateId },
+  });
+  return {
+    ok: data?.ok !== false,
+    rule: normalizeTriggerRule(data?.rule || {}),
+    rules: Array.isArray(data?.rules) ? data.rules.map(normalizeTriggerRule) : [],
+  };
+}
+
+export async function toggleDirectorTrigger(
+  ruleId: string,
+  enabled: boolean,
+): Promise<{ ok: boolean; rule: DirectorTriggerRule; rules: DirectorTriggerRule[] }> {
+  const data = await api<any>(
+    `/api/admin/studio/director/triggers/${encodeURIComponent(ruleId)}/toggle`,
+    {
+      method: "POST",
+      body: { enabled },
+    },
+  );
+  return {
+    ok: data?.ok !== false,
+    rule: normalizeTriggerRule(data?.rule || {}),
+    rules: Array.isArray(data?.rules) ? data.rules.map(normalizeTriggerRule) : [],
+  };
+}
+
+export async function deleteDirectorTrigger(
+  ruleId: string,
+): Promise<{ ok: boolean; deleted: string; rules: DirectorTriggerRule[] }> {
+  const data = await api<any>(
+    `/api/admin/studio/director/triggers/${encodeURIComponent(ruleId)}`,
+    {
+      method: "DELETE",
+    },
+  );
+  return {
+    ok: data?.ok !== false,
+    deleted: String(data?.deleted || ruleId),
+    rules: Array.isArray(data?.rules) ? data.rules.map(normalizeTriggerRule) : [],
+  };
+}
+
+export async function fireDirectorTrigger(
+  ruleId: string,
+  playerId?: string,
+  force = true,
+): Promise<{
+  ok: boolean;
+  fired: boolean;
+  entry?: DirectorTriggerLogEntry;
+  trigger_log: DirectorTriggerLogEntry[];
+  fired_triggers: string[];
+}> {
+  const data = await api<any>(
+    `/api/admin/studio/director/triggers/${encodeURIComponent(ruleId)}/fire`,
+    {
+      method: "POST",
+      body: {
+        player_id: playerId || undefined,
+        force,
+      },
+    },
+  );
+  const logRaw = Array.isArray(data?.trigger_log) ? data.trigger_log : [];
+  return {
+    ok: data?.ok !== false,
+    fired: Boolean(data?.fired),
+    entry: data?.entry,
+    trigger_log: logRaw.map((item: any) => ({
+      ts: Math.round(safeNum(item?.ts, 0)),
+      rule_id: String(item?.rule_id || ""),
+      rule_name: String(item?.rule_name || item?.rule_id || ""),
+      event: String(item?.event || ""),
+      zone: Math.max(1, Math.round(safeNum(item?.zone, 1))),
+      summary: String(item?.summary || ""),
+    })),
+    fired_triggers: Array.isArray(data?.fired_triggers)
+      ? data.fired_triggers.map((x: unknown) => String(x)).filter(Boolean)
+      : [],
+  };
 }
 
 export type { StudioMapNode, StudioMapZone };

@@ -6,6 +6,7 @@ Extracts official local Arknights PC client assets on demand into a local cache:
   - Static HD character portraits (chararts/char_*.ab)
   - Official home lobby backgrounds (arts/ui/homebackground/wrapper/bg_*.ab)
   - Official operator voice clips (audio/sound_beta_2/voice_cn/ & voice/)
+  - Official client BGM tracks (audio/sound_beta_2/music/)
 
 Always prints a single UTF-8 JSON object to stdout.
 """
@@ -390,8 +391,12 @@ def resolve_ab_roots(game_dir_arg: str) -> tuple[Path | None, Path | None, Path 
     if not p.exists():
         return p, None, None
 
-    # Direct AB root (e.g. .../AB/Windows or a mock AB root with arts/chararts)
-    if (p / "arts").is_dir() or (p / "chararts").is_dir():
+    # Direct AB root (e.g. .../AB/Windows or a mock AB root with arts/chararts/audio)
+    has_ab_subdirs = any(
+        d.is_dir() and d.name.lower() in ("arts", "chararts", "audio", "music", "bgm")
+        for d in p.iterdir()
+    )
+    if has_ab_subdirs:
         streaming = p
         # Try to derive game_root & persistent root if standard layout
         game_root = p
@@ -2566,6 +2571,558 @@ def cmd_extract_voice(
 
 
 # ---------------------------------------------------------------------------
+# Subcommands 6 & 7: list-bgms & extract-bgm
+# ---------------------------------------------------------------------------
+
+MAX_BGM_CATALOG_ENTRIES = 200
+
+ICONIC_BGM_LABELS: dict[str, str] = {
+    "sys_title": "Rhodes Island · Title",
+    "m_sys_title": "Rhodes Island · Title",
+    "m_sys_void": "Rhodes Island · Lobby (Void)",
+    "m_sys_loading": "Mission Loading",
+    "m_sys_shop": "Closure's Store",
+    "m_sys_tech": "Rhodes Tech",
+    "m_sys_lab": "RIIC Base · Lab",
+    "m_sys_science": "Rhodes Archive & Science",
+    "m_sys_alive": "Alive Until Sunset",
+    "m_sys_ddd": "D.D.D.",
+    "m_sys_emperor": "Emperor",
+    "m_sys_fesready": "Obsidian Festival Lobby",
+    "m_sys_ccs0": "Contingency Contract #0 Lobby",
+    "m_sys_museum": "Terra Museum Lobby",
+    "m_bat_frostnova": "Battle · FrostNova",
+    "m_bat_frostnovaevolution": "Battle · Winter's Scar",
+    "m_bat_bldkgt": "Battle · Blood Knight",
+    "m_bat_mudrock": "Battle · Mudrock",
+}
+
+
+def _find_child_dir_ci(parent: Path, target_lower: str) -> Path | None:
+    if not parent.is_dir():
+        return None
+    try:
+        for entry in parent.iterdir():
+            if entry.is_dir() and entry.name.lower() == target_lower:
+                return entry
+    except OSError:
+        return None
+    return None
+
+
+def resolve_streaming_bgm_roots(game_dir_arg: str) -> tuple[Path | None, Path | None]:
+    """Resolve `(streaming_assets_guard_root, ab_windows_root)` from `--exe` or `--game-dir`."""
+    if not game_dir_arg:
+        return None, None
+    p = Path(game_dir_arg)
+    if p.is_file():
+        p = p.parent
+    if not p.exists() or not p.is_dir():
+        return None, None
+
+    # 1. Game root containing Arknights_Data or Arknights_Data itself
+    ak_data = p if p.name.lower() == "arknights_data" else _find_child_dir_ci(p, "arknights_data")
+    if ak_data is not None:
+        sa_dir = _find_child_dir_ci(ak_data, "streamingassets")
+        if sa_dir is not None:
+            ab_dir = _find_child_dir_ci(sa_dir, "ab")
+            win_dir = _find_child_dir_ci(ab_dir, "windows") if ab_dir is not None else None
+            return sa_dir, win_dir
+        return None, None
+
+    # 2. Direct StreamingAssets path or descendant inside StreamingAssets
+    parts_low = [part.lower() for part in p.parts]
+    if "streamingassets" in parts_low:
+        idx = parts_low.index("streamingassets")
+        sa_dir = Path(*p.parts[: idx + 1])
+        if p == sa_dir:
+            ab_dir = _find_child_dir_ci(sa_dir, "ab")
+            win_dir = _find_child_dir_ci(ab_dir, "windows") if ab_dir is not None else None
+            return sa_dir, win_dir or sa_dir
+        return sa_dir, p
+
+    # 3. Direct AB/Windows or synthetic test AB root containing audio/music/bgm/arts/chararts
+    try:
+        if any(
+            d.is_dir() and d.name.lower() in ("audio", "music", "bgm", "arts", "chararts")
+            for d in p.iterdir()
+        ):
+            return p, p
+    except OSError:
+        pass
+
+    return None, None
+
+
+def _discover_music_dirs(ab_windows_root: Path) -> list[Path]:
+    """Locate case-insensitive `audio` / `music` / `bgm` bundle directories under `AB/Windows`."""
+    if not ab_windows_root.is_dir():
+        return []
+
+    found: list[Path] = []
+    seen: set[Path] = set()
+    skip_audio_subdirs = ("voice", "sfx", "autochess_skin_se", "custom_se", "persist_se")
+
+    def _add(d: Path) -> None:
+        res = d.resolve()
+        if res not in seen:
+            seen.add(res)
+            found.append(d)
+
+    try:
+        top_dirs = sorted([d for d in ab_windows_root.iterdir() if d.is_dir()], key=lambda x: x.name.lower())
+    except OSError:
+        return []
+
+    audio_roots: list[Path] = []
+    for d in top_dirs:
+        low = d.name.lower()
+        if low in ("music", "bgm"):
+            _add(d)
+        elif low == "audio":
+            audio_roots.append(d)
+
+    for aroot in audio_roots:
+        matched_under_audio = False
+        queue: list[tuple[Path, int]] = [(aroot, 0)]
+        while queue:
+            cur, depth = queue.pop(0)
+            try:
+                children = sorted([c for c in cur.iterdir() if c.is_dir()], key=lambda x: x.name.lower())
+            except OSError:
+                continue
+            for child in children:
+                clow = child.name.lower()
+                if clow.startswith(skip_audio_subdirs) or clow.endswith("_se"):
+                    continue
+                if clow in ("music", "bgm") or "music" in clow or "bgm" in clow:
+                    _add(child)
+                    matched_under_audio = True
+                elif depth < 2:
+                    queue.append((child, depth + 1))
+
+        # Fallback if a flat audio/ directory holds music .ab bundles directly
+        if not matched_under_audio:
+            try:
+                if any(
+                    f.is_file()
+                    and f.name.lower().endswith(".ab")
+                    and f.name.lower().startswith(("m_sys_", "m_bat_", "m_avg_", "m_dia_", "sys_title", "bg_", "bgm_"))
+                    for f in aroot.iterdir()
+                ):
+                    _add(aroot)
+            except OSError:
+                pass
+
+    return found
+
+
+def _titleize_bgm_slug(slug: str) -> str:
+    cleaned = slug.replace("#", " ").replace("_", " ").replace("-", " ")
+    cleaned = re.sub(r"([a-zA-Z])(\d+)", r"\1 \2", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned.title() if cleaned else "Track"
+
+
+def _classify_bgm(raw_stem: str, rel_dirs_low: list[str]) -> str:
+    """Classify a BGM bundle into `'lobby' | 'roguelike' | 'event' | 'battle'`."""
+    low = raw_stem.lower()
+    if "rglk" in low or "rogue" in low or any(d.startswith("rogue") for d in rel_dirs_low):
+        return "roguelike"
+    if low.startswith(("m_bat_", "bat_", "m_bat1_", "m_bat2_")):
+        return "battle"
+    if low.startswith(("sys_title", "m_sys_title", "bg_", "homebg_")):
+        return "lobby"
+    if (
+        low.startswith(("m_sys_", "sys_"))
+        and not any(d.startswith(("act", "sandbox")) for d in rel_dirs_low)
+        and not re.match(r"^m_sys_act\d", low)
+    ):
+        return "lobby"
+    return "event"
+
+
+def _friendly_bgm_label(
+    raw_stem: str,
+    category: str,
+    home_bgs_meta: dict[str, dict[str, Any]],
+) -> str:
+    low = raw_stem.lower()
+    if low in ICONIC_BGM_LABELS:
+        return ICONIC_BGM_LABELS[low]
+
+    if raw_stem in home_bgs_meta:
+        hb_name = home_bgs_meta[raw_stem].get("name")
+        if hb_name and hb_name != raw_stem:
+            return f"Lobby · {hb_name}"
+
+    body = re.sub(r"^(m_sys_|m_bat1_|m_bat2_|m_bat_|m_avg_|m_dia_|homebg_|bgm_|bg_|sys_)", "", raw_stem, flags=re.IGNORECASE)
+
+    m_rglk = re.match(r"^rglk(\d+)_?(.*)$", body, flags=re.IGNORECASE)
+    if m_rglk:
+        is_num = int(m_rglk.group(1)) + 1
+        rest = _titleize_bgm_slug(m_rglk.group(2) or "Theme")
+        return f"IS#{is_num} · {rest}"
+
+    m_ccs = re.match(r"^ccs(\d+)_?(.*)$", body, flags=re.IGNORECASE)
+    if m_ccs:
+        cc_num = m_ccs.group(1)
+        rest = _titleize_bgm_slug(m_ccs.group(2)) if m_ccs.group(2) else "Theme"
+        return f"CC#{cc_num} · {rest}"
+
+    cat_prefix = {
+        "lobby": "Lobby",
+        "roguelike": "Roguelike",
+        "event": "Event",
+        "battle": "Battle",
+    }.get(category, "BGM")
+    return f"{cat_prefix} · {_titleize_bgm_slug(body or raw_stem)}"
+
+
+def _bgm_priority_key(raw_stem: str, category: str, rel_dirs_low: list[str], bgm_id: str) -> tuple[int, str]:
+    low = raw_stem.lower()
+    if low in ("sys_title", "m_sys_title", "m_sys_void") or low.startswith(("sys_title", "bg_", "homebg_")):
+        tier = 0
+    elif category == "lobby":
+        tier = 1
+    elif category == "roguelike" and low.startswith(("m_sys_", "sys_")):
+        tier = 2
+    elif category == "event" and low.startswith(("m_sys_", "sys_")):
+        tier = 3
+    elif category == "roguelike" and low.startswith(("m_bat", "bat_")):
+        tier = 4
+    elif category == "battle" and (
+        "boss" in low
+        or "frostnova" in low
+        or "ccs" in low
+        or any(d.startswith(("beta", "obt", "static")) for d in rel_dirs_low)
+    ):
+        tier = 5
+    elif category == "battle":
+        tier = 6
+    else:
+        tier = 7
+    return (tier, bgm_id.lower())
+
+
+def _load_homebg_names_optional(excel_dir: Path | None) -> dict[str, dict[str, Any]]:
+    if not excel_dir or not excel_dir.is_dir():
+        return {}
+    dmt = _read_json_optional(excel_dir / "display_meta_table.json")
+    out: dict[str, dict[str, Any]] = {}
+    for item in dmt.get("homeBackgroundData", {}).get("homeBgDataList", []):
+        if isinstance(item, dict) and item.get("bgId"):
+            out[str(item["bgId"])] = {"name": item.get("bgName") or item["bgId"]}
+    return out
+
+
+def _scan_bgm_entries(
+    streaming_guard_root: Path,
+    ab_windows_root: Path,
+    excel_dir: Path | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, Path]]:
+    """Scan all local BGM bundles without decompressing any UnityFS files.
+
+    Returns `(sorted_entries, raw_path_by_id)` where `raw_path_by_id` preserves unvalidated
+    symlink targets so `extract-bgm` can raise an explicit containment error if needed.
+    """
+    music_dirs = _discover_music_dirs(ab_windows_root)
+    if not music_dirs:
+        return [], {}
+
+    home_bgs_meta = _load_homebg_names_optional(excel_dir)
+    ab_files: list[Path] = []
+    for mdir in music_dirs:
+        if mdir == ab_windows_root or mdir.name.lower() == "audio":
+            try:
+                ab_files.extend(
+                    f for f in mdir.iterdir() if (f.is_file() or f.is_symlink()) and f.name.lower().endswith(".ab")
+                )
+            except OSError:
+                pass
+        else:
+            try:
+                ab_files.extend(
+                    f for f in mdir.rglob("*") if (f.is_file() or f.is_symlink()) and f.name.lower().endswith(".ab")
+                )
+            except OSError:
+                pass
+
+    ab_files.sort(key=lambda p: p.relative_to(ab_windows_root).as_posix().lower())
+
+    entries_by_id: dict[str, tuple[tuple[int, str], dict[str, Any]]] = {}
+    folder_by_id: dict[str, str] = {}
+    raw_path_by_id: dict[str, Path] = {}
+
+    for f in ab_files:
+        raw_stem = f.name.split(".")[0].strip()
+        if not raw_stem:
+            continue
+        low_stem = raw_stem.lower()
+        if low_stem == "empty" or low_stem.endswith("_intro_voice"):
+            continue
+        try:
+            sanitize_id(raw_stem)
+        except ValueError:
+            continue
+
+        rel_posix = f.relative_to(ab_windows_root).as_posix()
+        rel_parts = rel_posix.split("/")
+        rel_dirs_low = [p.lower() for p in rel_parts[:-1]]
+        parent_folder = "/".join(rel_dirs_low)
+
+        cand_id = raw_stem
+        if cand_id in folder_by_id and folder_by_id[cand_id] != parent_folder:
+            folder_slug = re.sub(r"[^A-Za-z0-9_-]+", "_", rel_parts[-2] if len(rel_parts) >= 2 else "alt").strip("_")
+            cand_id = f"{folder_slug}_{raw_stem}"
+            try:
+                sanitize_id(cand_id)
+            except ValueError:
+                continue
+
+        raw_path_by_id[cand_id] = f
+
+        try:
+            resolved_f = ensure_within(streaming_guard_root, f)
+            if not resolved_f.is_file():
+                continue
+        except ValueError:
+            # Excluded from list-bgms; raw_path_by_id retains it so extract-bgm rejects traversal symlinks explicitly
+            continue
+
+        category = _classify_bgm(raw_stem, rel_dirs_low)
+        friendly_name = _friendly_bgm_label(raw_stem, category, home_bgs_meta)
+        prio = _bgm_priority_key(raw_stem, category, rel_dirs_low, cand_id)
+
+        folder_by_id[cand_id] = parent_folder
+        entries_by_id[cand_id] = (
+            prio,
+            {
+                "id": cand_id,
+                "name": friendly_name,
+                "category": category,
+                "bundle_rel": rel_posix,
+            },
+        )
+
+    ranked = sorted(entries_by_id.values(), key=lambda item: item[0])
+    return [item[1] for item in ranked], raw_path_by_id
+
+
+def cmd_list_bgms(
+    game_dir_arg: str,
+    excel_dir: Path | None = None,
+    limit: int = MAX_BGM_CATALOG_ENTRIES,
+) -> dict[str, Any]:
+    streaming_guard_root, ab_windows_root = resolve_streaming_bgm_roots(game_dir_arg)
+    if not streaming_guard_root or not ab_windows_root:
+        return {"ok": True, "count": 0, "bgms": []}
+
+    entries, _raw_paths = _scan_bgm_entries(streaming_guard_root, ab_windows_root, excel_dir=excel_dir)
+    capped = entries[: max(0, limit)]
+    return {
+        "ok": True,
+        "count": len(capped),
+        "bgms": capped,
+    }
+
+
+def _is_bgm_cache_valid(out_dir: Path) -> dict[str, Any] | None:
+    mf_path = out_dir / "manifest.json"
+    if not mf_path.is_file():
+        return None
+    try:
+        mf = json.loads(mf_path.read_text(encoding="utf-8"))
+        if mf.get("schema") != SCHEMA_VERSION or mf.get("kind") != "bgm":
+            return None
+        audio_file = mf.get("audio_file")
+        mime = mf.get("mime")
+        if (
+            not isinstance(audio_file, str)
+            or not audio_file
+            or "/" in audio_file
+            or "\\" in audio_file
+            or not isinstance(mime, str)
+            or not mime
+        ):
+            return None
+        if Path(audio_file).suffix.lower() not in ALLOWED_AUDIO_EXTENSIONS:
+            return None
+        fp = ensure_within(out_dir, out_dir / audio_file)
+        if not fp.is_file() or fp.stat().st_size == 0:
+            return None
+        return mf
+    except Exception:
+        return None
+
+
+def _score_bgm_clip(clip_name: str, duration: float, bgm_id: str) -> tuple[int, float, str]:
+    low = clip_name.lower()
+    target_low = bgm_id.lower()
+    if low.endswith(("_loop", "_autoloop", "_full")):
+        tier = 4
+    elif low == target_low:
+        tier = 3
+    elif "loop" in low:
+        tier = 2
+    elif low.endswith("_intro") or "intro" in low:
+        tier = 1
+    else:
+        tier = 0
+    return (tier, duration, clip_name)
+
+
+def cmd_extract_bgm(
+    game_dir_arg: str,
+    cache_dir: Path,
+    bgm_id: str,
+    excel_dir: Path | None = None,
+    force: bool = False,
+) -> dict[str, Any]:
+    safe_id = sanitize_id(bgm_id)
+    out_dir = ensure_within(cache_dir, cache_dir / "bgms" / safe_id)
+
+    if not force:
+        cached_mf = _is_bgm_cache_valid(out_dir)
+        if cached_mf is not None:
+            audio_file = cached_mf["audio_file"]
+            return {
+                "ok": True,
+                "cached": True,
+                "id": cached_mf.get("id") or bgm_id,
+                "safe_id": safe_id,
+                "name": cached_mf.get("name") or bgm_id,
+                "audio_file": audio_file,
+                "mime": cached_mf["mime"],
+                "url_path": f"/cache/bgms/{safe_id}/{audio_file}",
+            }
+
+    with _asset_cache_lock(cache_dir, f"bgm:{safe_id}"):
+        if not force:
+            cached_mf = _is_bgm_cache_valid(out_dir)
+            if cached_mf is not None:
+                audio_file = cached_mf["audio_file"]
+                return {
+                    "ok": True,
+                    "cached": True,
+                    "id": cached_mf.get("id") or bgm_id,
+                    "safe_id": safe_id,
+                    "name": cached_mf.get("name") or bgm_id,
+                    "audio_file": audio_file,
+                    "mime": cached_mf["mime"],
+                    "url_path": f"/cache/bgms/{safe_id}/{audio_file}",
+                }
+
+        streaming_guard_root, ab_windows_root = resolve_streaming_bgm_roots(game_dir_arg)
+        if not streaming_guard_root or not ab_windows_root:
+            raise FileNotFoundError(f"StreamingAssets/AB/Windows not found for: {game_dir_arg}")
+
+        entries, raw_paths = _scan_bgm_entries(streaming_guard_root, ab_windows_root, excel_dir=excel_dir)
+        entry_by_id = {e["id"]: e for e in entries}
+        entry_by_low = {e["id"].lower(): e for e in entries}
+
+        raw_cand = raw_paths.get(bgm_id)
+        if raw_cand is None:
+            for k, v in raw_paths.items():
+                if k.lower() == bgm_id.lower():
+                    raw_cand = v
+                    break
+
+        if raw_cand is None:
+            raise FileNotFoundError(f"BGM bundle not found: {bgm_id}")
+
+        # Strictly enforce that the resolved bundle stays inside StreamingAssets
+        ab_path = ensure_within(streaming_guard_root, raw_cand)
+        if not ab_path.is_file():
+            raise FileNotFoundError(f"BGM bundle file missing: {bgm_id}")
+
+        matched_entry = entry_by_id.get(bgm_id) or entry_by_low.get(bgm_id.lower())
+        canonical_id = matched_entry["id"] if matched_entry else bgm_id
+        friendly_name = matched_entry["name"] if matched_entry else _friendly_bgm_label(bgm_id, "lobby", {})
+
+        UnityPy = _load_unitypy()
+        env = UnityPy.load(str(ab_path))
+
+        clip_candidates: list[tuple[tuple[int, float, str], Any]] = []
+        for obj in env.objects:
+            if obj.type.name == "AudioClip":
+                d = obj.read()
+                cname = getattr(d, "m_Name", "") or ""
+                clen = float(getattr(d, "m_Length", 0.0) or 0.0)
+                clip_candidates.append((_score_bgm_clip(cname, clen, canonical_id), d))
+
+        if not clip_candidates:
+            raise RuntimeError(f"No AudioClip objects found inside {ab_path.name}")
+
+        clip_candidates.sort(key=lambda item: item[0], reverse=True)
+
+        chosen_bytes: bytes | None = None
+        chosen_ext: str | None = None
+        decode_errors: list[str] = []
+        for (_score, clip) in clip_candidates:
+            cname = getattr(clip, "m_Name", "") or "track"
+            try:
+                samples = clip.samples
+                if not samples:
+                    continue
+                sample_name, raw_audio = next(iter(samples.items()))
+                if not raw_audio:
+                    continue
+                payload = bytes(raw_audio)
+                ext = _detect_audio_extension(str(sample_name), payload)
+                chosen_bytes = payload
+                chosen_ext = ext
+                break
+            except Exception as exc:
+                decode_errors.append(f"{cname}: {exc}")
+
+        if chosen_bytes is None or chosen_ext is None:
+            detail = f" ({'; '.join(decode_errors[:3])})" if decode_errors else ""
+            raise RuntimeError(f"Failed to decode any AudioClip samples from {ab_path.name}{detail}")
+
+        out_dir.mkdir(parents=True, exist_ok=True)
+        gen = _new_generation_token()
+        audio_file = f"track.{gen}{chosen_ext}"
+        mime = AUDIO_MIME_BY_EXT.get(chosen_ext, "application/octet-stream")
+        written_paths: list[Path] = []
+
+        try:
+            track_path = ensure_within(out_dir, out_dir / audio_file)
+            atomic_write_bytes(track_path, chosen_bytes)
+            written_paths.append(track_path)
+
+            if not track_path.is_file() or track_path.stat().st_size == 0:
+                raise RuntimeError(f"Generated BGM output missing or empty: {audio_file}")
+
+            manifest: dict[str, Any] = {
+                "schema": SCHEMA_VERSION,
+                "kind": "bgm",
+                "id": canonical_id,
+                "safe_id": safe_id,
+                "name": friendly_name,
+                "audio_file": audio_file,
+                "mime": mime,
+            }
+            atomic_write_json(ensure_within(out_dir, out_dir / "manifest.json"), manifest)
+        except Exception:
+            _cleanup_written_paths(written_paths)
+            raise
+
+        _cleanup_stale_files(out_dir, {audio_file})
+
+        return {
+            "ok": True,
+            "cached": False,
+            "id": canonical_id,
+            "safe_id": safe_id,
+            "name": friendly_name,
+            "audio_file": audio_file,
+            "mime": mime,
+            "url_path": f"/cache/bgms/{safe_id}/{audio_file}",
+        }
+
+
+# ---------------------------------------------------------------------------
 # CLI Entrypoint
 # ---------------------------------------------------------------------------
 
@@ -2604,6 +3161,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_vox.add_argument("--lang", default="cn", help="Voice language (cn, jp, en, kr)")
     p_vox.add_argument("--force", action="store_true", help="Bypass cache and re-extract")
 
+    p_lbgm = sub.add_parser("list-bgms", help="List available official local Arknights BGM bundles")
+    p_lbgm.add_argument("--exe", default=None, help="Path to Arknights.exe")
+    p_lbgm.add_argument("--game-dir", default=None, help="Path to Arknights game dir or AB root")
+    p_lbgm.add_argument("--cache-dir", default=None, help="Optional local extracted asset cache dir")
+    p_lbgm.add_argument("--excel-dir", default=None, help="Optional ak-server/res/excel dir")
+    p_lbgm.add_argument("--limit", type=int, default=MAX_BGM_CATALOG_ENTRIES, help="Max entries to return")
+
+    p_ebgm = sub.add_parser("extract-bgm", help="Extract an official Arknights BGM AudioClip")
+    p_ebgm.add_argument("--exe", default=None, help="Path to Arknights.exe")
+    p_ebgm.add_argument("--game-dir", default=None, help="Path to Arknights game dir or AB root")
+    p_ebgm.add_argument("--id", required=True, help="BGM ID from list-bgms")
+    p_ebgm.add_argument("--cache-dir", required=True, help="Local extracted asset cache dir")
+    p_ebgm.add_argument("--excel-dir", default=None, help="Optional ak-server/res/excel dir")
+    p_ebgm.add_argument("--force", action="store_true", help="Bypass cache and re-extract")
+
     return parser
 
 
@@ -2616,24 +3188,46 @@ def main(argv: list[str] | None = None) -> int:
 
     parser = build_parser()
     args = parser.parse_args(argv)
-    cache_dir = Path(args.cache_dir)
+    cache_dir = Path(args.cache_dir) if getattr(args, "cache_dir", None) else None
     excel_dir = Path(args.excel_dir) if args.excel_dir else default_excel_dir()
 
     try:
         if args.command == "catalog":
+            assert cache_dir is not None
             result = cmd_catalog(args.game_dir, cache_dir, excel_dir)
         elif args.command == "extract-dynchar":
+            assert cache_dir is not None
             result = cmd_extract_dynchar(args.game_dir, cache_dir, args.id, force=args.force)
         elif args.command == "extract-charart":
+            assert cache_dir is not None
             result = cmd_extract_charart(args.game_dir, cache_dir, args.id, force=args.force)
         elif args.command == "extract-homebg":
+            assert cache_dir is not None
             result = cmd_extract_homebg(args.game_dir, cache_dir, args.id, force=args.force)
         elif args.command == "extract-voice":
+            assert cache_dir is not None
             result = cmd_extract_voice(
                 args.game_dir,
                 cache_dir,
                 args.char_id,
                 lang=args.lang,
+                excel_dir=excel_dir,
+                force=args.force,
+            )
+        elif args.command == "list-bgms":
+            target_game = args.game_dir or args.exe
+            if not target_game:
+                raise ValueError("Pass --exe or --game-dir for list-bgms")
+            result = cmd_list_bgms(target_game, excel_dir=excel_dir, limit=args.limit)
+        elif args.command == "extract-bgm":
+            assert cache_dir is not None
+            target_game = args.game_dir or args.exe
+            if not target_game:
+                raise ValueError("Pass --exe or --game-dir for extract-bgm")
+            result = cmd_extract_bgm(
+                target_game,
+                cache_dir,
+                args.id,
                 excel_dir=excel_dir,
                 force=args.force,
             )

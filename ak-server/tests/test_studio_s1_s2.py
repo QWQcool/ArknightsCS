@@ -669,3 +669,173 @@ def test_real_player_data_hooks_overlay_json(isolated_studio_dirs, test_player_i
     assert cur["player"]["cursor"]["zone"] == max_zone + 1
     assert cur["player"]["property"]["gold"] == gold_before + 15 + 25
     assert _resolve_studio_custom_node_kind(pd, max_zone + 1, "0") == (True, "SHOP")
+
+
+def test_battle_reports_2b_timeline_skill_windows_and_leaderboard(
+    isolated_studio_dirs, studio_client
+):
+    import json
+
+    # 1. Enriched report with >1800 timeline points, skill_windows with blank name, & 2B op fields
+    raw_timeline = [
+        {
+            "t": float(i),
+            "dps": 120.0 + (i % 50),
+            "dps5": 880.5 if i == 12 else 150.0,
+            "hps5": 45.0,
+            "dtps5": 20.0,
+            "enemies": 4,
+            "active_skills": ["阿米娅"] if 5 <= i <= 15 else 0,
+        }
+        for i in range(1850)
+    ]
+    raw_windows = [
+        {
+            "char_id": "char_002_amiya",
+            "source_id": "char_002_amiya",
+            "name": "",
+            "is_token": False,
+            "start_sec": 5.0,
+            "end_sec": 15.0,
+            "dmg": 4200.0,
+            "active": False,
+        }
+    ] + [
+        {
+            "char_id": "char_999_extra",
+            "source_id": "char_999_extra",
+            "name": f"Extra#{k}",
+            "is_token": False,
+            "start_sec": 1.0,
+            "end_sec": 2.0,
+            "dmg": 10.0,
+            "active": False,
+        }
+        for k in range(270)
+    ]
+
+    r1 = studio_client.post(
+        "/api/admin/reports",
+        json={
+            "stage_id": "main_01-07",
+            "mode": "NORMAL",
+            "duration_sec": 40.0,
+            "victory": True,
+            "source": "dps_meter",
+            "operators": [
+                {
+                    "char_id": "char_002_amiya",
+                    "phys_dmg": 200.0,
+                    "arts_dmg": 5000.0,
+                    "true_dmg": 1800.0,
+                    "elem_dmg": 300.0,
+                    "heal": 0.0,
+                    "dmg_taken": 120.0,
+                    "hits": 42,
+                    "skill_dmg": 4200.0,
+                    "skill_sec": 10.0,
+                    "eff_dmg": 6900.0,
+                    "overkill": 400.0,
+                },
+                {
+                    "char_id": "char_102_texas",
+                    "phys_dmg": 1500.0,
+                    "arts_dmg": 400.0,
+                    "true_dmg": 0.0,
+                    "elem_dmg": 0.0,
+                    "heal": 100.0,
+                    "dmg_taken": 350.0,
+                    "hits": 25,
+                    "skill_dmg": 800.0,
+                    "skill_sec": 4.0,
+                    "eff_dmg": 1800.0,
+                    "overkill": 100.0,
+                },
+            ],
+            "timeline": raw_timeline,
+            "skill_windows": raw_windows,
+        },
+    )
+    assert r1.status_code == 200
+    rep1 = r1.json()["report"]
+    assert len(rep1["timeline"]) == 1800
+    assert len(rep1["skill_windows"]) == 256
+    assert rep1["skill_windows"][0]["name"] == "阿米娅"
+    assert rep1["peak_dps"] == 880.5
+    assert rep1["damage_breakdown"] == {
+        "phys_dmg": 1700.0,
+        "arts_dmg": 5400.0,
+        "true_dmg": 1800.0,
+        "elem_dmg": 300.0,
+    }
+    assert rep1["mvp"]["char_id"] == "char_002_amiya"
+    assert rep1["mvp"]["name"] == "阿米娅"
+    assert rep1["operators"][0]["skill_dmg"] == 4200.0
+    assert rep1["operators"][0]["eff_dmg"] == 6900.0
+    assert rep1["operators"][0]["overkill"] == 400.0
+
+    # 2. Add a faster tie-breaker run and a defeated higher-DPS run on main_01-07, plus another stage
+    r2 = studio_client.post(
+        "/api/admin/reports",
+        json={
+            "stage_id": "main_01-07",
+            "duration_sec": 20.0,
+            "victory": True,
+            "operators": [{"char_id": "char_002_amiya", "arts_dmg": 4600.0}],  # 230.0 DPS, 20s vs 40s!
+        },
+    ).json()["report"]
+    assert r2["total_dps"] == rep1["total_dps"] == 230.0
+    assert r2["peak_dps"] == 230.0  # fallback to total_dps when timeline omitted
+
+    r_fail = studio_client.post(
+        "/api/admin/reports",
+        json={
+            "stage_id": "main_01-07",
+            "duration_sec": 10.0,
+            "victory": False,
+            "operators": [{"char_id": "char_002_amiya", "arts_dmg": 5000.0}],  # 500.0 DPS defeat
+        },
+    ).json()["report"]
+
+    studio_client.post(
+        "/api/admin/reports",
+        json={
+            "stage_id": "main_01-08",
+            "duration_sec": 30.0,
+            "victory": True,
+            "operators": [{"char_id": "char_002_amiya", "true_dmg": 9000.0}],  # 300.0 DPS
+        },
+    )
+
+    # 3. Simulate a legacy index.json entry missing peak_dps/mvp_name/squad/has_timeline
+    idx_path = isolated_studio_dirs["reports_dir"] / "index.json"
+    idx_data = json.loads(idx_path.read_text(encoding="utf-8"))
+    for entry in idx_data["reports"]:
+        if entry["id"] == r2["id"]:
+            entry.pop("peak_dps", None)
+            entry.pop("mvp_name", None)
+            entry.pop("mvp_char_id", None)
+            entry.pop("squad", None)
+            entry.pop("has_timeline", None)
+    idx_path.write_text(json.dumps(idx_data), encoding="utf-8")
+
+    # 4. Query stage leaderboard via both primary route and studio alias
+    lb_all = studio_client.get("/api/admin/reports/leaderboard").json()
+    lb_alias = studio_client.get("/api/admin/studio/reports/leaderboard").json()
+    assert lb_all["ok"] is True
+    assert lb_all == lb_alias
+    assert len(lb_all["stages"]) == 2
+    st_107 = next(s for s in lb_all["stages"] if s["stage_id"] == "main_01-07")
+    assert st_107["run_count"] == 3
+    assert st_107["best_dps"] == 500.0
+    assert st_107["fastest_sec"] == 20.0  # fastest victorious run
+
+    # Filtered by stage_id + victory_only=True -> defeat (500 DPS) excluded; 20s run beats 40s run on tie!
+    lb_win = studio_client.get(
+        "/api/admin/reports/leaderboard?stage_id=main_01-07&victory_only=true"
+    ).json()
+    assert [e["id"] for e in lb_win["entries"]] == [r2["id"], rep1["id"]]
+    assert [e["rank"] for e in lb_win["entries"]] == [1, 2]
+    assert lb_win["entries"][0]["mvp_name"] == "阿米娅"
+    assert lb_win["entries"][0]["squad"][0]["char_id"] == "char_002_amiya"
+    assert r_fail["id"] not in [e["id"] for e in lb_win["entries"]]

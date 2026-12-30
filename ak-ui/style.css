@@ -386,27 +386,241 @@ body[data-view="rail"] {
   gap: 12px;
 }
 
-/* Chart */
-.chart-wrap {
+/* HTML5 Canvas Timeline Replay & Skill Axis Gantt */
+.timeline-replay-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.timeline-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.series-toggles {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+.series-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: rgba(2, 6, 23, 0.42);
+  color: var(--text-dim);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.12s;
+}
+.series-pill:hover {
+  color: var(--text);
+  border-color: var(--border-strong);
+}
+.series-pill.on {
+  color: var(--text);
+  background: rgba(30, 41, 59, 0.82);
+  border-color: rgba(148, 163, 184, 0.34);
+}
+.series-pill .s-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  opacity: 0.35;
+}
+.series-pill.on .s-dot {
+  opacity: 1;
+  box-shadow: 0 0 6px currentColor;
+}
+.timeline-static-readout {
+  font-size: 11px;
+  color: var(--text-sub);
+}
+.timeline-stage {
   position: relative;
   width: 100%;
-  height: 138px;
+  border-radius: var(--radius-sm);
+  background: rgba(2, 6, 23, 0.36);
+  border: 1px solid rgba(148, 163, 184, 0.12);
+  overflow: hidden;
 }
-.chart-svg {
+.timeline-canvas {
   width: 100%;
   height: 100%;
   display: block;
+  cursor: crosshair;
 }
-.chart-tooltip {
+.timeline-hud-float {
   position: absolute;
-  top: 6px;
-  right: 8px;
-  background: rgba(8, 12, 20, 0.88);
+  top: 8px;
+  left: 120px;
+  z-index: 6;
+  min-width: 218px;
+  max-width: 340px;
+  background: rgba(7, 11, 19, 0.94);
   border: 1px solid var(--border-strong);
-  border-radius: 5px;
-  padding: 3px 8px;
+  border-radius: 6px;
+  padding: 6px 9px;
   font-size: 11px;
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.55);
   pointer-events: none;
+}
+.timeline-hud-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 4px;
+  margin-bottom: 4px;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.16);
+}
+.timeline-hud-t {
+  font-weight: 800;
+  color: var(--accent);
+  font-size: 12px;
+}
+.timeline-hud-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 3px 10px;
+}
+.timeline-hud-skills {
+  margin-top: 4px;
+  padding-top: 4px;
+  border-top: 1px dashed rgba(148, 163, 184, 0.18);
+  color: var(--warn);
+  font-size: 11px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Skill Axis Gantt Track (aligned 1:1 with canvas plot area: 112px left / 52px right) */
+.skill-gantt {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 7px 0 4px;
+  border-radius: var(--radius-sm);
+  background: rgba(2, 6, 23, 0.28);
+  border: 1px solid rgba(148, 163, 184, 0.12);
+}
+.gantt-head {
+  display: grid;
+  grid-template-columns: 112px minmax(0, 1fr) 52px;
+  align-items: center;
+  font-size: 10px;
+  color: var(--text-dim);
+  padding-bottom: 3px;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.1);
+}
+.gantt-head-lbl {
+  padding-left: 8px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  color: var(--text-sub);
+}
+.gantt-ticks {
+  display: flex;
+  justify-content: space-between;
+  font-size: 10px;
+  color: var(--text-dim);
+}
+.gantt-lane {
+  display: grid;
+  grid-template-columns: 112px minmax(0, 1fr) 52px;
+  align-items: center;
+  min-height: 22px;
+}
+.gantt-op {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0 6px 0 8px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.gantt-op-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 2px;
+  flex-shrink: 0;
+}
+.gantt-track {
+  position: relative;
+  height: 18px;
+  border-radius: 4px;
+  background: rgba(15, 23, 42, 0.68);
+  border: 1px solid rgba(148, 163, 184, 0.1);
+  overflow: hidden;
+}
+.gantt-grid-line {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: rgba(148, 163, 184, 0.09);
+  pointer-events: none;
+}
+.gantt-cursor {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 1.5px;
+  background: rgba(255, 255, 255, 0.72);
+  box-shadow: 0 0 6px var(--accent);
+  pointer-events: none;
+  z-index: 4;
+}
+.gantt-bar {
+  position: absolute;
+  top: 2px;
+  bottom: 2px;
+  border-radius: 3px;
+  background: linear-gradient(90deg, var(--gb-c1, #0284c7), var(--gb-c2, #38bdf8));
+  border: 1px solid rgba(255, 255, 255, 0.34);
+  box-shadow: 0 0 10px rgba(56, 189, 248, 0.24);
+  display: flex;
+  align-items: center;
+  padding: 0 5px;
+  font-size: 10px;
+  font-weight: 700;
+  color: #fff;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.85);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  z-index: 2;
+}
+.gantt-bar:hover {
+  filter: brightness(1.15);
+  z-index: 3;
+}
+.gantt-bar.is-active {
+  border-color: var(--warn);
+  box-shadow: 0 0 12px rgba(251, 191, 36, 0.55);
+}
+.gantt-sum {
+  padding-right: 6px;
+  text-align: right;
+  font-size: 10px;
+  color: var(--text-sub);
+  white-space: nowrap;
+}
+.gantt-empty {
+  padding: 4px 10px;
+  font-size: 11px;
+  color: var(--text-dim);
 }
 
 /* Operator Ranking Rows */
@@ -825,14 +1039,222 @@ body[data-view="rail"] {
 }
 .input:focus { border-color: var(--accent); }
 
+/* 4-Type Damage Composition & Effective/Overkill Breakdown */
+.comp-panel {
+  display: grid;
+  grid-template-columns: 1.3fr 1fr;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: rgba(2, 6, 23, 0.32);
+  border: 1px solid var(--border);
+  margin-bottom: 12px;
+}
+.comp-block-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--text-sub);
+  margin-bottom: 6px;
+}
+.comp-bar-lg {
+  width: 100%;
+  height: 12px;
+  border-radius: 4px;
+  background: rgba(15, 23, 42, 0.8);
+  border: 1px solid rgba(148, 163, 184, 0.14);
+  overflow: hidden;
+  display: flex;
+  margin-bottom: 7px;
+}
+.comp-chips {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 5px;
+}
+.comp-chip {
+  padding: 4px 6px;
+  border-radius: 4px;
+  background: rgba(15, 23, 42, 0.52);
+  border: 1px solid rgba(148, 163, 184, 0.12);
+  font-size: 10px;
+}
+.comp-chip-head {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--text-sub);
+}
+.comp-chip-val {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--text);
+  margin-top: 1px;
+}
+.eff-bar-seg {
+  height: 100%;
+  background: linear-gradient(90deg, #059669, var(--ok));
+}
+.ovk-bar-seg {
+  height: 100%;
+  background: linear-gradient(90deg, #d97706, var(--bad));
+  opacity: 0.82;
+}
+.eff-metrics-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 11px;
+  color: var(--text-sub);
+}
+.op-bar-col {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+.op-comp-line {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 10px;
+  color: var(--text-dim);
+  white-space: nowrap;
+  overflow: hidden;
+}
+.op-type-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  overflow: hidden;
+}
+.op-eff-pill {
+  color: var(--text-sub);
+  flex-shrink: 0;
+}
+
+/* Same-Stage Local Squad Leaderboard */
+.stage-board {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+.stage-board-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+.stage-board-title {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.stage-board-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.stage-board-row {
+  display: grid;
+  grid-template-columns: 32px minmax(150px, 1.35fr) minmax(110px, 0.9fr) 178px;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  background: rgba(2, 6, 23, 0.3);
+  border: 1px solid var(--border);
+  cursor: pointer;
+  transition: background 0.12s, border-color 0.12s;
+}
+.stage-board-row:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+}
+.stage-board-row.is-current {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.22) inset;
+}
+.sb-rank {
+  font-size: 12px;
+  font-weight: 800;
+  color: var(--text-dim);
+  text-align: center;
+}
+.stage-board-row:nth-child(1) .sb-rank { color: #fbbf24; }
+.stage-board-row:nth-child(2) .sb-rank { color: #cbd5e1; }
+.stage-board-row:nth-child(3) .sb-rank { color: #fb923c; }
+.squad-chips {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.squad-chip {
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: rgba(30, 41, 59, 0.78);
+  border: 1px solid rgba(148, 163, 184, 0.18);
+  color: var(--text-sub);
+  white-space: nowrap;
+}
+.squad-chip.mvp {
+  color: var(--accent);
+  border-color: var(--border-strong);
+  background: rgba(56, 189, 248, 0.12);
+  font-weight: 700;
+}
+.sb-bar-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.sb-bar-track {
+  height: 7px;
+  border-radius: 4px;
+  background: rgba(15, 23, 42, 0.8);
+  overflow: hidden;
+}
+.sb-bar-fill {
+  height: 100%;
+  border-radius: 4px;
+  background: linear-gradient(90deg, var(--accent-2), var(--accent));
+}
+.sb-metrics {
+  display: flex;
+  align-items: baseline;
+  justify-content: flex-end;
+  gap: 8px;
+  font-size: 11px;
+  white-space: nowrap;
+}
+
 @media (max-width: 1080px) {
   .kpi-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .combat-layout { grid-template-columns: 1fr; }
   .trainer-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .history-layout { grid-template-columns: 1fr; }
+  .comp-panel { grid-template-columns: 1fr; }
+  .stage-board-row { grid-template-columns: 28px 1fr 156px; }
+  .sb-bar-wrap { display: none; }
 }
 @media (max-width: 640px) {
   .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .trainer-grid { grid-template-columns: 1fr; }
   .theme-cards { grid-template-columns: 1fr; }
+  .comp-chips { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .stage-board-row { grid-template-columns: 26px 1fr; }
+  .sb-metrics { justify-content: flex-start; }
 }

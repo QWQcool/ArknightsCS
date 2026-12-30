@@ -15,9 +15,12 @@ import {
 import { api, fmtNum, fmtTime, safeNum } from "../api/client";
 import {
   getDirectorReportCard,
+  getStageLeaderboard,
   listDirectorArchives,
   type DirectorArchiveSummary,
   type RunReportCard,
+  type StageLeaderboardEntry,
+  type StageLeaderboardStageOption,
 } from "../api/extApi";
 import { useApp } from "../store/appStore";
 import {
@@ -30,6 +33,13 @@ import {
   Panel,
   SegmentedControl,
 } from "../components";
+import {
+  BattleTimelineAndSkillAxis,
+  DamageCompositionPanel,
+  StageLeaderboardPanel,
+  normalizeSkillWindows,
+  normalizeTimelinePoints,
+} from "./studio/BattleTelemetryCharts";
 
 interface ReportSummaryItem {
   id: string;
@@ -71,6 +81,10 @@ interface NormalizedReportOp {
   taken: number;
   hits: number;
   dps: number;
+  skillDmg: number;
+  skillSec: number;
+  effDmg: number;
+  overkill: number;
   barSum: number;
 }
 
@@ -146,6 +160,10 @@ function extractReportOps(rep: any): NormalizedReportOp[] {
       const taken = safeNum(op?.dmg_taken ?? op?.taken ?? op?.damage_taken ?? op?.total_taken, 0);
       const hits = safeNum(op?.hits, 0);
       const dps = safeNum(op?.dps, dmg / dur);
+      const skillDmg = safeNum(op?.skill_dmg, 0);
+      const skillSec = safeNum(op?.skill_sec, 0);
+      const effDmg = safeNum(op?.eff_dmg, 0);
+      const overkill = safeNum(op?.overkill, 0);
       return {
         char_id: String(op?.char_id || op?.charId || op?.id || ""),
         name: String(op?.name || op?.char_name || op?.char_id || op?.id || "未知干员"),
@@ -159,6 +177,10 @@ function extractReportOps(rep: any): NormalizedReportOp[] {
         taken,
         hits,
         dps,
+        skillDmg,
+        skillSec,
+        effDmg,
+        overkill,
         barSum: Math.max(dmg, totalSum) + heal,
       };
     })
@@ -176,7 +198,14 @@ const SEG_COLORS = {
 export default function StudioReportsView() {
   const { refreshTick, toast, setActiveView } = useApp();
 
-  const [activeTab, setActiveTab] = useState<"battle" | "archives">("battle");
+  const [activeTab, setActiveTab] = useState<"battle" | "leaderboard" | "archives">("battle");
+
+  // --- Stage Squad Leaderboard (Module 2B) State ---
+  const [lbStages, setLbStages] = useState<StageLeaderboardStageOption[]>([]);
+  const [lbEntries, setLbEntries] = useState<StageLeaderboardEntry[]>([]);
+  const [lbStageId, setLbStageId] = useState<string>("");
+  const [lbVictoryOnly, setLbVictoryOnly] = useState<boolean>(false);
+  const [loadingLb, setLoadingLb] = useState<boolean>(false);
 
   // --- Single-Battle DPS Reports State ---
   const [reports, setReports] = useState<ReportSummaryItem[]>([]);
@@ -309,10 +338,31 @@ export default function StudioReportsView() {
     [loadArchiveCard, toast],
   );
 
+  const loadLeaderboard = useCallback(
+    async (silent = false, stageOverride?: string, winOverride?: boolean) => {
+      setLoadingLb(true);
+      try {
+        const res = await getStageLeaderboard({
+          stage_id: stageOverride !== undefined ? stageOverride : lbStageId,
+          victory_only: winOverride !== undefined ? winOverride : lbVictoryOnly,
+          limit: 30,
+        });
+        setLbStages(res.stages);
+        setLbEntries(res.entries);
+      } catch (e: any) {
+        if (!silent) toast(`加载同关卡排行榜失败: ${e.message}`, "err");
+      } finally {
+        setLoadingLb(false);
+      }
+    },
+    [lbStageId, lbVictoryOnly, toast],
+  );
+
   useEffect(() => {
     void loadReports(true);
     void loadArchives(true);
-  }, [refreshTick, loadReports, loadArchives]);
+    void loadLeaderboard(true);
+  }, [refreshTick, loadReports, loadArchives, loadLeaderboard]);
 
   const handleDeleteReport = async (reportId: string) => {
     if (!reportId || !selectedReport || selectedReport.id !== selectedId || reportId !== selectedId) {
@@ -327,6 +377,7 @@ export default function StudioReportsView() {
         setSelectedReport(null);
       }
       await loadReports(true);
+      await loadLeaderboard(true);
     } catch (e: any) {
       toast(`删除战报失败: ${e.message}`, "err");
     }
@@ -339,6 +390,8 @@ export default function StudioReportsView() {
       await api("/api/admin/reports/clear", { method: "POST", body: {} });
       detailSeqRef.current++;
       setReports([]);
+      setLbStages([]);
+      setLbEntries([]);
       setSelectedId("");
       setSelectedReport(null);
       toast("已清空全部战报", "ok");
@@ -365,7 +418,50 @@ export default function StudioReportsView() {
       ops.reduce((s, o) => s + o.taken, 0),
     );
     const maxBar = Math.max(1, ...ops.map((o) => o.barSum));
-    return { ops, dur, totalDmg, totalDps, totalHeal, totalTaken, maxBar };
+    const bdRaw = (selectedReport.damage_breakdown as Record<string, unknown>) || {};
+    const physTotal = safeNum(bdRaw.phys_dmg, ops.reduce((s, o) => s + o.phys, 0));
+    const artsTotal = safeNum(bdRaw.arts_dmg, ops.reduce((s, o) => s + o.arts, 0));
+    const trueTotal = safeNum(bdRaw.true_dmg, ops.reduce((s, o) => s + o.trueDmg, 0));
+    const elemTotal = safeNum(bdRaw.elem_dmg, ops.reduce((s, o) => s + o.elem, 0));
+    const effTotal = safeNum(
+      selectedReport.total_eff_dmg,
+      ops.reduce((s, o) => s + o.effDmg, 0),
+    );
+    const overkillTotal = safeNum(
+      selectedReport.total_overkill,
+      ops.reduce((s, o) => s + o.overkill, 0),
+    );
+    const skillTotal = safeNum(
+      selectedReport.total_skill_dmg,
+      ops.reduce((s, o) => s + o.skillDmg, 0),
+    );
+    const timeline = normalizeTimelinePoints(selectedReport.timeline);
+    const skillWindows = normalizeSkillWindows(selectedReport.skill_windows, dur);
+    const peakDps = safeNum(
+      selectedReport.peak_dps,
+      timeline.length > 0
+        ? Math.max(...timeline.map((p) => Math.max(p.dps5, p.dps)))
+        : totalDps,
+    );
+    return {
+      ops,
+      dur,
+      totalDmg,
+      totalDps,
+      peakDps,
+      totalHeal,
+      totalTaken,
+      maxBar,
+      physTotal,
+      artsTotal,
+      trueTotal,
+      elemTotal,
+      effTotal,
+      overkillTotal,
+      skillTotal,
+      timeline,
+      skillWindows,
+    };
   }, [selectedReport]);
 
   const cardComputed = useMemo(() => {
@@ -504,6 +600,15 @@ export default function StudioReportsView() {
                   ),
                 },
                 {
+                  value: "leaderboard",
+                  label: (
+                    <span className="inline-flex items-center gap-1.5">
+                      <Trophy size={12} />
+                      同关卡阵容排行榜
+                    </span>
+                  ),
+                },
+                {
                   value: "archives",
                   label: (
                     <span className="inline-flex items-center gap-1.5">
@@ -535,6 +640,16 @@ export default function StudioReportsView() {
                   清空全部
                 </Button>
               </>
+            ) : activeTab === "leaderboard" ? (
+              <Button
+                variant="secondary"
+                size="sm"
+                loading={loadingLb}
+                onClick={() => void loadLeaderboard(false)}
+              >
+                <RefreshCw size={12} />
+                刷新排行榜
+              </Button>
             ) : (
               <Button
                 variant="secondary"
@@ -679,8 +794,8 @@ export default function StudioReportsView() {
               />
             ) : (
               <>
-                {/* 5 KPI Summary Cards */}
-                <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
+                {/* 6 KPI Summary Cards */}
+                <div className="grid grid-cols-2 sm:grid-cols-6 gap-2.5">
                   <KpiCard
                     label="团队总伤害"
                     code="DMG"
@@ -692,6 +807,12 @@ export default function StudioReportsView() {
                     code="DPS"
                     value={fmtNum(detailComputed.totalDps, 1)}
                     accent="cyan"
+                  />
+                  <KpiCard
+                    label="5s 峰值 DPS"
+                    code="PEAK"
+                    value={fmtNum(detailComputed.peakDps, 1)}
+                    accent="yellow"
                   />
                   <KpiCard
                     label="总治疗量"
@@ -712,6 +833,26 @@ export default function StudioReportsView() {
                     accent="neutral"
                   />
                 </div>
+
+                {/* 4-Type Damage Composition + Effective vs Overkill Bar */}
+                <DamageCompositionPanel
+                  physDmg={detailComputed.physTotal}
+                  artsDmg={detailComputed.artsTotal}
+                  trueDmg={detailComputed.trueTotal}
+                  elemDmg={detailComputed.elemTotal}
+                  totalDmg={detailComputed.totalDmg}
+                  effDmg={detailComputed.effTotal}
+                  overkillDmg={detailComputed.overkillTotal}
+                  skillDmg={detailComputed.skillTotal}
+                />
+
+                {/* 1Hz Interactive SVG Timeline Replay + Aligned Skill Axis Gantt Track */}
+                <BattleTimelineAndSkillAxis
+                  timeline={detailComputed.timeline}
+                  skillWindows={detailComputed.skillWindows}
+                  durationSec={detailComputed.dur}
+                  peakDps={detailComputed.peakDps}
+                />
 
                 {/* Legend */}
                 <div className="flex items-center justify-between gap-2 flex-wrap px-3 py-2 bg-[var(--bg-inset)] border border-[var(--border-subtle)] rounded-[2px]">
@@ -842,6 +983,8 @@ export default function StudioReportsView() {
                           <th className="py-2 px-2.5 font-medium text-right">法术</th>
                           <th className="py-2 px-2.5 font-medium text-right">真实</th>
                           <th className="py-2 px-2.5 font-medium text-right">元素</th>
+                          <th className="py-2 px-2.5 font-medium text-right">技能期伤害</th>
+                          <th className="py-2 px-2.5 font-medium text-right">有效 / 过量</th>
                           <th className="py-2 px-2.5 font-medium text-right">治疗</th>
                           <th className="py-2 px-2.5 font-medium text-right">承伤</th>
                         </tr>
@@ -870,6 +1013,16 @@ export default function StudioReportsView() {
                             <td className="py-2 px-2.5 text-right text-[var(--text-secondary)]">
                               {fmtNum(o.elem)}
                             </td>
+                            <td className="py-2 px-2.5 text-right text-[var(--accent-cyan)]">
+                              {o.skillDmg > 0
+                                ? `${fmtNum(o.skillDmg)}${o.skillSec > 0 ? ` (${fmtNum(o.skillSec, 1)}s)` : ""}`
+                                : "--"}
+                            </td>
+                            <td className="py-2 px-2.5 text-right text-[var(--text-secondary)]">
+                              {o.effDmg > 0 || o.overkill > 0
+                                ? `${fmtNum(o.effDmg)} / ${fmtNum(o.overkill)}`
+                                : "--"}
+                            </td>
                             <td className="py-2 px-2.5 text-right text-[var(--accent-emerald)]">
                               {fmtNum(o.heal)}
                             </td>
@@ -886,6 +1039,28 @@ export default function StudioReportsView() {
             )}
           </Panel>
         </div>
+      ) : activeTab === "leaderboard" ? (
+        /* ==================== Module 2B: Stage Squad Leaderboard ==================== */
+        <StageLeaderboardPanel
+          stages={lbStages}
+          entries={lbEntries}
+          selectedStageId={lbStageId}
+          victoryOnly={lbVictoryOnly}
+          loading={loadingLb}
+          onChangeStage={(sid) => {
+            setLbStageId(sid);
+            void loadLeaderboard(false, sid, lbVictoryOnly);
+          }}
+          onChangeVictoryOnly={(vo) => {
+            setLbVictoryOnly(vo);
+            void loadLeaderboard(false, lbStageId, vo);
+          }}
+          onRefresh={() => void loadLeaderboard(false)}
+          onInspectReport={(rid) => {
+            setActiveTab("battle");
+            void loadReportDetail(rid);
+          }}
+        />
       ) : (
         /* ==================== Ext 3 (Link): Run Archives & Battle Report Cards ==================== */
         <div className="grid grid-cols-1 lg:grid-cols-[315px_minmax(0,1fr)] gap-4 items-start">

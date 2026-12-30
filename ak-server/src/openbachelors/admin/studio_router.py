@@ -12,6 +12,7 @@ from .battle_reports import (
     clear_battle_reports,
     delete_battle_report,
     get_battle_report,
+    get_stage_leaderboard,
     list_battle_reports,
     save_battle_report,
 )
@@ -85,6 +86,8 @@ router = APIRouter(prefix="/api/admin", tags=["admin-studio"])
 
 
 class BattleReportOperatorReq(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
     char_id: str
     phys_dmg: float = 0.0
     arts_dmg: float = 0.0
@@ -93,9 +96,15 @@ class BattleReportOperatorReq(BaseModel):
     heal: float = 0.0
     dmg_taken: float = 0.0
     hits: int = 0
+    skill_dmg: float = 0.0
+    skill_sec: float = 0.0
+    eff_dmg: float = 0.0
+    overkill: float = 0.0
 
 
 class BattleReportCreateReq(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
     stage_id: str = "unknown_stage"
     mode: str = "NORMAL"
     duration_sec: float = 0.0
@@ -104,7 +113,9 @@ class BattleReportCreateReq(BaseModel):
     note: str = ""
     player_id: str = ""
     run_id: str = ""
-    operators: list[BattleReportOperatorReq] = []
+    operators: list[BattleReportOperatorReq] = Field(default_factory=list)
+    timeline: list[dict[str, Any]] | None = None
+    skill_windows: list[dict[str, Any]] | None = None
 
 
 class StudioPackStartBonusReq(BaseModel):
@@ -402,6 +413,20 @@ async def studio_create_report(req: BattleReportCreateReq):
 @router.post("/reports/clear")
 async def studio_clear_reports():
     return clear_battle_reports()
+
+
+@router.get("/reports/leaderboard")
+@router.get("/studio/reports/leaderboard")
+async def studio_reports_leaderboard(
+    stage_id: str = Query(default=""),
+    victory_only: bool = Query(default=False),
+    limit: int = Query(default=20, ge=1, le=200),
+):
+    return get_stage_leaderboard(
+        stage_id=stage_id,
+        victory_only=victory_only,
+        limit=limit,
+    )
 
 
 @router.get("/reports/{report_id}")

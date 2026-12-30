@@ -6,6 +6,7 @@ mod protocol;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -20,7 +21,9 @@ use wry::{
     DragDropEvent, NewWindowResponse, PageLoadEvent, WebContext, WebView, WebViewBuilder,
 };
 
-use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT};
+use windows_sys::Win32::Foundation::{
+    BOOL, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+};
 use windows_sys::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS,
 };
@@ -31,19 +34,33 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_CONTROL, VK_H, VK_L, VK_R, VK_SHIFT,
 };
+use windows_sys::Win32::UI::Shell::{
+    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsIconic,
-    IsWindowVisible, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, HWND_TOPMOST, SWP_NOACTIVATE,
-    SWP_NOZORDER, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
+    DestroyWindow, EnumWindows, GetCursorPos, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, LoadIconW, LoadImageW, PostMessageW,
+    RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
+    TrackPopupMenu, UnregisterClassW, GWLP_USERDATA, GWL_EXSTYLE, HICON, HWND_TOPMOST,
+    IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTSIZE, MF_CHECKED, MF_SEPARATOR, MF_STRING,
+    MF_UNCHECKED, SM_CXSMICON, SM_CYSMICON, SWP_NOACTIVATE, SWP_NOZORDER, TPM_NONOTIFY,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CONTEXTMENU, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
+    WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 use launcher::{
     discover_bridge_status, dispatch_launcher_ipc, find_arknights_pids,
     is_allowed_companion_external_url, is_companion_allowlisted_action, is_trusted_companion_uri,
-    is_trusted_launcher_uri, local_app_data_dir, normalize_loopback_origin, resolve_active_ports,
-    shell_open_target, CompanionSnapshot, LauncherContext, LauncherEffect,
+    is_trusted_launcher_uri, load_settings_map, local_app_data_dir, normalize_loopback_origin,
+    resolve_active_ports, shell_open_target, CompanionSnapshot, LauncherContext, LauncherEffect,
 };
-use protocol::ProtocolWorkerPool;
+use protocol::{is_supported_bgm_ext, ProtocolWorkerPool};
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetModuleHandleW(lpmodulename: *const u16) -> HINSTANCE;
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CompanionPaneKind {
@@ -52,12 +69,26 @@ enum CompanionPaneKind {
     Hud,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrayAction {
+    OpenLauncher,
+    OpenConsole,
+    ToggleHud,
+    ToggleRail,
+    QuitApp,
+}
+
 #[derive(Debug, Clone)]
 enum UserEvent {
     CompanionIpc { uri: String, body: String },
     LauncherIpc { uri: String, body: String },
     InternalCompanionAction(Value),
-    BridgePolled { url: String, ready: bool },
+    TrayAction(TrayAction),
+    BridgePolled {
+        url: String,
+        ready: bool,
+        game_running: bool,
+    },
     CompanionPageLoaded { pane: CompanionPaneKind, url: String },
     LauncherEffect(LauncherEffect),
     FileDropped(Vec<PathBuf>),
@@ -75,6 +106,380 @@ struct ManagedPane {
     webview: WebView,
     visible: bool,
     needs_reload: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Native Win32 System Tray (Shell_NotifyIconW)
+// ---------------------------------------------------------------------------
+
+const WM_TRAYICON: u32 = WM_APP + 1;
+const TRAY_ICON_UID: u32 = 1;
+const TRAY_TOOLTIP: &str = "ArknightsCS 启动器 & 战术伴侣";
+
+const IDM_TRAY_OPEN_LAUNCHER: usize = 1001;
+const IDM_TRAY_OPEN_CONSOLE: usize = 1002;
+const IDM_TRAY_TOGGLE_HUD: usize = 1003;
+const IDM_TRAY_TOGGLE_RAIL: usize = 1004;
+const IDM_TRAY_QUIT_APP: usize = 1005;
+
+fn wide_null(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn build_tray_nid(hwnd: HWND, hicon: HICON) -> NOTIFYICONDATAW {
+    let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+    nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = hwnd;
+    nid.uID = TRAY_ICON_UID;
+    nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    nid.uCallbackMessage = WM_TRAYICON;
+    nid.hIcon = hicon;
+    let tip_utf16: Vec<u16> = TRAY_TOOLTIP.encode_utf16().collect();
+    let copy_len = tip_utf16.len().min(nid.szTip.len().saturating_sub(1));
+    nid.szTip[..copy_len].copy_from_slice(&tip_utf16[..copy_len]);
+    nid.szTip[copy_len] = 0;
+    nid
+}
+
+struct TraySharedState {
+    proxy: EventLoopProxy<UserEvent>,
+    hud_visible: AtomicBool,
+    rail_visible: AtomicBool,
+    menu_open: AtomicBool,
+    active: AtomicBool,
+    taskbar_created_msg: u32,
+    hicon: usize,
+}
+
+unsafe fn show_tray_popup_menu(hwnd: HWND, state: &TraySharedState) {
+    let mut pt: POINT = std::mem::zeroed();
+    if GetCursorPos(&mut pt) == 0 {
+        return;
+    }
+    let hmenu = CreatePopupMenu();
+    if hmenu.is_null() {
+        return;
+    }
+
+    let lbl_launcher = wide_null("打开主启动器");
+    let lbl_console = wide_null("打开 PRTS 战况台");
+    let lbl_hud = wide_null("切换悬浮 DPS HUD");
+    let lbl_rail = wide_null("切换战术侧栏");
+    let lbl_quit = wide_null("彻底退出 ArknightsCS");
+
+    let hud_flag = MF_STRING
+        | if state.hud_visible.load(Ordering::Relaxed) {
+            MF_CHECKED
+        } else {
+            MF_UNCHECKED
+        };
+    let rail_flag = MF_STRING
+        | if state.rail_visible.load(Ordering::Relaxed) {
+            MF_CHECKED
+        } else {
+            MF_UNCHECKED
+        };
+
+    let _ = AppendMenuW(
+        hmenu,
+        MF_STRING,
+        IDM_TRAY_OPEN_LAUNCHER,
+        lbl_launcher.as_ptr(),
+    );
+    let _ = AppendMenuW(
+        hmenu,
+        MF_STRING,
+        IDM_TRAY_OPEN_CONSOLE,
+        lbl_console.as_ptr(),
+    );
+    let _ = AppendMenuW(hmenu, hud_flag, IDM_TRAY_TOGGLE_HUD, lbl_hud.as_ptr());
+    let _ = AppendMenuW(hmenu, rail_flag, IDM_TRAY_TOGGLE_RAIL, lbl_rail.as_ptr());
+    let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, std::ptr::null());
+    let _ = AppendMenuW(hmenu, MF_STRING, IDM_TRAY_QUIT_APP, lbl_quit.as_ptr());
+
+    let _ = SetForegroundWindow(hwnd);
+    let selected = TrackPopupMenu(
+        hmenu,
+        TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+        pt.x,
+        pt.y,
+        0,
+        hwnd,
+        std::ptr::null(),
+    );
+    let _ = PostMessageW(hwnd, WM_NULL, 0, 0);
+    let _ = DestroyMenu(hmenu);
+
+    let action = match selected as usize {
+        IDM_TRAY_OPEN_LAUNCHER => Some(TrayAction::OpenLauncher),
+        IDM_TRAY_OPEN_CONSOLE => Some(TrayAction::OpenConsole),
+        IDM_TRAY_TOGGLE_HUD => Some(TrayAction::ToggleHud),
+        IDM_TRAY_TOGGLE_RAIL => Some(TrayAction::ToggleRail),
+        IDM_TRAY_QUIT_APP => Some(TrayAction::QuitApp),
+        _ => None,
+    };
+    if let Some(act) = action {
+        let _ = state.proxy.send_event(UserEvent::TrayAction(act));
+    }
+}
+
+unsafe extern "system" fn tray_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const TraySharedState;
+    if !ptr.is_null() {
+        let state = &*ptr;
+        if msg == WM_TRAYICON {
+            let ev = (lparam as u32) & 0xFFFF;
+            if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK {
+                let _ = state
+                    .proxy
+                    .send_event(UserEvent::TrayAction(TrayAction::OpenLauncher));
+                return 0;
+            }
+            if ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU {
+                if !state.menu_open.swap(true, Ordering::SeqCst) {
+                    show_tray_popup_menu(hwnd, state);
+                    state.menu_open.store(false, Ordering::SeqCst);
+                }
+                return 0;
+            }
+        } else if state.taskbar_created_msg != 0
+            && msg == state.taskbar_created_msg
+            && state.active.load(Ordering::SeqCst)
+        {
+            let nid = build_tray_nid(hwnd, state.hicon as HICON);
+            let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+            return 0;
+        }
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+struct SystemTray {
+    hwnd: HWND,
+    hinstance: HINSTANCE,
+    class_name: Vec<u16>,
+    hicon: HICON,
+    owns_icon: bool,
+    nid: NOTIFYICONDATAW,
+    shared: Arc<TraySharedState>,
+}
+
+impl SystemTray {
+    fn new(proxy: EventLoopProxy<UserEvent>) -> Option<Self> {
+        unsafe {
+            let hinstance = GetModuleHandleW(std::ptr::null());
+            let class_name = wide_null(&format!("ArknightsCSTrayHost_{}", std::process::id()));
+            let window_title = wide_null("ArknightsCSTrayHost");
+
+            let mut wc: WNDCLASSW = std::mem::zeroed();
+            wc.lpfnWndProc = Some(tray_wnd_proc);
+            wc.hInstance = hinstance;
+            wc.lpszClassName = class_name.as_ptr();
+
+            if RegisterClassW(&wc) == 0 {
+                return None;
+            }
+
+            // Hidden 0x0 top-level tool window so SetForegroundWindow + TrackPopupMenu
+            // outside-click dismissal and TaskbarCreated broadcasts work reliably on Win10/11.
+            let hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                class_name.as_ptr(),
+                window_title.as_ptr(),
+                WS_POPUP,
+                0,
+                0,
+                0,
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                hinstance,
+                std::ptr::null_mut(),
+            );
+            if hwnd.is_null() {
+                let _ = UnregisterClassW(class_name.as_ptr(), hinstance);
+                return None;
+            }
+
+            let cx = GetSystemMetrics(SM_CXSMICON).max(16);
+            let cy = GetSystemMetrics(SM_CYSMICON).max(16);
+            let mut owns_icon = true;
+            let mut hicon = LoadImageW(
+                hinstance,
+                APP_ICON_RESOURCE_ID as usize as *const u16,
+                IMAGE_ICON,
+                cx,
+                cy,
+                0,
+            ) as HICON;
+            if hicon.is_null() {
+                hicon = LoadImageW(
+                    hinstance,
+                    APP_ICON_RESOURCE_ID as usize as *const u16,
+                    IMAGE_ICON,
+                    0,
+                    0,
+                    LR_DEFAULTSIZE,
+                ) as HICON;
+            }
+            if hicon.is_null() {
+                owns_icon = false;
+                hicon = LoadIconW(std::ptr::null_mut(), IDI_APPLICATION);
+            }
+
+            let taskbar_msg_name = wide_null("TaskbarCreated");
+            let taskbar_created_msg = RegisterWindowMessageW(taskbar_msg_name.as_ptr());
+
+            let shared = Arc::new(TraySharedState {
+                proxy,
+                hud_visible: AtomicBool::new(false),
+                rail_visible: AtomicBool::new(false),
+                menu_open: AtomicBool::new(false),
+                active: AtomicBool::new(true),
+                taskbar_created_msg,
+                hicon: hicon as usize,
+            });
+            let raw_ptr = Arc::into_raw(Arc::clone(&shared));
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw_ptr as isize);
+
+            let nid = build_tray_nid(hwnd, hicon);
+            if Shell_NotifyIconW(NIM_ADD, &nid) == 0 {
+                shared.active.store(false, Ordering::SeqCst);
+                let prev = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                let _ = DestroyWindow(hwnd);
+                if prev != 0 {
+                    let _ = Arc::from_raw(prev as *const TraySharedState);
+                }
+                if owns_icon && !hicon.is_null() {
+                    let _ = DestroyIcon(hicon);
+                }
+                let _ = UnregisterClassW(class_name.as_ptr(), hinstance);
+                return None;
+            }
+
+            Some(Self {
+                hwnd,
+                hinstance,
+                class_name,
+                hicon,
+                owns_icon,
+                nid,
+                shared,
+            })
+        }
+    }
+
+    fn sync_pane_visibility(&self, hud_visible: bool, rail_visible: bool) {
+        self.shared.hud_visible.store(hud_visible, Ordering::Relaxed);
+        self.shared
+            .rail_visible
+            .store(rail_visible, Ordering::Relaxed);
+    }
+
+    fn cleanup(&mut self) {
+        if !self.shared.active.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_DELETE, &self.nid);
+            if !self.hwnd.is_null() {
+                let prev = SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
+                let _ = DestroyWindow(self.hwnd);
+                self.hwnd = std::ptr::null_mut();
+                if prev != 0 {
+                    let _ = Arc::from_raw(prev as *const TraySharedState);
+                }
+            }
+            if self.owns_icon && !self.hicon.is_null() {
+                let _ = DestroyIcon(self.hicon);
+                self.hicon = std::ptr::null_mut();
+            }
+            let _ = UnregisterClassW(self.class_name.as_ptr(), self.hinstance);
+        }
+    }
+}
+
+impl Drop for SystemTray {
+    fn drop(&mut self) {
+        self.cleanup();
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct AutoLinkState {
+    session_linked: bool,
+    auto_opened_hud: bool,
+    auto_opened_rail: bool,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct AutoLinkDecision {
+    open_hud: bool,
+    open_rail: bool,
+    close_hud: bool,
+    close_rail: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_auto_companion_transition(
+    state: &mut AutoLinkState,
+    prev_game_running: bool,
+    cur_game_running: bool,
+    bridge_ready: bool,
+    auto_companion_on_game: bool,
+    auto_open_rail: bool,
+    hud_currently_visible: bool,
+    rail_currently_visible: bool,
+) -> AutoLinkDecision {
+    let mut decision = AutoLinkDecision::default();
+    if !cur_game_running {
+        if prev_game_running
+            || state.session_linked
+            || state.auto_opened_hud
+            || state.auto_opened_rail
+        {
+            if state.auto_opened_hud && hud_currently_visible {
+                decision.close_hud = true;
+            }
+            if state.auto_opened_rail && rail_currently_visible {
+                decision.close_rail = true;
+            }
+            state.session_linked = false;
+            state.auto_opened_hud = false;
+            state.auto_opened_rail = false;
+        }
+        return decision;
+    }
+
+    if !state.session_linked && bridge_ready {
+        state.session_linked = true;
+        if auto_companion_on_game {
+            if !hud_currently_visible {
+                decision.open_hud = true;
+                state.auto_opened_hud = true;
+            }
+            if auto_open_rail && !rail_currently_visible {
+                decision.open_rail = true;
+                state.auto_opened_rail = true;
+            }
+        }
+    }
+    decision
+}
+
+fn should_hide_launcher_on_close(
+    force_quit: bool,
+    close_to_tray: bool,
+    tray_initialized: bool,
+    keep_companion: bool,
+    any_companion_visible: bool,
+) -> bool {
+    !force_quit && ((close_to_tray && tray_initialized) || (keep_companion && any_companion_visible))
 }
 
 struct EnumCtx {
@@ -628,9 +1033,13 @@ fn make_companion_snapshot(
 
 fn push_companion_state_to_launcher(
     launcher_pane: Option<&ManagedPane>,
+    system_tray: Option<&SystemTray>,
     snapshot: CompanionSnapshot,
     req_id: Option<&str>,
 ) {
+    if let Some(tray) = system_tray {
+        tray.sync_pane_visibility(snapshot.hud_visible, snapshot.rail_visible);
+    }
     push_launcher_js(
         launcher_pane,
         &json!({
@@ -666,7 +1075,7 @@ fn is_supported_drop_media(path: &Path) -> bool {
     matches!(
         ext.as_str(),
         "png" | "jpg" | "jpeg" | "webp" | "gif" | "mp4" | "webm"
-    )
+    ) || is_supported_bgm_ext(&ext)
 }
 
 fn is_safe_theme_name(theme: &str) -> bool {
@@ -690,6 +1099,8 @@ fn apply_companion_window_action(
     active_bridge_origin: &Arc<RwLock<String>>,
     bridge_ready: bool,
     proxy: &EventLoopProxy<UserEvent>,
+    system_tray: Option<&SystemTray>,
+    auto_link_state: &mut AutoLinkState,
     launcher_pane: &mut Option<ManagedPane>,
     console_pane: &mut Option<ManagedPane>,
     rail_pane: &mut Option<ManagedPane>,
@@ -705,10 +1116,23 @@ fn apply_companion_window_action(
     match kind {
         "show_launcher" | "open_launcher" => {
             if let Some(l) = launcher_pane.as_mut() {
+                let was_hidden = !l.visible;
                 l.visible = true;
                 l.window.set_visible(true);
                 l.window.set_minimized(false);
                 l.window.set_focus();
+                unsafe {
+                    let _ = SetForegroundWindow(l.window.hwnd() as HWND);
+                }
+                if was_hidden {
+                    push_launcher_js(
+                        Some(&*l),
+                        &json!({
+                            "type": "window_visibility_changed",
+                            "visible": true,
+                        }),
+                    );
+                }
             } else {
                 *launcher_pane = Some(create_launcher(
                     elwt,
@@ -729,6 +1153,8 @@ fn apply_companion_window_action(
                         let _ = rail.webview.load_url(&format!("{base_url}/?view=rail"));
                         rail.needs_reload = false;
                     }
+                } else {
+                    auto_link_state.auto_opened_rail = false;
                 }
             } else {
                 *rail_pane = Some(create_rail(
@@ -742,7 +1168,7 @@ fn apply_companion_window_action(
                 ));
             }
             let snap = make_companion_snapshot(console_pane, rail_pane, hud_pane, *hud_locked);
-            push_companion_state_to_launcher(launcher_pane.as_ref(), snap, req_id);
+            push_companion_state_to_launcher(launcher_pane.as_ref(), system_tray, snap, req_id);
         }
         "toggle_hud" => {
             if let Some(hud) = hud_pane.as_mut() {
@@ -756,6 +1182,8 @@ fn apply_companion_window_action(
                     }
                     let msg = json!({ "type": "hud_lock_state", "locked": *hud_locked });
                     broadcast_companion_js(&[Some(hud)], &msg);
+                } else {
+                    auto_link_state.auto_opened_hud = false;
                 }
             } else {
                 *hud_pane = Some(create_hud(
@@ -769,13 +1197,17 @@ fn apply_companion_window_action(
                 ));
             }
             let snap = make_companion_snapshot(console_pane, rail_pane, hud_pane, *hud_locked);
-            push_companion_state_to_launcher(launcher_pane.as_ref(), snap, req_id);
+            push_companion_state_to_launcher(launcher_pane.as_ref(), system_tray, snap, req_id);
         }
         "show_console" | "open_console" => {
             if let Some(console) = console_pane.as_mut() {
                 console.visible = true;
                 console.window.set_visible(true);
+                console.window.set_minimized(false);
                 console.window.set_focus();
+                unsafe {
+                    let _ = SetForegroundWindow(console.window.hwnd() as HWND);
+                }
                 if console.needs_reload && bridge_ready {
                     let _ = console
                         .webview
@@ -794,7 +1226,7 @@ fn apply_companion_window_action(
                 ));
             }
             let snap = make_companion_snapshot(console_pane, rail_pane, hud_pane, *hud_locked);
-            push_companion_state_to_launcher(launcher_pane.as_ref(), snap, req_id);
+            push_companion_state_to_launcher(launcher_pane.as_ref(), system_tray, snap, req_id);
         }
         "toggle_hud_lock" | "set_hud_lock" => {
             *hud_locked = v
@@ -810,7 +1242,7 @@ fn apply_companion_window_action(
                 &msg,
             );
             let snap = make_companion_snapshot(console_pane, rail_pane, hud_pane, *hud_locked);
-            push_companion_state_to_launcher(launcher_pane.as_ref(), snap, req_id);
+            push_companion_state_to_launcher(launcher_pane.as_ref(), system_tray, snap, req_id);
         }
         "drag_hud" | "start_drag" => {
             if !*hud_locked {
@@ -888,6 +1320,7 @@ fn main() {
     let proto_pool = ProtocolWorkerPool::new();
 
     let (mut base_url, mut bridge_ready) = discover_bridge_status(&cli_url);
+    let mut game_running = !find_arknights_pids().is_empty();
     let active_bridge_origin = Arc::new(RwLock::new(base_url.clone()));
 
     let data_dir = local_app_data_dir().join("webview2_data");
@@ -897,7 +1330,10 @@ fn main() {
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
 
-    // Background bridge readiness & port rediscovery poller (never blocks the UI event loop).
+    let mut system_tray = SystemTray::new(proxy.clone());
+    let tray_initialized = system_tray.is_some();
+
+    // Background bridge readiness, port rediscovery & game process poller (never blocks the UI event loop).
     {
         let poll_cli = cli_url.clone();
         let poll_proxy = proxy.clone();
@@ -906,8 +1342,13 @@ fn main() {
             .spawn(move || loop {
                 thread::sleep(Duration::from_millis(1500));
                 let (url, ready) = discover_bridge_status(&poll_cli);
+                let running = !find_arknights_pids().is_empty();
                 if poll_proxy
-                    .send_event(UserEvent::BridgePolled { url, ready })
+                    .send_event(UserEvent::BridgePolled {
+                        url,
+                        ready,
+                        game_running: running,
+                    })
                     .is_err()
                 {
                     break;
@@ -983,6 +1424,14 @@ fn main() {
         ));
     }
 
+    if let Some(tray) = system_tray.as_ref() {
+        tray.sync_pane_visibility(
+            hud_pane.as_ref().map(|p| p.visible).unwrap_or(false),
+            rail_pane.as_ref().map(|p| p.visible).unwrap_or(false),
+        );
+    }
+
+    let mut auto_link_state = AutoLinkState::default();
     let mut last_dock_check = Instant::now();
     let mut prev_hk_lock = false;
     let mut prev_hk_hud = false;
@@ -1014,7 +1463,12 @@ fn main() {
                             &hud_pane,
                             hud_locked,
                         );
-                        push_companion_state_to_launcher(launcher_pane.as_ref(), snap, None);
+                        push_companion_state_to_launcher(
+                            launcher_pane.as_ref(),
+                            system_tray.as_ref(),
+                            snap,
+                            None,
+                        );
                     }
                 }
                 if hk_hud && !prev_hk_hud {
@@ -1041,9 +1495,111 @@ fn main() {
                     }
                 }
             }
+            Event::UserEvent(UserEvent::TrayAction(tray_action)) => match tray_action {
+                TrayAction::OpenLauncher => {
+                    let _ = apply_companion_window_action(
+                        &json!({ "type": "open_launcher" }),
+                        None,
+                        elwt,
+                        &mut web_ctx,
+                        &repo_root,
+                        &proto_pool,
+                        &launcher_ctx,
+                        &base_url,
+                        &active_bridge_origin,
+                        bridge_ready,
+                        &proxy,
+                        system_tray.as_ref(),
+                        &mut auto_link_state,
+                        &mut launcher_pane,
+                        &mut console_pane,
+                        &mut rail_pane,
+                        &mut hud_pane,
+                        &mut rail_side,
+                        &mut hud_locked,
+                    );
+                }
+                TrayAction::OpenConsole => {
+                    let _ = apply_companion_window_action(
+                        &json!({ "type": "open_console" }),
+                        None,
+                        elwt,
+                        &mut web_ctx,
+                        &repo_root,
+                        &proto_pool,
+                        &launcher_ctx,
+                        &base_url,
+                        &active_bridge_origin,
+                        bridge_ready,
+                        &proxy,
+                        system_tray.as_ref(),
+                        &mut auto_link_state,
+                        &mut launcher_pane,
+                        &mut console_pane,
+                        &mut rail_pane,
+                        &mut hud_pane,
+                        &mut rail_side,
+                        &mut hud_locked,
+                    );
+                }
+                TrayAction::ToggleHud => {
+                    let _ = apply_companion_window_action(
+                        &json!({ "type": "toggle_hud" }),
+                        None,
+                        elwt,
+                        &mut web_ctx,
+                        &repo_root,
+                        &proto_pool,
+                        &launcher_ctx,
+                        &base_url,
+                        &active_bridge_origin,
+                        bridge_ready,
+                        &proxy,
+                        system_tray.as_ref(),
+                        &mut auto_link_state,
+                        &mut launcher_pane,
+                        &mut console_pane,
+                        &mut rail_pane,
+                        &mut hud_pane,
+                        &mut rail_side,
+                        &mut hud_locked,
+                    );
+                }
+                TrayAction::ToggleRail => {
+                    let _ = apply_companion_window_action(
+                        &json!({ "type": "toggle_rail" }),
+                        None,
+                        elwt,
+                        &mut web_ctx,
+                        &repo_root,
+                        &proto_pool,
+                        &launcher_ctx,
+                        &base_url,
+                        &active_bridge_origin,
+                        bridge_ready,
+                        &proxy,
+                        system_tray.as_ref(),
+                        &mut auto_link_state,
+                        &mut launcher_pane,
+                        &mut console_pane,
+                        &mut rail_pane,
+                        &mut hud_pane,
+                        &mut rail_side,
+                        &mut hud_locked,
+                    );
+                }
+                TrayAction::QuitApp => {
+                    if let Some(tray) = system_tray.as_mut() {
+                        tray.cleanup();
+                    }
+                    launcher_ctx.shutdown_children();
+                    *control_flow = ControlFlow::Exit;
+                }
+            },
             Event::UserEvent(UserEvent::BridgePolled {
                 url: next_url,
                 ready: next_ready,
+                game_running: next_game_running,
             }) => {
                 let url_changed = next_url != base_url;
                 let became_ready = next_ready && !bridge_ready;
@@ -1054,6 +1610,18 @@ fn main() {
                     }
                 }
                 bridge_ready = next_ready;
+
+                let prev_game_running = game_running;
+                game_running = next_game_running;
+                if prev_game_running != game_running {
+                    push_launcher_js(
+                        launcher_pane.as_ref(),
+                        &json!({
+                            "type": "game_running_changed",
+                            "running": game_running,
+                        }),
+                    );
+                }
 
                 if let Some(console) = console_pane.as_mut() {
                     if url_changed || (next_ready && (became_ready || console.needs_reload)) {
@@ -1073,6 +1641,129 @@ fn main() {
                     if url_changed || (next_ready && (became_ready || hud.needs_reload)) {
                         let _ = hud.webview.load_url(&format!("{base_url}/?view=hud"));
                         hud.needs_reload = !next_ready;
+                    }
+                }
+
+                // Automatic Companion Auto-Link when Arknights.exe starts (and bridge connects) or exits.
+                let need_auto_eval = prev_game_running != game_running
+                    || (game_running && bridge_ready && !auto_link_state.session_linked)
+                    || (!game_running
+                        && (auto_link_state.session_linked
+                            || auto_link_state.auto_opened_hud
+                            || auto_link_state.auto_opened_rail));
+                if need_auto_eval {
+                    let (auto_companion_on_game, auto_open_rail) = if game_running {
+                        let settings = load_settings_map(&launcher_ctx);
+                        (
+                            settings
+                                .get("auto_companion_on_game")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(true),
+                            settings
+                                .get("auto_open_rail")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false),
+                        )
+                    } else {
+                        (true, false)
+                    };
+                    let hud_vis = hud_pane.as_ref().map(|p| p.visible).unwrap_or(false);
+                    let rail_vis = rail_pane.as_ref().map(|p| p.visible).unwrap_or(false);
+                    let decision = evaluate_auto_companion_transition(
+                        &mut auto_link_state,
+                        prev_game_running,
+                        game_running,
+                        bridge_ready,
+                        auto_companion_on_game,
+                        auto_open_rail,
+                        hud_vis,
+                        rail_vis,
+                    );
+
+                    let mut companion_changed = false;
+                    if decision.open_hud {
+                        if let Some(h) = hud_pane.as_mut() {
+                            if !h.visible {
+                                h.visible = true;
+                                h.window.set_visible(true);
+                                let _ = h.window.set_ignore_cursor_events(hud_locked);
+                                if h.needs_reload && bridge_ready {
+                                    let _ = h.webview.load_url(&format!("{base_url}/?view=hud"));
+                                    h.needs_reload = false;
+                                }
+                                let msg = json!({ "type": "hud_lock_state", "locked": hud_locked });
+                                broadcast_companion_js(&[Some(&*h)], &msg);
+                                companion_changed = true;
+                            }
+                        } else {
+                            hud_pane = Some(create_hud(
+                                elwt,
+                                &mut web_ctx,
+                                &base_url,
+                                Arc::clone(&active_bridge_origin),
+                                bridge_ready,
+                                hud_locked,
+                                proxy.clone(),
+                            ));
+                            companion_changed = true;
+                        }
+                    }
+                    if decision.open_rail {
+                        if let Some(r) = rail_pane.as_mut() {
+                            if !r.visible {
+                                r.visible = true;
+                                r.window.set_visible(true);
+                                let _ = dock_rail_to_game(&r.window, rail_side);
+                                if r.needs_reload && bridge_ready {
+                                    let _ = r.webview.load_url(&format!("{base_url}/?view=rail"));
+                                    r.needs_reload = false;
+                                }
+                                companion_changed = true;
+                            }
+                        } else {
+                            rail_pane = Some(create_rail(
+                                elwt,
+                                &mut web_ctx,
+                                &base_url,
+                                Arc::clone(&active_bridge_origin),
+                                bridge_ready,
+                                proxy.clone(),
+                                rail_side,
+                            ));
+                            companion_changed = true;
+                        }
+                    }
+                    if decision.close_hud {
+                        if let Some(h) = hud_pane.as_mut() {
+                            if h.visible {
+                                h.visible = false;
+                                h.window.set_visible(false);
+                                companion_changed = true;
+                            }
+                        }
+                    }
+                    if decision.close_rail {
+                        if let Some(r) = rail_pane.as_mut() {
+                            if r.visible {
+                                r.visible = false;
+                                r.window.set_visible(false);
+                                companion_changed = true;
+                            }
+                        }
+                    }
+                    if companion_changed {
+                        let snap = make_companion_snapshot(
+                            &console_pane,
+                            &rail_pane,
+                            &hud_pane,
+                            hud_locked,
+                        );
+                        push_companion_state_to_launcher(
+                            launcher_pane.as_ref(),
+                            system_tray.as_ref(),
+                            snap,
+                            None,
+                        );
                     }
                 }
             }
@@ -1167,6 +1858,7 @@ fn main() {
                                     let _ = h.webview.load_url(&format!("{base_url}/?view=hud"));
                                     h.needs_reload = false;
                                 }
+                                auto_link_state.auto_opened_hud = true;
                                 changed = true;
                             }
                         } else {
@@ -1179,6 +1871,7 @@ fn main() {
                                 hud_locked,
                                 proxy.clone(),
                             ));
+                            auto_link_state.auto_opened_hud = true;
                             changed = true;
                         }
                     }
@@ -1192,6 +1885,7 @@ fn main() {
                                     let _ = r.webview.load_url(&format!("{base_url}/?view=rail"));
                                     r.needs_reload = false;
                                 }
+                                auto_link_state.auto_opened_rail = true;
                                 changed = true;
                             }
                         } else {
@@ -1204,6 +1898,7 @@ fn main() {
                                 proxy.clone(),
                                 rail_side,
                             ));
+                            auto_link_state.auto_opened_rail = true;
                             changed = true;
                         }
                     }
@@ -1220,7 +1915,12 @@ fn main() {
                             &hud_pane,
                             hud_locked,
                         );
-                        push_companion_state_to_launcher(launcher_pane.as_ref(), snap, None);
+                        push_companion_state_to_launcher(
+                            launcher_pane.as_ref(),
+                            system_tray.as_ref(),
+                            snap,
+                            None,
+                        );
                     }
                 }
                 LauncherEffect::RefreshState => {
@@ -1256,6 +1956,8 @@ fn main() {
                     &active_bridge_origin,
                     bridge_ready,
                     &proxy,
+                    system_tray.as_ref(),
+                    &mut auto_link_state,
                     &mut launcher_pane,
                     &mut console_pane,
                     &mut rail_pane,
@@ -1284,6 +1986,8 @@ fn main() {
                         &active_bridge_origin,
                         bridge_ready,
                         &proxy,
+                        system_tray.as_ref(),
+                        &mut auto_link_state,
                         &mut launcher_pane,
                         &mut console_pane,
                         &mut rail_pane,
@@ -1316,7 +2020,16 @@ fn main() {
                                 l.window.set_minimized(true);
                             }
                         }
-                        "window_close" => {
+                        "window_close" | "win_close" => {
+                            let force_quit = v
+                                .get("force_quit")
+                                .and_then(|x| x.as_bool())
+                                .unwrap_or(false);
+                            let settings = load_settings_map(&launcher_ctx);
+                            let close_to_tray = settings
+                                .get("close_to_tray")
+                                .and_then(|x| x.as_bool())
+                                .unwrap_or(true);
                             let keep_companion = v
                                 .get("keep_companion")
                                 .and_then(|x| x.as_bool())
@@ -1325,15 +2038,38 @@ fn main() {
                                 console_pane.as_ref().map(|p| p.visible).unwrap_or(false)
                                     || rail_pane.as_ref().map(|p| p.visible).unwrap_or(false)
                                     || hud_pane.as_ref().map(|p| p.visible).unwrap_or(false);
-                            if keep_companion && any_companion_visible {
+                            if should_hide_launcher_on_close(
+                                force_quit,
+                                close_to_tray,
+                                tray_initialized,
+                                keep_companion,
+                                any_companion_visible,
+                            ) {
                                 if let Some(l) = launcher_pane.as_mut() {
                                     l.visible = false;
                                     l.window.set_visible(false);
+                                    push_launcher_js(
+                                        Some(&*l),
+                                        &json!({
+                                            "type": "window_visibility_changed",
+                                            "visible": false,
+                                        }),
+                                    );
                                 }
                             } else {
+                                if let Some(tray) = system_tray.as_mut() {
+                                    tray.cleanup();
+                                }
                                 launcher_ctx.shutdown_children();
                                 *control_flow = ControlFlow::Exit;
                             }
+                        }
+                        "quit_app" | "ak_quit_app" => {
+                            if let Some(tray) = system_tray.as_mut() {
+                                tray.cleanup();
+                            }
+                            launcher_ctx.shutdown_children();
+                            *control_flow = ControlFlow::Exit;
                         }
 
                         // --- Shared Companion Panes ---
@@ -1350,6 +2086,8 @@ fn main() {
                                 &active_bridge_origin,
                                 bridge_ready,
                                 &proxy,
+                                system_tray.as_ref(),
+                                &mut auto_link_state,
                                 &mut launcher_pane,
                                 &mut console_pane,
                                 &mut rail_pane,
@@ -1367,7 +2105,18 @@ fn main() {
                         | "pick_media_file"
                         | "import_dropped_file"
                         | "ak_import_dropped_media"
+                        | "import_dropped_bgm"
                         | "delete_custom_media"
+                        | "list_bgm_tracks"
+                        | "ak_list_bgm_tracks"
+                        | "pick_bgm_file"
+                        | "ak_pick_bgm_file"
+                        | "delete_custom_bgm"
+                        | "ak_delete_custom_bgm"
+                        | "delete_bgm_file"
+                        | "delete_bgm_track"
+                        | "extract_ak_bgm"
+                        | "ak_extract_ak_bgm"
                         | "list_slots"
                         | "activate_slot"
                         | "launch_game"
@@ -1426,11 +2175,34 @@ fn main() {
                     .map(|p| p.window.id() == window_id)
                     .unwrap_or(false);
 
+                let close_to_tray = load_settings_map(&launcher_ctx)
+                    .get("close_to_tray")
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(true);
+                let stay_in_tray = close_to_tray && tray_initialized;
+
                 if is_launcher {
-                    launcher_ctx.shutdown_children();
-                    *control_flow = ControlFlow::Exit;
+                    if stay_in_tray {
+                        if let Some(l) = launcher_pane.as_mut() {
+                            l.visible = false;
+                            l.window.set_visible(false);
+                            push_launcher_js(
+                                Some(&*l),
+                                &json!({
+                                    "type": "window_visibility_changed",
+                                    "visible": false,
+                                }),
+                            );
+                        }
+                    } else {
+                        if let Some(tray) = system_tray.as_mut() {
+                            tray.cleanup();
+                        }
+                        launcher_ctx.shutdown_children();
+                        *control_flow = ControlFlow::Exit;
+                    }
                 } else if is_console {
-                    if launcher_pane.as_ref().map(|p| p.visible).unwrap_or(false) {
+                    if stay_in_tray || launcher_pane.as_ref().map(|p| p.visible).unwrap_or(false) {
                         if let Some(c) = console_pane.as_mut() {
                             c.visible = false;
                             c.window.set_visible(false);
@@ -1441,8 +2213,16 @@ fn main() {
                             &hud_pane,
                             hud_locked,
                         );
-                        push_companion_state_to_launcher(launcher_pane.as_ref(), snap, None);
+                        push_companion_state_to_launcher(
+                            launcher_pane.as_ref(),
+                            system_tray.as_ref(),
+                            snap,
+                            None,
+                        );
                     } else {
+                        if let Some(tray) = system_tray.as_mut() {
+                            tray.cleanup();
+                        }
                         launcher_ctx.shutdown_children();
                         *control_flow = ControlFlow::Exit;
                     }
@@ -1451,14 +2231,25 @@ fn main() {
                         rail.visible = false;
                         rail.window.set_visible(false);
                     }
+                    auto_link_state.auto_opened_rail = false;
                     let snap = make_companion_snapshot(
                         &console_pane,
                         &rail_pane,
                         &hud_pane,
                         hud_locked,
                     );
-                    push_companion_state_to_launcher(launcher_pane.as_ref(), snap, None);
-                    if !any_pane_visible(&launcher_pane, &console_pane, &rail_pane, &hud_pane) {
+                    push_companion_state_to_launcher(
+                        launcher_pane.as_ref(),
+                        system_tray.as_ref(),
+                        snap,
+                        None,
+                    );
+                    if !stay_in_tray
+                        && !any_pane_visible(&launcher_pane, &console_pane, &rail_pane, &hud_pane)
+                    {
+                        if let Some(tray) = system_tray.as_mut() {
+                            tray.cleanup();
+                        }
                         launcher_ctx.shutdown_children();
                         *control_flow = ControlFlow::Exit;
                     }
@@ -1467,20 +2258,34 @@ fn main() {
                         hud.visible = false;
                         hud.window.set_visible(false);
                     }
+                    auto_link_state.auto_opened_hud = false;
                     let snap = make_companion_snapshot(
                         &console_pane,
                         &rail_pane,
                         &hud_pane,
                         hud_locked,
                     );
-                    push_companion_state_to_launcher(launcher_pane.as_ref(), snap, None);
-                    if !any_pane_visible(&launcher_pane, &console_pane, &rail_pane, &hud_pane) {
+                    push_companion_state_to_launcher(
+                        launcher_pane.as_ref(),
+                        system_tray.as_ref(),
+                        snap,
+                        None,
+                    );
+                    if !stay_in_tray
+                        && !any_pane_visible(&launcher_pane, &console_pane, &rail_pane, &hud_pane)
+                    {
+                        if let Some(tray) = system_tray.as_mut() {
+                            tray.cleanup();
+                        }
                         launcher_ctx.shutdown_children();
                         *control_flow = ControlFlow::Exit;
                     }
                 }
             }
             Event::LoopDestroyed => {
+                if let Some(tray) = system_tray.as_mut() {
+                    tray.cleanup();
+                }
                 launcher_ctx.shutdown_children();
             }
             _ => {}
@@ -1560,8 +2365,55 @@ mod icon_tests {
             "verify_client_symbols",
             "ak_verify_client_symbols",
             "window_close",
+            "win_close",
+            "quit_app",
+            "ak_quit_app",
+            "list_bgm_tracks",
+            "ak_list_bgm_tracks",
+            "pick_bgm_file",
+            "ak_pick_bgm_file",
+            "delete_custom_bgm",
+            "ak_delete_custom_bgm",
+            "extract_ak_bgm",
+            "ak_extract_ak_bgm",
         ] {
             assert!(!is_companion_allowlisted_action(forbidden), "{forbidden} must NOT be allowlisted");
         }
+    }
+
+    #[test]
+    fn close_to_tray_and_auto_companion_state_machine_behave_deterministically() {
+        // Close-to-tray hides launcher unless force_quit is true or tray is disabled/uninitialized
+        assert!(should_hide_launcher_on_close(false, true, true, false, false));
+        assert!(!should_hide_launcher_on_close(true, true, true, true, true));
+        assert!(!should_hide_launcher_on_close(false, false, true, false, false));
+        assert!(!should_hide_launcher_on_close(false, true, false, false, false));
+        assert!(should_hide_launcher_on_close(false, false, true, true, true));
+
+        // Supported drop media includes visual and BGM audio formats
+        assert!(is_supported_drop_media(Path::new("track.flac")));
+        assert!(is_supported_drop_media(Path::new("song.mp3")));
+        assert!(is_supported_drop_media(Path::new("clip.oga")));
+        assert!(!is_supported_drop_media(Path::new("malicious.exe")));
+
+        // Auto-link waits for bridge_ready, opens HUD (+ Rail if configured), and hides auto-opened panes on exit
+        let mut st = AutoLinkState::default();
+        let d0 = evaluate_auto_companion_transition(&mut st, false, true, false, true, true, false, false);
+        assert_eq!(d0, AutoLinkDecision::default());
+        assert!(!st.session_linked);
+
+        let d1 = evaluate_auto_companion_transition(&mut st, true, true, true, true, true, false, false);
+        assert!(d1.open_hud && d1.open_rail && !d1.close_hud && !d1.close_rail);
+        assert!(st.session_linked && st.auto_opened_hud && st.auto_opened_rail);
+
+        // User manually hides HUD mid-session: poller does NOT force-reopen
+        st.auto_opened_hud = false;
+        let d2 = evaluate_auto_companion_transition(&mut st, true, true, true, true, true, false, true);
+        assert_eq!(d2, AutoLinkDecision::default());
+
+        // Game exits: only still-auto-opened Rail hides cleanly, state resets
+        let d3 = evaluate_auto_companion_transition(&mut st, true, false, false, true, true, false, true);
+        assert!(!d3.close_hud && d3.close_rail);
+        assert_eq!(st, AutoLinkState::default());
     }
 }

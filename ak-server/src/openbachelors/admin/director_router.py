@@ -13,17 +13,23 @@ from .studio_director import (
     archive_run_from_player_data,
     convert_archive_to_pack,
     delete_run_archive,
+    delete_trigger_rule,
+    fire_trigger_rule_on_live_run,
     get_archive_report_card,
     get_run_archive,
     get_theme_endings,
     inspect_live_run,
+    instantiate_trigger_template,
+    list_director_triggers,
     list_run_archives,
     list_zone_presets,
     patch_live_node,
     replay_archive,
+    save_trigger_rule,
     set_live_ending,
     set_live_seed,
     splice_node_into_live_run,
+    toggle_trigger_rule,
 )
 
 router = APIRouter(prefix="/api/admin/studio/director", tags=["admin-director"])
@@ -244,6 +250,39 @@ class DirectorReplayArchiveReq(BaseModel):
     player: str | None = None
     mode: str = "apply_map"
     allow_fallback_pack: bool = False
+
+
+class DirectorTriggerUpsertReq(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    id: str = ""
+    name: str = ""
+    enabled: bool = True
+    theme: str = ""
+    once_per_run: bool = True
+    description: str = ""
+    when: dict[str, Any]
+    then: list[dict[str, Any]]
+
+
+class DirectorTriggerFromTemplateReq(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    template_id: str
+    rule_id: str = ""
+    name: str = ""
+    theme: str | None = None
+    overwrite: bool = False
+
+
+class DirectorTriggerToggleReq(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    enabled: bool
+
+
+class DirectorTriggerFireReq(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    player_id: str | None = None
+    player: str | None = None
+    force: bool = True
 
 
 # ---------------------------------------------------------------------------
@@ -495,6 +534,87 @@ async def director_replay_archive(
                 allow_fallback_pack=body.allow_fallback_pack,
             )
             if res.get("applied_to_live"):
+                await pd.save()
+            res["player_id"] = pid
+            return res
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        except KeyError as e:
+            raise HTTPException(status_code=404, detail=str(e))
+
+
+# ---------------------------------------------------------------------------
+# 2C-1: Conditional Scripted Trigger Rules Endpoints
+# ---------------------------------------------------------------------------
+
+
+@router.get("/triggers")
+async def director_list_triggers(
+    player_id: str | None = Query(default=None),
+    player: str | None = Query(default=None),
+):
+    pd = None
+    try:
+        _, pd = await load_player_data(_pick_player_arg(player_id, player))
+    except Exception:
+        pd = None
+    return list_director_triggers(pd)
+
+
+@router.post("/triggers")
+async def director_upsert_trigger(req: DirectorTriggerUpsertReq):
+    try:
+        return save_trigger_rule(req.model_dump())
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.post("/triggers/from-template")
+async def director_create_trigger_from_template(req: DirectorTriggerFromTemplateReq):
+    try:
+        return instantiate_trigger_template(
+            req.template_id,
+            rule_id=req.rule_id,
+            name=req.name,
+            theme=req.theme,
+            overwrite=req.overwrite,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except KeyError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+
+
+@router.post("/triggers/{rule_id}/toggle")
+async def director_toggle_trigger(rule_id: str, req: DirectorTriggerToggleReq):
+    try:
+        return toggle_trigger_rule(rule_id, req.enabled)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except KeyError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+
+
+@router.delete("/triggers/{rule_id}")
+async def director_delete_trigger(rule_id: str):
+    try:
+        return delete_trigger_rule(rule_id)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except KeyError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+
+
+@router.post("/triggers/{rule_id}/fire")
+async def director_fire_trigger(
+    rule_id: str,
+    req: DirectorTriggerFireReq | None = None,
+):
+    body = req or DirectorTriggerFireReq()
+    async with locked_player_data(_pick_player_arg(body.player_id, body.player)) as (pid, pd):
+        try:
+            res = fire_trigger_rule_on_live_run(pd, rule_id, force=body.force)
+            if res.get("fired"):
                 await pd.save()
             res["player_id"] = pid
             return res

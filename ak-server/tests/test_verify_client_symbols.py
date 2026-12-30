@@ -659,3 +659,175 @@ def test_summary_hooks_counts_and_legacy_frida_detection(tmp_path: Path, monkeyp
     assert report["summary"]["hooks_total"] == expected_hooks_total
     assert report["summary"]["hooks_passed"] == 0
     assert report["summary"]["total"] == report["summary"]["passed"] + report["summary"]["missed"]
+
+
+def test_suggest_candidates_same_name_diff_argc_and_parent_hops():
+    raw = _build_synthetic_v29_metadata(
+        [
+            {
+                "name": "BObject",
+                "namespace": "Torappu.Battle",
+                "byval": 100,
+                "methods": [("FinishMe", 2)],
+            },
+            {
+                "name": "Entity",
+                "namespace": "Torappu.Battle",
+                "byval": 101,
+                "parent": 100,
+                "methods": [("SetHpInternal", 5), ("get_isAlive", 0)],
+            },
+        ]
+    )
+    meta = sentinel.parse_il2cpp_metadata(raw)
+
+    cands = meta.suggest_candidates("Torappu.Battle.Entity", "SetHpInternal", 4)
+    assert cands
+    assert cands[0] == "Torappu.Battle.Entity::SetHpInternal(5) [same-name diff-argc]"
+
+    # Parent hop resolution also surfaces diff-argc candidates from base class
+    parent_cands = meta.suggest_candidates("Torappu.Battle.Entity", "FinishMe", 1)
+    assert "Torappu.Battle.BObject::FinishMe(2) [same-name diff-argc]" in parent_cands
+
+
+def test_suggest_candidates_fuzzy_renamed_methods():
+    raw = _build_synthetic_v29_metadata(
+        [
+            {
+                "name": "BattleController",
+                "namespace": "Torappu.Battle",
+                "byval": 200,
+                "methods": [
+                    ("DoFinishGame", 2),
+                    ("MarkAlwaysWinOnFinish", 1),
+                    ("CheckExtraBuildableV2", 1),
+                ],
+            }
+        ]
+    )
+    meta = sentinel.parse_il2cpp_metadata(raw)
+
+    # Leading underscore / accessor normalization -> [case/accessor]
+    acc_cands = meta.suggest_candidates("Torappu.Battle.BattleController", "_DoFinishGame", 2)
+    assert acc_cands[0] == "Torappu.Battle.BattleController::DoFinishGame(2) [case/accessor]"
+
+    # Substring containment -> [substring]
+    sub_cands = meta.suggest_candidates("Torappu.Battle.BattleController", "CheckExtraBuildable", 1)
+    assert sub_cands[0] == "Torappu.Battle.BattleController::CheckExtraBuildableV2(1) [substring]"
+
+    # SequenceMatcher fuzzy rename -> [fuzzy ...]
+    fuz_cands = meta.suggest_candidates("Torappu.Battle.BattleController", "MarkAlwaysWinWhenFinish", 1)
+    assert fuz_cands
+    assert fuz_cands[0].startswith("Torappu.Battle.BattleController::MarkAlwaysWinOnFinish(1) [fuzzy ")
+
+
+def test_suggest_candidates_moved_and_renamed_classes():
+    raw = _build_synthetic_v29_metadata(
+        [
+            {
+                "name": "RoguelikeChoiceView",
+                "namespace": "Torappu.UI.RoguelikeV2",
+                "byval": 300,
+                "methods": [("Render", 2)],
+            },
+            {
+                "name": "RoguelikeChoiceItemPanelView",
+                "namespace": "Torappu.UI.Roguelike",
+                "byval": 301,
+                "methods": [("SetupItem", 4)],
+            },
+            {
+                "name": "RoguelikeChoiceSceneInfo",
+                "namespace": "Torappu",
+                "byval": 302,
+                "methods": [],
+            },
+        ]
+    )
+    meta = sentinel.parse_il2cpp_metadata(raw)
+
+    # Exact short class name moved to a new namespace + matching method boost
+    moved = meta.suggest_candidates("Torappu.UI.Roguelike.RoguelikeChoiceView", "Render", 2)
+    assert moved
+    assert moved[0] == "Torappu.UI.RoguelikeV2.RoguelikeChoiceView::Render(2) [moved-class]"
+
+    # Similar short class name + fuzzy/substring method boost
+    renamed = meta.suggest_candidates("Torappu.UI.Roguelike.RoguelikeChoiceItemView", "Setup", 4)
+    assert renamed
+    assert renamed[0] == "Torappu.UI.Roguelike.RoguelikeChoiceItemPanelView::SetupItem(4) [similar-class]"
+
+    # Class-only check (method_name is None)
+    cls_only = meta.suggest_candidates("Torappu.RoguelikeChoiceSceneData", None, None)
+    assert cls_only
+    assert cls_only[0] == "Torappu.RoguelikeChoiceSceneInfo [similar-class]"
+
+
+def test_native_export_mangling_candidates_and_report_formatting(tmp_path: Path, monkeypatch):
+    exports = {
+        "?toUtf8@QString@@QEAA?AVQByteArray@@H@Z",
+        "?createRequest@QNetworkAccessManager@@UEAAPEAVQNetworkReply@@W4Operation@1@AEBVQNetworkRequest@@PEAVQIODevice@@@Z",
+        "??0QUrl@@QEAA@AEBVQString@@W4ParsingMode@0@H@Z",
+        "curl_easy_setopt_v2",
+    }
+
+    c_utf8 = sentinel.suggest_native_export_candidates(
+        exports,
+        "?toUtf8@QString@@QEGBA?AVQByteArray@@XZ",
+        "QString::toUtf8",
+    )
+    assert c_utf8 == ["?toUtf8@QString@@QEAA?AVQByteArray@@H@Z"]
+
+    c_req = sentinel.suggest_native_export_candidates(
+        exports,
+        "?createRequest@QNetworkAccessManager@@MEAAPEAVQNetworkReply@@W4Operation@1@AEBVQNetworkRequest@@PEAVQIODevice@@@Z",
+        "QNetworkAccessManager::createRequest",
+    )
+    assert c_req == [
+        "?createRequest@QNetworkAccessManager@@UEAAPEAVQNetworkReply@@W4Operation@1@AEBVQNetworkRequest@@PEAVQIODevice@@@Z"
+    ]
+
+    c_curl = sentinel.suggest_native_export_candidates(exports, "curl_easy_setopt", "curl_easy_setopt")
+    assert c_curl == ["curl_easy_setopt_v2"]
+
+    # End-to-end verify_game_dir + format_text + format_markdown candidate hints
+    meta_bytes = _build_synthetic_v29_metadata(
+        [
+            {
+                "name": "Entity",
+                "namespace": "Torappu.Battle",
+                "byval": 400,
+                "methods": [("SetHpInternal", 5)],
+            }
+        ]
+    )
+    meta_path = tmp_path / "Arknights_Data" / "il2cpp_data" / "Metadata" / "global-metadata.dat"
+    meta_path.parent.mkdir(parents=True)
+    meta_path.write_bytes(meta_bytes)
+
+    (tmp_path / "Qt5Core.dll").write_bytes(b"MZ")
+    (tmp_path / "Qt5Network.dll").write_bytes(b"MZ")
+    (tmp_path / "libcurl.dll").write_bytes(b"MZ")
+
+    monkeypatch.setattr(sentinel, "parse_pe_exports", lambda _p: exports)
+    monkeypatch.setattr(
+        sentinel,
+        "inspect_patch_dll",
+        lambda p: {"path": str(p), "exists": False, "imports": [], "highlighted_imports": []},
+    )
+
+    report = sentinel.verify_game_dir(tmp_path)
+    qt_items = {it["target"]: it for it in report["groups"]["Qt5/libcurl"]["items"]}
+    assert "?toUtf8@QString@@QEAA?AVQByteArray@@H@Z" in qt_items["Qt5Core.dll!QString::toUtf8"]["candidates"]
+
+    bt_items = {it["target"]: it for it in report["groups"]["battle_trainer"]["items"]}
+    assert (
+        "Torappu.Battle.Entity::SetHpInternal(5) [same-name diff-argc]"
+        in bt_items["Torappu.Battle.Entity::SetHpInternal(4)"]["candidates"]
+    )
+
+    txt_full = sentinel.format_text(report, quiet=False)
+    txt_quiet = sentinel.format_text(report, quiet=True)
+    md = sentinel.format_markdown(report)
+    assert "candidates: Torappu.Battle.Entity::SetHpInternal(5) [same-name diff-argc]" in txt_full
+    assert "candidates: ?toUtf8@QString@@QEAA?AVQByteArray@@H@Z" in txt_quiet
+    assert "candidates: `Torappu.Battle.Entity::SetHpInternal(5) [same-name diff-argc]`" in md

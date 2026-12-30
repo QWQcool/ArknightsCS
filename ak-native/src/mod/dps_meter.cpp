@@ -34,11 +34,13 @@ namespace {
 
 constexpr uint32_t kFieldAttrStatic    = 0x0010u;
 constexpr uint32_t kFieldAttrLiteral   = 0x0040u;
-constexpr double   kRecentWindowSec    = 5.0;
-constexpr size_t   kMaxRecentSamples   = 8192;
-constexpr size_t   kMaxTimelinePoints  = 600;
-constexpr size_t   kMaxLiveEnemies     = 48;
-constexpr size_t   kMaxLocalHistory    = 100;
+constexpr double   kRecentWindowSec          = 5.0;
+constexpr size_t   kMaxRecentSamples         = 8192;
+constexpr size_t   kMaxTimelinePoints        = 1800;
+constexpr size_t   kMaxLiveSseTimelinePoints = 600;
+constexpr size_t   kMaxSkillWindows          = 256;
+constexpr size_t   kMaxLiveEnemies           = 48;
+constexpr size_t   kMaxLocalHistory          = 100;
 
 enum class MetricCategory : int {
     Damage  = 0,
@@ -137,11 +139,32 @@ struct RecentSample {
 };
 
 struct TimelinePoint {
-    double t     = 0.0;
-    double dps5  = 0.0;
-    double dps   = 0.0;
-    double hps5  = 0.0;
-    double dtps5 = 0.0;
+    double t             = 0.0;
+    double dps5          = 0.0;
+    double dps           = 0.0;
+    double hps5          = 0.0;
+    double dtps5         = 0.0;
+    int    enemies       = 0;
+    int    active_skills = 0;
+};
+
+struct SkillWindow {
+    std::string char_id;
+    std::string source_id;
+    std::string name;
+    bool        is_token  = false;
+    double      start_sec = 0.0;
+    double      end_sec   = 0.0;
+    double      dmg       = 0.0;
+    bool        active    = false;
+};
+
+struct OpenSkillWindow {
+    std::string owner_id;
+    std::string source_id;
+    bool        is_token        = false;
+    double      start_sec       = 0.0;
+    double      start_total_dmg = 0.0;
 };
 
 struct LiveEnemyInfo {
@@ -185,9 +208,11 @@ std::unordered_map<std::string, std::string> g_customCharNames;
 std::unordered_map<std::string, std::string> g_charNameCache;
 std::unordered_map<int32_t, OpenInterval>    g_openIntervals;
 std::vector<ClosedInterval>                  g_closedIntervals;
-std::deque<RecentSample>                     g_recentSamples;
-std::vector<TimelinePoint>                   g_timeline;
-std::vector<LiveEnemyInfo>                   g_enemies;
+std::deque<RecentSample>                         g_recentSamples;
+std::vector<TimelinePoint>                       g_timeline;
+std::vector<LiveEnemyInfo>                       g_enemies;
+std::unordered_map<std::string, OpenSkillWindow> g_openSkills;
+std::vector<SkillWindow>                         g_skillWindows;
 
 bool          g_inBattle        = false;
 bool          g_isPaused        = false;
@@ -952,6 +977,28 @@ void PruneRecentLocked(double nowGameSec)
         g_recentSamples.pop_front();
 }
 
+void CloseSkillWindowLocked(const std::string &skey, const OpenSkillWindow &open, double elapsed)
+{
+    double endSec = std::max(open.start_sec, elapsed);
+    if (endSec - open.start_sec < 0.15 || g_skillWindows.size() >= kMaxSkillWindows)
+        return;
+    double curTotalDmg = 0.0;
+    if (auto it = g_sources.find(skey); it != g_sources.end())
+        curTotalDmg = it->second.stats.TotalDamage();
+    double dmg = std::max(0.0, curTotalDmg - open.start_total_dmg);
+    const std::string &nameKey = !open.source_id.empty() ? open.source_id : open.owner_id;
+    g_skillWindows.push_back(SkillWindow{
+        open.owner_id,
+        open.source_id,
+        ResolveNameLocked(nameKey),
+        open.is_token,
+        open.start_sec,
+        endSec,
+        dmg,
+        false
+    });
+}
+
 void CloseAllOpenIntervalsLocked(double endGameSec)
 {
     for (const auto &[uid, iv] : g_openIntervals)
@@ -960,6 +1007,78 @@ void CloseAllOpenIntervalsLocked(double endGameSec)
             g_closedIntervals.push_back(ClosedInterval{iv.owner_id, iv.source_key, iv.start_sec, endGameSec});
     }
     g_openIntervals.clear();
+
+    if (!g_openSkills.empty())
+    {
+        double elapsed = std::max(0.0, endGameSec - g_baseGameTimeSec);
+        std::vector<std::pair<std::string, OpenSkillWindow>> pending;
+        pending.reserve(g_openSkills.size());
+        for (const auto &[skey, open] : g_openSkills)
+            pending.emplace_back(skey, open);
+        std::sort(pending.begin(), pending.end(), [](const auto &a, const auto &b) {
+            if (std::fabs(a.second.start_sec - b.second.start_sec) > 1e-6)
+                return a.second.start_sec < b.second.start_sec;
+            return a.first < b.first;
+        });
+        for (const auto &[skey, open] : pending)
+            CloseSkillWindowLocked(skey, open, elapsed);
+        g_openSkills.clear();
+    }
+}
+
+void ResetLocked(bool preserveOpenDeployments)
+{
+    g_sources.clear();
+    g_closedIntervals.clear();
+    g_recentSamples.clear();
+    g_timeline.clear();
+    g_openSkills.clear();
+    g_skillWindows.clear();
+    if (preserveOpenDeployments)
+    {
+        g_baseGameTimeSec = g_rawGameTimeSec;
+        g_durationSec     = 0.0;
+        g_lastTimelineSec = g_rawGameTimeSec;
+        for (auto &[uid, iv] : g_openIntervals)
+            iv.start_sec = g_rawGameTimeSec;
+    }
+    else
+    {
+        g_openIntervals.clear();
+        g_durationSec = 0.0;
+    }
+}
+
+void AppendTimelinePointLocked()
+{
+    double fullDiv   = std::max(1.0, g_durationSec);
+    double recentDiv = std::clamp(g_durationSec, 1.0, kRecentWindowSec);
+    double cutoff    = g_rawGameTimeSec - kRecentWindowSec;
+
+    double totDmg = 0.0;
+    for (const auto &[k, e] : g_sources)
+        totDmg += e.stats.TotalDamage();
+
+    double rDmg = 0.0, rHeal = 0.0, rTak = 0.0;
+    for (const auto &sp : g_recentSamples)
+    {
+        if (sp.t < cutoff) continue;
+        rDmg  += sp.dmg;
+        rHeal += sp.heal;
+        rTak  += sp.taken;
+    }
+
+    if (g_timeline.size() >= kMaxTimelinePoints)
+        g_timeline.erase(g_timeline.begin());
+    g_timeline.push_back(TimelinePoint{
+        g_durationSec,
+        rDmg / recentDiv,
+        totDmg / fullDiv,
+        rHeal / recentDiv,
+        rTak / recentDiv,
+        (int)g_enemies.size(),
+        (int)g_openSkills.size()
+    });
 }
 
 double ComputeMergedIntervalDurationLocked(const std::string &targetId, bool byOwner,
@@ -1124,6 +1243,86 @@ std::string SanitizeStageSlug(const std::string &stage)
     return out.empty() ? "stage" : out;
 }
 
+ak::json::Value BuildTimelineJsonLocked(size_t maxPoints = 0)
+{
+    ak::json::Value tlArr = ak::json::Value::MakeArray();
+    size_t startIdx = 0;
+    if (maxPoints > 0 && g_timeline.size() > maxPoints)
+        startIdx = g_timeline.size() - maxPoints;
+    for (size_t i = startIdx; i < g_timeline.size(); ++i)
+    {
+        const auto &pt = g_timeline[i];
+        ak::json::Value p = ak::json::Value::MakeObject();
+        p["t"]             = Round1(pt.t);
+        p["dps5"]          = Round1(pt.dps5);
+        p["dps"]           = Round1(pt.dps);
+        p["hps5"]          = Round1(pt.hps5);
+        p["dtps5"]         = Round1(pt.dtps5);
+        p["enemies"]       = pt.enemies;
+        p["active_skills"] = pt.active_skills;
+        tlArr.Push(std::move(p));
+    }
+    return tlArr;
+}
+
+ak::json::Value BuildSkillWindowsJsonLocked(double currentElapsed)
+{
+    std::vector<SkillWindow> all;
+    all.reserve(g_skillWindows.size() + g_openSkills.size());
+    for (const auto &w : g_skillWindows)
+    {
+        SkillWindow copy = w;
+        const std::string &nameKey = !copy.source_id.empty() ? copy.source_id : copy.char_id;
+        std::string resolved = ResolveNameLocked(nameKey);
+        if (!resolved.empty())
+            copy.name = std::move(resolved);
+        copy.active = false;
+        all.push_back(std::move(copy));
+    }
+    for (const auto &[skey, open] : g_openSkills)
+    {
+        double endSec = std::max(open.start_sec, currentElapsed);
+        double curTotalDmg = 0.0;
+        if (auto it = g_sources.find(skey); it != g_sources.end())
+            curTotalDmg = it->second.stats.TotalDamage();
+        double dmg = std::max(0.0, curTotalDmg - open.start_total_dmg);
+        const std::string &nameKey = !open.source_id.empty() ? open.source_id : open.owner_id;
+        all.push_back(SkillWindow{
+            open.owner_id,
+            open.source_id,
+            ResolveNameLocked(nameKey),
+            open.is_token,
+            open.start_sec,
+            endSec,
+            dmg,
+            true
+        });
+    }
+    std::sort(all.begin(), all.end(), [](const SkillWindow &a, const SkillWindow &b) {
+        if (std::fabs(a.start_sec - b.start_sec) > 1e-6)
+            return a.start_sec < b.start_sec;
+        if (a.char_id != b.char_id)
+            return a.char_id < b.char_id;
+        return a.source_id < b.source_id;
+    });
+
+    ak::json::Value arr = ak::json::Value::MakeArray();
+    for (const auto &w : all)
+    {
+        ak::json::Value obj = ak::json::Value::MakeObject();
+        obj["char_id"]   = w.char_id;
+        obj["source_id"] = w.source_id;
+        obj["name"]      = w.name;
+        obj["is_token"]  = w.is_token;
+        obj["start_sec"] = Round1(w.start_sec);
+        obj["end_sec"]   = Round1(w.end_sec);
+        obj["dmg"]       = Round1(w.dmg);
+        obj["active"]    = w.active;
+        arr.Push(std::move(obj));
+    }
+    return arr;
+}
+
 // Build complete snapshot payload (shared by live SSE/REST and local history archive)
 ak::json::Value BuildSnapshotValueLocked(const std::string &modeStr, const std::string &adminUrl,
                                          bool includeEnemies)
@@ -1207,17 +1406,7 @@ ak::json::Value BuildSnapshotValueLocked(const std::string &modeStr, const std::
     team["dtps_full"]      = Round1(teamTaken / fullDiv);
     team["dtps_5s"]        = Round1(teamRecentTaken / recentDiv);
 
-    ak::json::Value tlArr = ak::json::Value::MakeArray();
-    for (const auto &pt : g_timeline)
-    {
-        ak::json::Value p = ak::json::Value::MakeObject();
-        p["t"]     = Round1(pt.t);
-        p["dps5"]  = Round1(pt.dps5);
-        p["dps"]   = Round1(pt.dps);
-        p["hps5"]  = Round1(pt.hps5);
-        p["dtps5"] = Round1(pt.dtps5);
-        tlArr.Push(std::move(p));
-    }
+    ak::json::Value tlArr = BuildTimelineJsonLocked(includeEnemies ? kMaxLiveSseTimelinePoints : 0);
 
     ak::json::Value root = ak::json::Value::MakeObject();
     root["schema"]        = 1;
@@ -1234,6 +1423,7 @@ ak::json::Value BuildSnapshotValueLocked(const std::string &modeStr, const std::
     root["team"]          = std::move(team);
     root["sources"]       = std::move(srcArr);
     root["timeline"]      = std::move(tlArr);
+    root["skill_windows"] = BuildSkillWindowsJsonLocked(elapsed);
 
     if (includeEnemies)
     {
@@ -1328,12 +1518,18 @@ ak::json::Value BuildReportJsonLocked(bool victory)
         item["arts_dmg"]  = Round1(st.arts_dmg);
         item["true_dmg"]  = Round1(st.true_dmg);
         item["elem_dmg"]  = Round1(st.elem_dmg);
+        item["eff_dmg"]   = Round1(st.effective_dmg);
+        item["overkill"]  = Round1(st.overkill_dmg);
+        item["skill_dmg"] = Round1(st.skill_dmg);
+        item["skill_sec"] = Round1(st.skill_sec);
         item["heal"]      = Round1(st.heal);
         item["dmg_taken"] = Round1(st.dmg_taken);
         item["hits"]      = st.hits;
         ops.Push(std::move(item));
     }
-    root["operators"] = std::move(ops);
+    root["operators"]     = std::move(ops);
+    root["timeline"]      = BuildTimelineJsonLocked(0);
+    root["skill_windows"] = BuildSkillWindowsJsonLocked(std::max(0.0, g_durationSec));
     return root;
 }
 
@@ -1344,30 +1540,73 @@ void SampleLiveUnitsOnTick(Il2CppObject *bc, double dtSec)
     Il2CppObject *um = InvokeChecked(g_miBcGetUnitMgr, bc, nullptr);
     if (!um) return;
 
-    // 1. Sample active skill state on deployed player characters
-    if (g_miUmGetCharacters && g_miCharGetIsInSkill && dtSec > 0.0 && dtSec <= 1.0)
+    // 1. Sample active skill state & cast intervals on deployed player characters
+    if (g_miUmGetCharacters && g_miCharGetIsInSkill && dtSec >= 0.0)
     {
         Il2CppObject *chars = InvokeChecked(g_miUmGetCharacters, um, nullptr);
         std::vector<Il2CppObject *> list;
         SnapshotObjectList(chars, list, 64);
 
-        std::vector<std::string> activeSkillKeys;
+        std::vector<UnitIdentity> allUnits;
+        std::unordered_map<std::string, UnitIdentity> activeSkills;
+        allUnits.reserve(list.size());
         for (Il2CppObject *ch : list)
         {
             UnitIdentity ident;
             if (!InspectPlayerUnit(ch, ident))
                 continue;
             if (IsUnitInSkillState(ch, ident.is_token))
-                activeSkillKeys.push_back(MakeSourceKey(ident.owner_id, ident.source_id));
-        }
-        if (!activeSkillKeys.empty())
-        {
-            std::lock_guard<std::mutex> lk(g_mu);
-            for (const auto &skey : activeSkillKeys)
             {
-                auto it = g_sources.find(skey);
-                if (it != g_sources.end())
-                    it->second.stats.skill_sec += dtSec;
+                std::string skey = MakeSourceKey(ident.owner_id, ident.source_id);
+                activeSkills.try_emplace(std::move(skey), ident);
+            }
+            allUnits.push_back(std::move(ident));
+        }
+
+        double addDt = (dtSec > 0.0 && dtSec <= 1.0) ? dtSec : 0.0;
+        std::lock_guard<std::mutex> lk(g_mu);
+        if (g_inBattle)
+        {
+            for (const auto &u : allUnits)
+                CacheNamesLocked(u);
+
+            double elapsed = std::max(0.0, g_rawGameTimeSec - g_baseGameTimeSec);
+
+            for (auto it = g_openSkills.begin(); it != g_openSkills.end(); )
+            {
+                if (activeSkills.find(it->first) == activeSkills.end())
+                {
+                    CloseSkillWindowLocked(it->first, it->second, elapsed);
+                    it = g_openSkills.erase(it);
+                }
+                else
+                {
+                    ++it;
+                }
+            }
+
+            for (const auto &[skey, ident] : activeSkills)
+            {
+                SourceEntry &entry = g_sources[skey];
+                if (entry.source_id.empty())
+                {
+                    entry.owner_id  = ident.owner_id;
+                    entry.source_id = ident.source_id;
+                    entry.is_token  = ident.is_token;
+                }
+                if (addDt > 0.0)
+                    entry.stats.skill_sec += addDt;
+
+                if (g_openSkills.find(skey) == g_openSkills.end())
+                {
+                    g_openSkills.emplace(skey, OpenSkillWindow{
+                        ident.owner_id,
+                        ident.source_id,
+                        ident.is_token,
+                        elapsed,
+                        entry.stats.TotalDamage()
+                    });
+                }
             }
         }
     }
@@ -1564,6 +1803,7 @@ void OnBattleTick(Il2CppObject *bc)
     double gameTime = ReadGameTimeSec();
     bool started = false;
     bool needUnitSample = false;
+    bool needTimelinePoint = false;
     double unitSampleDt = 0.0;
 
     {
@@ -1572,11 +1812,7 @@ void OnBattleTick(Il2CppObject *bc)
         bool clockRewound = (g_inBattle && gameTime >= 0.0 && gameTime + 1.0 < g_rawGameTimeSec);
         if (!g_inBattle || bcChanged || clockRewound)
         {
-            g_sources.clear();
-            g_openIntervals.clear();
-            g_closedIntervals.clear();
-            g_recentSamples.clear();
-            g_timeline.clear();
+            ResetLocked(false);
             g_enemies.clear();
             g_inBattle        = true;
             g_isPaused        = paused;
@@ -1588,6 +1824,9 @@ void OnBattleTick(Il2CppObject *bc)
             g_lastTimelineSec = g_rawGameTimeSec;
             g_activeBc        = bc;
             started           = true;
+            needUnitSample    = true;
+            unitSampleDt      = 0.0;
+            g_timeline.push_back(TimelinePoint{0.0, 0.0, 0.0, 0.0, 0.0, 0, 0});
             g_inBattleAtomic.store(true, std::memory_order_release);
         }
         else
@@ -1614,32 +1853,7 @@ void OnBattleTick(Il2CppObject *bc)
                 if (g_lastTimelineSec < 0.0 || g_rawGameTimeSec - g_lastTimelineSec >= 1.0)
                 {
                     g_lastTimelineSec = g_rawGameTimeSec;
-                    double fullDiv   = std::max(1.0, g_durationSec);
-                    double recentDiv = std::clamp(g_durationSec, 1.0, kRecentWindowSec);
-                    double cutoff    = g_rawGameTimeSec - kRecentWindowSec;
-
-                    double totDmg = 0.0;
-                    for (const auto &[k, e] : g_sources)
-                        totDmg += e.stats.TotalDamage();
-
-                    double rDmg = 0.0, rHeal = 0.0, rTak = 0.0;
-                    for (const auto &sp : g_recentSamples)
-                    {
-                        if (sp.t < cutoff) continue;
-                        rDmg  += sp.dmg;
-                        rHeal += sp.heal;
-                        rTak  += sp.taken;
-                    }
-
-                    if (g_timeline.size() >= kMaxTimelinePoints)
-                        g_timeline.erase(g_timeline.begin());
-                    g_timeline.push_back(TimelinePoint{
-                        g_durationSec,
-                        rDmg / recentDiv,
-                        totDmg / fullDiv,
-                        rHeal / recentDiv,
-                        rTak / recentDiv
-                    });
+                    needTimelinePoint = true;
                 }
             }
         }
@@ -1658,6 +1872,13 @@ void OnBattleTick(Il2CppObject *bc)
 
     if (needUnitSample && !paused)
         SampleLiveUnitsOnTick(bc, unitSampleDt);
+
+    if (needTimelinePoint && !paused)
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        if (g_inBattle)
+            AppendTimelinePointLocked();
+    }
 }
 
 void OnUnitBorn(Il2CppObject *unit)
@@ -1700,9 +1921,29 @@ void OnUnitFinished(Il2CppObject *unit)
     if (it != g_openIntervals.end())
     {
         double endSec = (gameTime >= 0.0) ? std::max(gameTime, g_rawGameTimeSec) : g_rawGameTimeSec;
+        std::string finishedSkey = it->second.source_key;
         if (endSec > it->second.start_sec)
-            g_closedIntervals.push_back(ClosedInterval{it->second.owner_id, it->second.source_key, it->second.start_sec, endSec});
+            g_closedIntervals.push_back(ClosedInterval{it->second.owner_id, finishedSkey, it->second.start_sec, endSec});
         g_openIntervals.erase(it);
+
+        bool stillDeployed = false;
+        for (const auto &[otherUid, oiv] : g_openIntervals)
+        {
+            if (oiv.source_key == finishedSkey)
+            {
+                stillDeployed = true;
+                break;
+            }
+        }
+        if (!stillDeployed)
+        {
+            if (auto skit = g_openSkills.find(finishedSkey); skit != g_openSkills.end())
+            {
+                double elapsed = std::max(0.0, endSec - g_baseGameTimeSec);
+                CloseSkillWindowLocked(skit->first, skit->second, elapsed);
+                g_openSkills.erase(skit);
+            }
+        }
     }
 }
 
@@ -1943,6 +2184,8 @@ void OnBattleEnd(bool victory)
         if (gameTime >= 0.0 && gameTime > g_rawGameTimeSec)
             g_rawGameTimeSec = gameTime;
         g_durationSec = std::max(0.0, g_rawGameTimeSec - g_baseGameTimeSec);
+        if (g_durationSec > 0.0 && (g_timeline.empty() || g_durationSec - g_timeline.back().t >= 0.25))
+            AppendTimelinePointLocked();
         CloseAllOpenIntervalsLocked(g_rawGameTimeSec);
         g_inBattle    = false;
         g_isPaused    = false;
@@ -2010,23 +2253,9 @@ void OnBattleEnd(bool victory)
 void Reset()
 {
     std::lock_guard<std::mutex> lk(g_mu);
-    g_sources.clear();
-    g_closedIntervals.clear();
-    g_recentSamples.clear();
-    g_timeline.clear();
+    ResetLocked(g_inBattle);
     if (g_inBattle)
-    {
-        g_baseGameTimeSec = g_rawGameTimeSec;
-        g_durationSec     = 0.0;
-        g_lastTimelineSec = g_rawGameTimeSec;
-        for (auto &[uid, iv] : g_openIntervals)
-            iv.start_sec = g_rawGameTimeSec;
-    }
-    else
-    {
-        g_openIntervals.clear();
-        g_durationSec = 0.0;
-    }
+        g_timeline.push_back(TimelinePoint{0.0, 0.0, 0.0, 0.0, 0.0, (int)g_enemies.size(), 0});
 }
 
 void UploadNow()
@@ -2108,38 +2337,74 @@ std::string ListLocalHistoryJson()
         item["victory"]      = doc.GetBool("victory", true);
         item["mode"]         = doc.GetString("mode", "standalone");
 
+        double durSec   = doc.GetDouble("duration_sec", 0.0);
+        double totalDmg = 0.0;
+        double totalHeal = 0.0;
+        double dpsFull  = 0.0;
+        bool hasTeamObj = false;
         if (const auto *team = doc.Find("team"); team && team->IsObject())
         {
-            item["total_dmg"]  = team->GetDouble("total_dmg", 0.0);
-            item["total_heal"] = team->GetDouble("total_heal", 0.0);
-            item["dps_full"]   = team->GetDouble("dps_full", 0.0);
+            hasTeamObj = true;
+            totalDmg   = team->GetDouble("total_dmg", 0.0);
+            totalHeal  = team->GetDouble("total_heal", 0.0);
+            dpsFull    = team->GetDouble("dps_full", 0.0);
         }
+
+        struct OwnSummary {
+            std::string name;
+            double      dmg    = 0.0;
+            double      output = 0.0;
+        };
         std::string topOp;
-        double topDmg = -1.0;
         int opCount = 0;
+        ak::json::Value opNamesArr = ak::json::Value::MakeArray();
         if (const auto *srcs = doc.GetArray("sources"))
         {
-            std::unordered_map<std::string, std::pair<std::string, double>> byOwn;
+            std::unordered_map<std::string, OwnSummary> byOwn;
+            double sumDmg = 0.0, sumHeal = 0.0;
             for (const auto &s : *srcs)
             {
                 if (!s.IsObject()) continue;
                 std::string oid = s.GetString("owner_id");
+                if (oid.empty()) oid = s.GetString("source_id");
+                if (oid.empty()) continue;
+                double d = s.GetDouble("total_dmg", 0.0);
+                double h = s.GetDouble("heal", 0.0);
+                sumDmg  += d;
+                sumHeal += h;
                 auto &ent = byOwn[oid];
-                if (ent.first.empty()) ent.first = s.GetString("owner_name", oid);
-                ent.second += s.GetDouble("total_dmg", 0.0);
+                if (ent.name.empty()) ent.name = s.GetString("owner_name", oid);
+                ent.dmg    += d;
+                ent.output += (d + h);
+            }
+            if (!hasTeamObj)
+            {
+                totalDmg  = Round1(sumDmg);
+                totalHeal = Round1(sumHeal);
+                dpsFull   = Round1(sumDmg / std::max(1.0, durSec));
             }
             opCount = (int)byOwn.size();
-            for (const auto &[oid, pr] : byOwn)
-            {
-                if (pr.second > topDmg)
-                {
-                    topDmg = pr.second;
-                    topOp  = pr.first;
-                }
-            }
+            std::vector<OwnSummary> ranked;
+            ranked.reserve(byOwn.size());
+            for (auto &[oid, sm] : byOwn)
+                ranked.push_back(std::move(sm));
+            std::sort(ranked.begin(), ranked.end(), [](const OwnSummary &a, const OwnSummary &b) {
+                if (std::fabs(a.dmg - b.dmg) > 0.01) return a.dmg > b.dmg;
+                if (std::fabs(a.output - b.output) > 0.01) return a.output > b.output;
+                return a.name < b.name;
+            });
+            if (!ranked.empty())
+                topOp = ranked[0].name;
+            for (size_t k = 0; k < ranked.size() && k < 13; ++k)
+                opNamesArr.Push(ranked[k].name);
         }
-        item["op_count"] = opCount;
-        item["top_op"]   = topOp;
+        item["total_dmg"]  = totalDmg;
+        item["total_heal"] = totalHeal;
+        item["dps_full"]   = dpsFull;
+        item["op_count"]   = opCount;
+        item["top_op"]     = topOp;
+        item["mvp_name"]   = topOp;
+        item["op_names"]   = std::move(opNamesArr);
         arr.Push(std::move(item));
     }
 
@@ -2625,13 +2890,9 @@ void Shutdown()
     g_fiSdStageId              = nullptr;
 
     std::lock_guard<std::mutex> lk(g_mu);
-    g_sources.clear();
+    ResetLocked(false);
     g_customCharNames.clear();
     g_charNameCache.clear();
-    g_openIntervals.clear();
-    g_closedIntervals.clear();
-    g_recentSamples.clear();
-    g_timeline.clear();
     g_enemies.clear();
     g_inBattle        = false;
     g_isPaused        = false;

@@ -768,3 +768,214 @@ def test_vendored_spine_webgl_is_strictly_offline():
     text = SPINE_WEBGL_PATH.read_text(encoding="utf-8")
     assert len(text) > 100_000
     assert re.search(r"https?://|xmlns", text, flags=re.IGNORECASE) is None
+
+
+# ---------------------------------------------------------------------------
+# 9. Official Client BGM Catalog (`list-bgms`) & Extraction (`extract-bgm`)
+# ---------------------------------------------------------------------------
+
+def test_list_bgms_empty_when_no_music_bundles_downloaded(tmp_path: Path, capsys):
+    game_root = tmp_path / "Arknights"
+    (game_root / "Arknights_Data" / "StreamingAssets" / "AB" / "Windows" / "arts").mkdir(parents=True)
+    fake_exe = game_root / "Arknights.exe"
+    fake_exe.write_bytes(b"MZ")
+
+    rc = ext.main(["list-bgms", "--exe", str(fake_exe)])
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload == {"ok": True, "count": 0, "bgms": []}
+
+
+def test_list_bgms_case_insensitive_dirs_categories_priority_and_cap(tmp_path: Path, capsys):
+    game_root = tmp_path / "Arknights"
+    # Intentionally use mixed-case Audio/Sound_Beta_2/Music + BGM directory
+    win_root = game_root / "Arknights_Data" / "StreamingAssets" / "AB" / "Windows"
+    music_dir = win_root / "Audio" / "Sound_Beta_2" / "Music"
+    bgm_extra = win_root / "BGM"
+    se_ignored = win_root / "Audio" / "custom_se"
+    voice_ignored = win_root / "Audio" / "Sound_Beta_2" / "voice_cn"
+
+    (music_dir / "beta1_180603").mkdir(parents=True)
+    (music_dir / "rogue_2").mkdir(parents=True)
+    (music_dir / "act13side").mkdir(parents=True)
+    (music_dir / "obt").mkdir(parents=True)
+    bgm_extra.mkdir(parents=True)
+    se_ignored.mkdir(parents=True)
+    voice_ignored.mkdir(parents=True)
+
+    (music_dir / "obt" / "empty.b0b65a.ab").write_bytes(b"silent")
+    (music_dir / "beta1_180603" / "m_sys_void.cfe057.ab").write_bytes(b"stub")
+    (music_dir / "beta1_180603" / "sys_title.112233.ab").write_bytes(b"stub")
+    (music_dir / "rogue_2" / "m_sys_rglk2theme1.75330d.ab").write_bytes(b"stub")
+    (music_dir / "rogue_2" / "m_bat_rglk2boss1.70d991.ab").write_bytes(b"stub")
+    (music_dir / "act13side" / "m_sys_kazimierz2.cdbe44.ab").write_bytes(b"stub")
+    (music_dir / "act13side" / "m_bat_bldkgt.171d97.ab").write_bytes(b"stub")
+    (bgm_extra / "bg_laterano_1.2cd6fe.ab").write_bytes(b"stub")
+    # Non-music bundles under audio/ must not pollute list-bgms
+    (se_ignored / "se_click.ab").write_bytes(b"stub")
+    (voice_ignored / "char_002_amiya.ab").write_bytes(b"stub")
+
+    fake_exe = game_root / "Arknights.exe"
+    fake_exe.write_bytes(b"MZ")
+
+    rc = ext.main(["list-bgms", "--exe", str(fake_exe), "--excel-dir", str(tmp_path / "no_excel")])
+    assert rc == 0
+    res = json.loads(capsys.readouterr().out)
+    assert res["ok"] is True
+    assert res["count"] == 7
+    by_id = {b["id"]: b for b in res["bgms"]}
+    assert "empty" not in by_id
+    assert "se_click" not in by_id
+    assert "char_002_amiya" not in by_id
+
+    assert by_id["sys_title"]["category"] == "lobby"
+    assert by_id["m_sys_void"]["category"] == "lobby"
+    assert by_id["bg_laterano_1"]["category"] == "lobby"
+    assert by_id["m_sys_rglk2theme1"]["category"] == "roguelike"
+    assert by_id["m_bat_rglk2boss1"]["category"] == "roguelike"
+    assert by_id["m_sys_kazimierz2"]["category"] == "event"
+    assert by_id["m_bat_bldkgt"]["category"] == "battle"
+
+    # Iconic lobby/title tracks sort ahead of battle tracks
+    ordered_ids = [b["id"] for b in res["bgms"]]
+    assert set(ordered_ids[:3]) == {"bg_laterano_1", "m_sys_void", "sys_title"}
+    assert by_id["m_sys_void"]["bundle_rel"].endswith("m_sys_void.cfe057.ab")
+
+    # Verify cap enforcement when >200 bundles exist
+    bulk_dir = music_dir / "bulk"
+    bulk_dir.mkdir()
+    for idx in range(210):
+        (bulk_dir / f"m_bat_stage_{idx:03d}.ab").write_bytes(b"stub")
+    capped_res = ext.cmd_list_bgms(str(game_root), excel_dir=tmp_path / "no_excel")
+    assert capped_res["ok"] is True
+    assert capped_res["count"] == 200
+    assert len(capped_res["bgms"]) == 200
+
+
+def test_extract_bgm_prefers_loop_detects_magic_caches_and_guards_paths(
+    tmp_path: Path, monkeypatch, capsys
+):
+    game_root = tmp_path / "Arknights"
+    music_dir = (
+        game_root
+        / "Arknights_Data"
+        / "StreamingAssets"
+        / "AB"
+        / "Windows"
+        / "audio"
+        / "sound_beta_2"
+        / "music"
+        / "beta1_180603"
+    )
+    music_dir.mkdir(parents=True)
+    (music_dir / "m_sys_void.cfe057.ab").write_bytes(b"stub")
+    fake_exe = game_root / "Arknights.exe"
+    fake_exe.write_bytes(b"MZ")
+
+    class _FakeType:
+        name = "AudioClip"
+
+    class _IntroClip:
+        m_Name = "m_sys_void_intro"
+        m_Length = 34.0
+        samples = {"m_sys_void_intro.wav": b"RIFF\x24\x00\x00\x00WAVEfmt "}
+
+    class _LoopOggClip:
+        m_Name = "m_sys_void_loop"
+        m_Length = 128.0
+        # Sample name says .wav, but magic bytes are OggS -> must detect .ogg and audio/ogg!
+        samples = {"m_sys_void_loop.wav": b"OggS\x00\x02\x00\x00\x00\x00\x00\x00vorbis"}
+
+    class _FakeObj:
+        type = _FakeType()
+
+        def __init__(self, clip):
+            self._clip = clip
+
+        def read(self):
+            return self._clip
+
+    load_calls: list[str] = []
+
+    class _FakeEnv:
+        objects = [_FakeObj(_IntroClip()), _FakeObj(_LoopOggClip())]
+
+    class _FakeUnityPy:
+        @staticmethod
+        def load(path: str):
+            load_calls.append(path)
+            return _FakeEnv()
+
+    monkeypatch.setattr(ext, "_load_unitypy", lambda: _FakeUnityPy)
+
+    cache_dir = tmp_path / "cache"
+    rc = ext.main(
+        [
+            "extract-bgm",
+            "--exe",
+            str(fake_exe),
+            "--id",
+            "m_sys_void",
+            "--cache-dir",
+            str(cache_dir),
+            "--excel-dir",
+            str(tmp_path / "no_excel"),
+        ]
+    )
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["ok"] is True
+    assert out["id"] == "m_sys_void"
+    assert out["safe_id"] == "m_sys_void"
+    assert out["name"] == "Rhodes Island · Lobby (Void)"
+    assert out["audio_file"].startswith("track.") and out["audio_file"].endswith(".ogg")
+    assert out["mime"] == "audio/ogg"
+    assert out["url_path"] == f"/cache/bgms/m_sys_void/{out['audio_file']}"
+    assert len(load_calls) == 1
+
+    bgm_cache_dir = cache_dir / "bgms" / "m_sys_void"
+    track_path = bgm_cache_dir / out["audio_file"]
+    mf_path = bgm_cache_dir / "manifest.json"
+    assert track_path.is_file()
+    assert track_path.read_bytes().startswith(b"OggS")
+
+    mf = json.loads(mf_path.read_text(encoding="utf-8"))
+    assert mf == {
+        "schema": 1,
+        "kind": "bgm",
+        "id": "m_sys_void",
+        "safe_id": "m_sys_void",
+        "name": "Rhodes Island · Lobby (Void)",
+        "audio_file": out["audio_file"],
+        "mime": "audio/ogg",
+    }
+
+    # Cache-hit fast path does NOT reload UnityPy
+    hit = ext.cmd_extract_bgm(str(fake_exe), cache_dir, "m_sys_void", force=False)
+    assert hit["ok"] is True
+    assert hit["cached"] is True
+    assert hit["audio_file"] == out["audio_file"]
+    assert hit["url_path"] == out["url_path"]
+    assert len(load_calls) == 1
+
+    # Traversal ID rejected cleanly
+    rc_bad = ext.main(
+        [
+            "extract-bgm",
+            "--game-dir",
+            str(game_root),
+            "--id",
+            "../outside",
+            "--cache-dir",
+            str(cache_dir),
+        ]
+    )
+    assert rc_bad == 1
+    err_out = json.loads(capsys.readouterr().out)
+    assert err_out["ok"] is False
+    assert "invalid asset id" in err_out["error"]
+
+    # Corrupting manifest invalidates cache
+    mf["schema"] = 999
+    mf_path.write_text(json.dumps(mf), encoding="utf-8")
+    assert ext._is_bgm_cache_valid(bgm_cache_dir) is None

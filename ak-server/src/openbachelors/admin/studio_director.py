@@ -52,11 +52,14 @@ from .studio_roguelike import (
 )
 
 RUN_ARCHIVES_DIR = Path("save/studio/run_archives")
+DIRECTOR_TRIGGERS_PATH = Path("save/studio/director_triggers.json")
 MAX_RUN_ARCHIVES = 100
+MAX_TRIGGER_LOG_ENTRIES = 50
 _ARCHIVE_INDEX_FILENAME = "index.json"
 
 _SAFE_ARCHIVE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$")
 _SAFE_NODE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+_SAFE_TRIGGER_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 # ---------------------------------------------------------------------------
 # Offline Built-in Fallback Catalogs (100% CI-safe without res/excel/)
@@ -746,6 +749,9 @@ ZONE_PRESET_CATALOG: tuple[dict[str, Any], ...] = (
 )
 
 _PRESET_BY_ID: dict[str, dict[str, Any]] = {p["id"]: p for p in ZONE_PRESET_CATALOG}
+_PRESET_ALIASES: dict[str, str] = {
+    "official_boon_garden": "official_trade_haven",
+}
 
 
 def _build_preset_reward(
@@ -841,12 +847,13 @@ def build_zone_from_preset(
     clear_run_on_boss: bool = False,
     ending_id: str = "",
 ) -> dict[str, Any]:
-    """Build a valid rlv2 zone dict from one of the 5 official-topology presets."""
+    """Build a valid rlv2 zone dict from one of the official-topology presets (or aliases)."""
     pid = str(preset_id or "").strip()
-    preset = _PRESET_BY_ID.get(pid)
+    preset = _PRESET_BY_ID.get(pid) or _PRESET_BY_ID.get(_PRESET_ALIASES.get(pid, ""))
     if preset is None:
+        valid_keys = sorted(set(_PRESET_BY_ID.keys()) | set(_PRESET_ALIASES.keys()))
         raise ValueError(
-            f"Unknown zone preset: {preset_id!r}. Valid: {sorted(_PRESET_BY_ID.keys())}"
+            f"Unknown zone preset: {preset_id!r}. Valid: {valid_keys}"
         )
 
     theme = str(theme_id or "rogue_5").strip() or "rogue_5"
@@ -1135,6 +1142,8 @@ def inspect_live_run(player_data: Any, player_id: str = "default") -> dict[str, 
             "victory_pending": False,
             "spliced_count": 0,
             "presets": list_zone_presets(theme),
+            "trigger_log": [],
+            "fired_triggers": [],
         }
 
     theme = _safe_theme_id(player_data, game.get("theme"))
@@ -1164,6 +1173,7 @@ def inspect_live_run(player_data: Any, player_id: str = "default") -> dict[str, 
 
     next_zone_idx = (cur_zone + 1) if cur_zone >= 1000 else 1000
     victory_pending = bool(game.get("_studio_victory")) or state == "WAIT_SETTLE"
+    fired_triggers, trigger_log = _extract_run_trigger_state(cur)
 
     return {
         "ok": True,
@@ -1189,6 +1199,8 @@ def inspect_live_run(player_data: Any, player_id: str = "default") -> dict[str, 
         "victory_pending": victory_pending,
         "spliced_count": spliced_nodes_count,
         "presets": list_zone_presets(theme),
+        "trigger_log": trigger_log,
+        "fired_triggers": fired_triggers,
     }
 
 
@@ -1494,9 +1506,12 @@ def splice_node_into_live_run(
         raise ValueError(f"Unknown splice template: {template!r}. Valid: {sorted(valid_templates)}")
 
     endings = get_theme_endings(theme)
+    valid_ending_ids = {e["id"] for e in endings}
+    cur_to_ending = str(_mget(player, "toEnding") or "").strip()
+    fallback_player_ending = cur_to_ending if cur_to_ending in valid_ending_ids else ""
     default_ending_id = str(
         spec.get("ending_id")
-        or _mget(player, "toEnding")
+        or fallback_player_ending
         or (endings[0]["id"] if endings else "")
     ).strip()
 
@@ -3025,4 +3040,1027 @@ def replay_archive(
         "pack": pack,
         "zone_count": len(pack.get("zones") or []),
         "node_count": sum(len(z.get("nodes") or []) for z in (pack.get("zones") or [])),
+    }
+
+
+# ---------------------------------------------------------------------------
+# 2C-1: Roguelike Director Conditional Trigger Rules Engine
+# ---------------------------------------------------------------------------
+
+VALID_TRIGGER_EVENTS: tuple[str, ...] = (
+    "run_start",
+    "enter_zone",
+    "battle_win",
+    "node_complete",
+)
+VALID_TRIGGER_THEMES: tuple[str, ...] = (
+    "",
+    "rogue_1",
+    "rogue_2",
+    "rogue_3",
+    "rogue_4",
+    "rogue_5",
+    "rogue_6",
+)
+VALID_SPLICE_SHORTCUT_TEMPLATES: tuple[str, ...] = (
+    "boss_shortcut",
+    "relic_shop",
+    "recruit_supply",
+)
+_VALID_TRIGGER_NODE_TYPES: set[str] = {
+    "BATTLE",
+    "ELITE",
+    "BOSS",
+    "SHOP",
+    "BATTLE_SHOP",
+    "REST",
+    "INCIDENT",
+    "ENCOUNTER",
+    "TREASURE",
+    "ENTERTAINMENT",
+    "UNKNOWN",
+    "WISH",
+    "SACRIFICE",
+    "EXPEDITION",
+    "PORTAL",
+    "MISSION",
+    "STORY",
+    "STORY_HIDDEN",
+    "ALCHEMY",
+    "DUEL",
+    "SPECIAL_ZONE",
+    "STASHED_RECRUIT",
+    "FINAL",
+    "ENTRANCE",
+}
+
+BUILTIN_TRIGGER_TEMPLATES: tuple[dict[str, Any], ...] = (
+    {
+        "id": "tpl_floor2_treasure_blessing",
+        "name": "踏入第 2 层 · 罗德岛秘藏空投",
+        "enabled": True,
+        "theme": "",
+        "once_per_run": True,
+        "description": "踏入第 2 层时自动发放 +6 希望与 +18 源石锭，并播报导演秘藏空投。",
+        "when": {
+            "event": "enter_zone",
+            "zone": 2,
+        },
+        "then": [
+            {"kind": "grant_rewards", "hope": 6, "gold": 18},
+            {"kind": "banner_note", "text": "导演剧本触发：二层秘藏空投已送达！"},
+        ],
+    },
+    {
+        "id": "tpl_floor1_win_boss_express",
+        "name": "首层战斗凯旋 · 开启隐藏 Boss 直通支线",
+        "enabled": True,
+        "theme": "",
+        "once_per_run": True,
+        "description": "在第 1 层首次战斗获胜后，自动在当前节点热插打完即通关的隐藏 Boss 直通捷径。",
+        "when": {
+            "event": "battle_win",
+            "zone": 1,
+        },
+        "then": [
+            {
+                "kind": "splice_shortcut",
+                "template": "boss_shortcut",
+                "clear_run_on_win": True,
+                "bonus_gold": 20,
+                "bonus_hope": 6,
+            },
+            {"kind": "banner_note", "text": "导演剧本触发：首层隐藏 Boss 捷径已显现！"},
+        ],
+    },
+    {
+        "id": "tpl_floor2_reshape_floor3",
+        "name": "进第 2 层自动编排第 3 层福利奇遇路线",
+        "enabled": True,
+        "theme": "",
+        "once_per_run": True,
+        "description": "踏入第 2 层时，自动将第 3 层重编排为奇遇福利花园路线，进层无缝生效。",
+        "when": {
+            "event": "enter_zone",
+            "zone": 2,
+        },
+        "then": [
+            {
+                "kind": "apply_zone_preset",
+                "target_zone": 3,
+                "preset_key": "official_boon_garden",
+            },
+            {"kind": "banner_note", "text": "导演剧本触发：第 3 层已自动切换为奇遇福利拓扑！"},
+        ],
+    },
+)
+
+_TRIGGER_TEMPLATE_BY_ID: dict[str, dict[str, Any]] = {
+    tpl["id"]: tpl for tpl in BUILTIN_TRIGGER_TEMPLATES
+}
+
+
+def _sanitize_trigger_id(raw_id: Any, label: str = "trigger rule id") -> str:
+    val = str(raw_id or "").strip()
+    if not val or val in (".", "..") or not _SAFE_TRIGGER_ID_RE.fullmatch(val):
+        raise ValueError(f"Invalid {label}: {raw_id!r}")
+    return val
+
+
+def _to_display_floor(raw_zone: Any) -> int:
+    if raw_zone is None or isinstance(raw_zone, bool):
+        return 0
+    try:
+        z = int(raw_zone)
+    except (TypeError, ValueError):
+        return 0
+    if z >= 1000:
+        return z - 999
+    if z >= 1:
+        return z
+    return 0
+
+
+def _all_known_theme_ending_ids(theme: str = "") -> set[str]:
+    if theme:
+        return {e["id"] for e in get_theme_endings(theme)}
+    all_ids: set[str] = set()
+    for t_key in ("rogue_1", "rogue_2", "rogue_3", "rogue_4", "rogue_5", "rogue_6"):
+        all_ids.update(e["id"] for e in get_theme_endings(t_key))
+    return all_ids
+
+
+def _validate_trigger_floor_num(val: Any, field_name: str) -> int:
+    z = _strict_int(val, field_name)
+    if z < 1 or z > 9:
+        raise ValueError(f"{field_name} must be between 1 and 9, got {z}")
+    return z
+
+
+def _validate_trigger_action(raw_act: Any, idx: int, rule_theme: str) -> dict[str, Any]:
+    if not isinstance(raw_act, dict):
+        raise ValueError(f"then[{idx}] must be an object")
+    kind = str(raw_act.get("kind") or "").strip()
+    valid_preset_keys = set(_PRESET_BY_ID.keys()) | set(_PRESET_ALIASES.keys())
+
+    if kind == "grant_rewards":
+        out: dict[str, Any] = {"kind": "grant_rewards"}
+        for num_key in ("gold", "hope", "hp", "shield"):
+            if num_key in raw_act and raw_act[num_key] is not None:
+                out[num_key] = _strict_int(raw_act[num_key], f"then[{idx}].{num_key}")
+        if "relics" in raw_act and raw_act["relics"] is not None:
+            if not isinstance(raw_act["relics"], list):
+                raise ValueError(f"then[{idx}].relics must be a list of strings")
+            relics: list[str] = []
+            for r in raw_act["relics"][:20]:
+                if not isinstance(r, str) or not r.strip():
+                    raise ValueError(f"then[{idx}].relics entries must be non-empty strings")
+                relics.append(r.strip())
+            if relics:
+                out["relics"] = relics
+        if "tickets" in raw_act and raw_act["tickets"] is not None:
+            if not isinstance(raw_act["tickets"], list):
+                raise ValueError(f"then[{idx}].tickets must be a list of strings")
+            tickets: list[str] = []
+            for t in raw_act["tickets"][:10]:
+                if not isinstance(t, str) or not t.strip():
+                    raise ValueError(f"then[{idx}].tickets entries must be non-empty strings")
+                tickets.append(t.strip())
+            if tickets:
+                out["tickets"] = tickets
+        return out
+
+    if kind == "trigger_story":
+        spid = _sanitize_trigger_id(
+            raw_act.get("story_pack_id"), f"then[{idx}].story_pack_id"
+        )
+        return {"kind": "trigger_story", "story_pack_id": spid}
+
+    if kind == "apply_zone_preset":
+        if "target_zone" not in raw_act or raw_act["target_zone"] is None:
+            raise ValueError(f"then[{idx}].target_zone is required for apply_zone_preset")
+        tz = _validate_trigger_floor_num(raw_act["target_zone"], f"then[{idx}].target_zone")
+        pkey = str(raw_act.get("preset_key") or raw_act.get("preset_id") or "").strip()
+        if not pkey or pkey not in valid_preset_keys:
+            raise ValueError(
+                f"then[{idx}].preset_key invalid: {pkey!r}. Valid: {sorted(valid_preset_keys)}"
+            )
+        out = {
+            "kind": "apply_zone_preset",
+            "target_zone": tz,
+            "preset_key": pkey,
+        }
+        boss_sid = str(raw_act.get("boss_stage_id") or "").strip()
+        if boss_sid:
+            out["boss_stage_id"] = boss_sid
+        eid = str(raw_act.get("ending_id") or "").strip()
+        if eid:
+            if rule_theme:
+                eid = _validate_ending_id(rule_theme, eid)
+            elif eid not in _all_known_theme_ending_ids():
+                raise ValueError(f"Unknown ending_id {eid!r}")
+            out["ending_id"] = eid
+        return out
+
+    if kind == "splice_shortcut":
+        tpl = str(raw_act.get("template") or "boss_shortcut").strip().lower()
+        if tpl not in VALID_SPLICE_SHORTCUT_TEMPLATES:
+            raise ValueError(
+                f"then[{idx}].template invalid: {tpl!r}. Valid: {list(VALID_SPLICE_SHORTCUT_TEMPLATES)}"
+            )
+        out = {"kind": "splice_shortcut", "template": tpl}
+        if raw_act.get("target_zone") is not None and raw_act.get("target_zone") != "":
+            out["target_zone"] = _validate_trigger_floor_num(
+                raw_act["target_zone"], f"then[{idx}].target_zone"
+            )
+        boss_sid = str(raw_act.get("boss_stage_id") or "").strip()
+        if boss_sid:
+            out["boss_stage_id"] = boss_sid
+        eid = str(raw_act.get("ending_id") or "").strip()
+        if eid:
+            if rule_theme:
+                eid = _validate_ending_id(rule_theme, eid)
+            elif eid not in _all_known_theme_ending_ids():
+                raise ValueError(f"Unknown ending_id {eid!r}")
+            out["ending_id"] = eid
+        if "clear_run_on_win" in raw_act and raw_act["clear_run_on_win"] is not None:
+            if not isinstance(raw_act["clear_run_on_win"], bool):
+                raise ValueError(f"then[{idx}].clear_run_on_win must be a boolean")
+            out["clear_run_on_win"] = raw_act["clear_run_on_win"]
+        if "bonus_gold" in raw_act and raw_act["bonus_gold"] is not None:
+            bg = _strict_int(raw_act["bonus_gold"], f"then[{idx}].bonus_gold")
+            if bg < 0:
+                raise ValueError(f"then[{idx}].bonus_gold must be >= 0")
+            out["bonus_gold"] = bg
+        if "bonus_hope" in raw_act and raw_act["bonus_hope"] is not None:
+            bh = _strict_int(raw_act["bonus_hope"], f"then[{idx}].bonus_hope")
+            if bh < 0:
+                raise ValueError(f"then[{idx}].bonus_hope must be >= 0")
+            out["bonus_hope"] = bh
+        return out
+
+    if kind == "set_ending":
+        eid = str(raw_act.get("ending_id") or "").strip()
+        if not eid:
+            raise ValueError(f"then[{idx}].ending_id is required for set_ending")
+        if rule_theme:
+            eid = _validate_ending_id(rule_theme, eid)
+        elif eid not in _all_known_theme_ending_ids():
+            raise ValueError(f"Unknown ending_id {eid!r}")
+        return {"kind": "set_ending", "ending_id": eid}
+
+    if kind == "banner_note":
+        text = str(raw_act.get("text") or "").strip()
+        if not text:
+            raise ValueError(f"then[{idx}].text must be a non-empty string for banner_note")
+        return {"kind": "banner_note", "text": text[:240]}
+
+    raise ValueError(f"Unknown trigger action kind at then[{idx}]: {kind!r}")
+
+
+def validate_trigger_rule(raw: dict[str, Any]) -> dict[str, Any]:
+    """Strictly validate and normalize a director conditional trigger rule."""
+    if not isinstance(raw, dict):
+        raise ValueError("Trigger rule must be a JSON object")
+
+    rule_id = _sanitize_trigger_id(raw.get("id"), "trigger rule id")
+    name = str(raw.get("name") or "").strip()
+    if not name:
+        raise ValueError("Trigger rule name must be a non-empty string")
+    name = name[:120]
+
+    raw_enabled = raw.get("enabled", True)
+    if not isinstance(raw_enabled, bool):
+        raise ValueError("Trigger rule enabled must be a boolean")
+    enabled = raw_enabled
+
+    theme = str(raw.get("theme") or "").strip()
+    if theme not in VALID_TRIGGER_THEMES:
+        raise ValueError(f"Invalid trigger rule theme: {theme!r}")
+
+    raw_once = raw.get("once_per_run", True)
+    if not isinstance(raw_once, bool):
+        raise ValueError("Trigger rule once_per_run must be a boolean")
+    once_per_run = raw_once
+
+    description = str(raw.get("description") or "").strip()[:400]
+
+    raw_when = raw.get("when")
+    if not isinstance(raw_when, dict):
+        raise ValueError("Trigger rule 'when' must be an object")
+    event = str(raw_when.get("event") or "").strip()
+    if event not in VALID_TRIGGER_EVENTS:
+        raise ValueError(
+            f"Invalid trigger when.event: {event!r}. Valid: {list(VALID_TRIGGER_EVENTS)}"
+        )
+
+    raw_zone = raw_when.get("zone")
+    zone_cond: int | None
+    if raw_zone is None or raw_zone == "":
+        zone_cond = None
+    else:
+        zone_cond = _validate_trigger_floor_num(raw_zone, "when.zone")
+
+    stage_id = str(raw_when.get("stage_id") or "").strip()
+    node_type = str(raw_when.get("node_type") or "").strip().upper()
+    if node_type and node_type not in _VALID_TRIGGER_NODE_TYPES:
+        raise ValueError(f"Invalid trigger when.node_type: {node_type!r}")
+
+    has_relic = str(raw_when.get("has_relic") or "").strip()
+    missing_relic = str(raw_when.get("missing_relic") or "").strip()
+    if has_relic and missing_relic and has_relic == missing_relic:
+        raise ValueError("when.has_relic and when.missing_relic cannot specify the same relic")
+
+    raw_min_gold = raw_when.get("min_gold")
+    min_gold: int | None = None
+    if raw_min_gold is not None and raw_min_gold != "":
+        min_gold = _strict_int(raw_min_gold, "when.min_gold")
+        if min_gold < 0:
+            raise ValueError("when.min_gold must be >= 0")
+
+    raw_min_hope = raw_when.get("min_hope")
+    min_hope: int | None = None
+    if raw_min_hope is not None and raw_min_hope != "":
+        min_hope = _strict_int(raw_min_hope, "when.min_hope")
+        if min_hope < 0:
+            raise ValueError("when.min_hope must be >= 0")
+
+    when_norm: dict[str, Any] = {"event": event}
+    if zone_cond is not None:
+        when_norm["zone"] = zone_cond
+    if stage_id:
+        when_norm["stage_id"] = stage_id
+    if node_type:
+        when_norm["node_type"] = node_type
+    if has_relic:
+        when_norm["has_relic"] = has_relic
+    if missing_relic:
+        when_norm["missing_relic"] = missing_relic
+    if min_gold is not None:
+        when_norm["min_gold"] = min_gold
+    if min_hope is not None:
+        when_norm["min_hope"] = min_hope
+
+    raw_then = raw.get("then")
+    if not isinstance(raw_then, list) or not (1 <= len(raw_then) <= 8):
+        raise ValueError("Trigger rule 'then' must be a list of 1..8 actions")
+
+    then_norm = [
+        _validate_trigger_action(act, idx, theme) for idx, act in enumerate(raw_then)
+    ]
+
+    return {
+        "id": rule_id,
+        "name": name,
+        "enabled": enabled,
+        "theme": theme,
+        "once_per_run": once_per_run,
+        "description": description,
+        "when": when_norm,
+        "then": then_norm,
+    }
+
+
+def _read_trigger_rules_unlocked() -> list[dict[str, Any]]:
+    if not DIRECTOR_TRIGGERS_PATH.is_file():
+        return []
+    try:
+        with open(DIRECTOR_TRIGGERS_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        raw_rules = data.get("rules") if isinstance(data, dict) else data
+        if not isinstance(raw_rules, list):
+            return []
+        out: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for item in raw_rules:
+            if not isinstance(item, dict):
+                continue
+            try:
+                norm = validate_trigger_rule(item)
+            except ValueError:
+                continue
+            if norm["id"] not in seen:
+                seen.add(norm["id"])
+                out.append(norm)
+        return out
+    except Exception:
+        return []
+
+
+def _write_trigger_rules_unlocked(rules: list[dict[str, Any]]) -> None:
+    _atomic_write_json(
+        DIRECTOR_TRIGGERS_PATH,
+        {"schema": "aktriggers/v1", "rules": rules},
+        allow_nan=False,
+    )
+
+
+def get_saved_trigger_rules() -> list[dict[str, Any]]:
+    """Return validated saved trigger rules from save/studio/director_triggers.json."""
+    with player_save_lock("studio_director_triggers"):
+        return _read_trigger_rules_unlocked()
+
+
+def save_all_trigger_rules(rules: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Validate and atomically replace all saved trigger rules under save lock."""
+    normalized: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in rules:
+        norm = validate_trigger_rule(item)
+        if norm["id"] not in seen:
+            seen.add(norm["id"])
+            normalized.append(norm)
+    with player_save_lock("studio_director_triggers"):
+        _write_trigger_rules_unlocked(normalized)
+    return normalized
+
+
+def _extract_run_trigger_state(cur: Any) -> tuple[list[str], list[dict[str, Any]]]:
+    if not cur:
+        return ([], [])
+    raw_fired = _mget(cur, "_studio_fired_triggers")
+    fired_unwrapped = raw_fired.copy() if hasattr(raw_fired, "copy") else (raw_fired or [])
+    fired_list = (
+        [str(x) for x in fired_unwrapped if str(x).strip()]
+        if isinstance(fired_unwrapped, list)
+        else []
+    )
+
+    raw_log = _mget(cur, "_studio_trigger_log")
+    log_unwrapped = raw_log.copy() if hasattr(raw_log, "copy") else (raw_log or [])
+    log_list: list[dict[str, Any]] = []
+    if isinstance(log_unwrapped, list):
+        for item in log_unwrapped:
+            plain = _copy_mapping(item)
+            if isinstance(plain, dict) and plain.get("rule_id"):
+                log_list.append(plain)
+    return (fired_list, log_list[-MAX_TRIGGER_LOG_ENTRIES:])
+
+
+def list_director_triggers(player_data: Any = None) -> dict[str, Any]:
+    """Return saved trigger rules, built-in templates, and active run trigger log."""
+    rules = get_saved_trigger_rules()
+    templates = [deepcopy(tpl) for tpl in BUILTIN_TRIGGER_TEMPLATES]
+    fired_triggers: list[str] = []
+    trigger_log: list[dict[str, Any]] = []
+    if player_data is not None:
+        try:
+            cur = _mget(_mget(player_data, "rlv2"), "current")
+            if cur and is_rlv2_active(_copy_mapping(cur)):
+                fired_triggers, trigger_log = _extract_run_trigger_state(cur)
+        except Exception:
+            pass
+    return {
+        "ok": True,
+        "rules": rules,
+        "templates": templates,
+        "trigger_log": trigger_log,
+        "fired_triggers": fired_triggers,
+    }
+
+
+def save_trigger_rule(raw: dict[str, Any]) -> dict[str, Any]:
+    """Create or upsert a single trigger rule in director_triggers.json."""
+    payload = dict(raw or {})
+    norm = validate_trigger_rule(payload)
+    with player_save_lock("studio_director_triggers"):
+        rules = _read_trigger_rules_unlocked()
+        replaced = False
+        new_rules: list[dict[str, Any]] = []
+        for item in rules:
+            if item["id"] == norm["id"]:
+                new_rules.append(norm)
+                replaced = True
+            else:
+                new_rules.append(item)
+        if not replaced:
+            new_rules.append(norm)
+        _write_trigger_rules_unlocked(new_rules)
+    return {"ok": True, "rule": norm, "rules": new_rules}
+
+
+def instantiate_trigger_template(
+    template_id: str,
+    *,
+    rule_id: str = "",
+    name: str = "",
+    theme: str | None = None,
+    overwrite: bool = False,
+) -> dict[str, Any]:
+    """Instantiate and persist a rule from one of the 3 built-in one-click templates."""
+    tid = str(template_id or "").strip()
+    if not tid:
+        raise ValueError("template_id is required")
+    tpl = _TRIGGER_TEMPLATE_BY_ID.get(tid)
+    if tpl is None:
+        raise KeyError(
+            f"Unknown trigger template_id: {tid!r}. Valid: {sorted(_TRIGGER_TEMPLATE_BY_ID.keys())}"
+        )
+
+    draft = deepcopy(tpl)
+    if name and str(name).strip():
+        draft["name"] = str(name).strip()
+    if theme is not None:
+        draft["theme"] = str(theme).strip()
+
+    with player_save_lock("studio_director_triggers"):
+        rules = _read_trigger_rules_unlocked()
+        existing_ids = {r["id"] for r in rules}
+
+        if rule_id and str(rule_id).strip():
+            chosen_id = _sanitize_trigger_id(rule_id, "rule_id")
+        else:
+            chosen_id = tid
+            if chosen_id in existing_ids and not overwrite:
+                suffix = 2
+                while f"{tid}_{suffix}"[:64] in existing_ids:
+                    suffix += 1
+                chosen_id = f"{tid}_{suffix}"[:64]
+
+        draft["id"] = chosen_id
+        draft["enabled"] = True
+        norm = validate_trigger_rule(draft)
+
+        replaced = False
+        new_rules: list[dict[str, Any]] = []
+        for item in rules:
+            if item["id"] == norm["id"]:
+                new_rules.append(norm)
+                replaced = True
+            else:
+                new_rules.append(item)
+        if not replaced:
+            new_rules.append(norm)
+        _write_trigger_rules_unlocked(new_rules)
+
+    return {"ok": True, "template_id": tid, "rule": norm, "rules": new_rules}
+
+
+def toggle_trigger_rule(rule_id: str, enabled: bool) -> dict[str, Any]:
+    """Enable or disable a saved trigger rule by ID."""
+    safe_id = _sanitize_trigger_id(rule_id, "rule_id")
+    if not isinstance(enabled, bool):
+        raise ValueError("enabled must be a boolean")
+    with player_save_lock("studio_director_triggers"):
+        rules = _read_trigger_rules_unlocked()
+        target: dict[str, Any] | None = None
+        new_rules: list[dict[str, Any]] = []
+        for item in rules:
+            if item["id"] == safe_id:
+                updated = {**item, "enabled": enabled}
+                target = updated
+                new_rules.append(updated)
+            else:
+                new_rules.append(item)
+        if target is None:
+            raise KeyError(f"Trigger rule not found: {safe_id}")
+        _write_trigger_rules_unlocked(new_rules)
+    return {"ok": True, "rule": target, "rules": new_rules}
+
+
+def delete_trigger_rule(rule_id: str) -> dict[str, Any]:
+    """Delete a saved trigger rule by ID."""
+    safe_id = _sanitize_trigger_id(rule_id, "rule_id")
+    with player_save_lock("studio_director_triggers"):
+        rules = _read_trigger_rules_unlocked()
+        new_rules = [r for r in rules if r["id"] != safe_id]
+        if len(new_rules) == len(rules):
+            raise KeyError(f"Trigger rule not found: {safe_id}")
+        _write_trigger_rules_unlocked(new_rules)
+    return {"ok": True, "deleted": safe_id, "rules": new_rules}
+
+
+def _match_node_type_condition(want_type: str, actual_type_val: Any) -> bool:
+    want = str(want_type or "").strip().upper()
+    if not want:
+        return True
+    if isinstance(actual_type_val, str) and not actual_type_val.lstrip("-").isdigit():
+        actual_name = actual_type_val.strip().upper()
+    else:
+        actual_name = node_type_int_to_name(actual_type_val).upper()
+    incident_group = {"INCIDENT", "ENCOUNTER"}
+    shop_group = {"SHOP", "BATTLE_SHOP"}
+    if want in incident_group and actual_name in incident_group:
+        return True
+    if want in shop_group and actual_name in shop_group:
+        return True
+    return want == actual_name
+
+
+def _when_matches_live_context(
+    when: dict[str, Any],
+    event: str,
+    cur: Any,
+    context: dict[str, Any],
+) -> bool:
+    if when.get("event") != event:
+        return False
+
+    cur_zone_raw, _, _ = _resolve_cursor_info(cur)
+    _, cursor_node = _get_cursor_node_info(cur)
+    node_plain = _copy_mapping(cursor_node) if cursor_node else {}
+
+    raw_ctx_zone = context.get("zone", cur_zone_raw)
+    want_zone = when.get("zone")
+    if want_zone is not None:
+        want_z_int = int(want_zone)
+        display_floor = _to_display_floor(raw_ctx_zone)
+        try:
+            raw_z_int = int(raw_ctx_zone)
+        except (TypeError, ValueError):
+            raw_z_int = 0
+        if not (
+            display_floor == want_z_int
+            or raw_z_int == want_z_int
+            or raw_z_int == (1000 + want_z_int - 1)
+        ):
+            return False
+
+    want_stage = str(when.get("stage_id") or "").strip()
+    if want_stage:
+        actual_stage = str(context.get("stage_id") or node_plain.get("stage") or "").strip()
+        if actual_stage != want_stage:
+            return False
+
+    want_node_type = str(when.get("node_type") or "").strip()
+    if want_node_type:
+        actual_nt = (
+            context["node_type"]
+            if "node_type" in context and context["node_type"] is not None
+            else node_plain.get("type")
+        )
+        if not _match_node_type_condition(want_node_type, actual_nt):
+            return False
+
+    inv = _mget(cur, "inventory")
+    relics_dict = _copy_mapping(_mget(inv, "relic")) if inv else {}
+    owned_relics = {
+        str(_copy_mapping(r_obj).get("id") or "").strip()
+        for r_obj in relics_dict.values()
+        if isinstance(_copy_mapping(r_obj), dict)
+    } - {""}
+
+    has_relic = str(when.get("has_relic") or "").strip()
+    if has_relic and has_relic not in owned_relics:
+        return False
+
+    missing_relic = str(when.get("missing_relic") or "").strip()
+    if missing_relic and missing_relic in owned_relics:
+        return False
+
+    player = _mget(cur, "player")
+    prop_summary = _extract_property_summary(player)
+    if when.get("min_gold") is not None and prop_summary["gold"] < int(when["min_gold"]):
+        return False
+    if when.get("min_hope") is not None and prop_summary["hope"] < int(when["min_hope"]):
+        return False
+
+    return True
+
+
+def _execute_single_trigger_action(
+    player_data: Any,
+    cur: Any,
+    active_theme: str,
+    action: dict[str, Any],
+) -> str:
+    kind = str(action.get("kind") or "").strip()
+
+    if kind == "grant_rewards":
+        prop = cur["player"]["property"]
+        parts: list[str] = []
+
+        gold_delta = int(action.get("gold") or 0)
+        if gold_delta != 0:
+            prop["gold"] = max(0, int(_mget(prop, "gold", 0) or 0) + gold_delta)
+            parts.append(f"锭{'+' if gold_delta > 0 else ''}{gold_delta}")
+
+        hope_delta = int(action.get("hope") or 0)
+        if hope_delta != 0:
+            pop = prop["population"]
+            pop_cost = int(_mget(pop, "cost", 0) or 0)
+            pop["max"] = max(pop_cost, int(_mget(pop, "max", 0) or 0) + hope_delta)
+            parts.append(f"希望{'+' if hope_delta > 0 else ''}{hope_delta}")
+
+        hp_delta = int(action.get("hp") or 0)
+        if hp_delta != 0:
+            hp = prop["hp"]
+            new_cur = max(1, int(_mget(hp, "current", 0) or 0) + hp_delta)
+            cur_max = int(_mget(hp, "max", 0) or 0)
+            hp["max"] = max(cur_max, new_cur) if hp_delta > 0 else cur_max
+            hp["current"] = new_cur
+            parts.append(f"生命{'+' if hp_delta > 0 else ''}{hp_delta}")
+
+        shield_delta = int(action.get("shield") or 0)
+        if shield_delta != 0:
+            prop["shield"] = max(0, int(_mget(prop, "shield", 0) or 0) + shield_delta)
+            parts.append(f"护盾{'+' if shield_delta > 0 else ''}{shield_delta}")
+
+        relics = [str(r).strip() for r in (action.get("relics") or []) if str(r).strip()]
+        if relics:
+            _grant_relics_to_player_data(player_data, relics)
+            parts.append(f"藏品×{len(relics)}")
+
+        tickets = [str(t).strip() for t in (action.get("tickets") or []) if str(t).strip()]
+        if tickets:
+            inv = cur["inventory"]
+            recruit_inv = deepcopy(_copy_mapping(_mget(inv, "recruit")))
+            idx = 1
+            now_ts = int(time.time())
+            for ticket_item_id in tickets:
+                while f"t_{idx}" in recruit_inv:
+                    idx += 1
+                tid = f"t_{idx}"
+                idx += 1
+                recruit_inv[tid] = {
+                    "index": tid,
+                    "id": ticket_item_id,
+                    "state": 0,
+                    "list": [],
+                    "result": null,
+                    "ts": now_ts,
+                    "from": "studio_director_trigger",
+                    "mustExtra": 0,
+                    "needAssist": false,
+                }
+            replace_overlay_dict(inv, "recruit", recruit_inv)
+            parts.append(f"招募券×{len(tickets)}")
+
+        return f"发放奖励({', '.join(parts) or '无变更'})"
+
+    if kind == "trigger_story":
+        from . import studio_stories
+
+        spid = str(action.get("story_pack_id") or "").strip()
+        story = studio_stories.get_story(spid)
+        studio_stories.activate_story(spid)
+
+        player = cur["player"]
+        state_str = str(_mget(player, "state", "") or "")
+        raw_pending = _mget(player, "pending")
+        pending_list = raw_pending.copy() if hasattr(raw_pending, "copy") else (raw_pending or [])
+        ctx = studio_stories._build_template_ctx(player_data=player_data, theme=active_theme)
+        story_for_run = {**story, "theme": active_theme}
+        scene_idx, entry_scene = studio_stories._get_scene_by_id(
+            story_for_run, story_for_run["entry_scene_id"]
+        )
+        pending_obj, carrier_sid, choice_map, s_ov, c_ov = (
+            studio_stories._build_bound_pending_scene(
+                story_for_run,
+                scene_idx,
+                entry_scene,
+                ctx,
+                {},
+                pending_index="e_31",
+            )
+        )
+        studio_stories._set_transient_story_overrides(
+            player_data, s_ov, c_ov, story["id"], node_bound=True
+        )
+        cur["game"]["_studio_triggered_story_id"] = story["id"]
+        if state_str == "WAIT_MOVE" and not pending_list:
+            player["pending"] = [pending_obj]
+            player["state"] = "PENDING"
+            replace_overlay_dict(
+                cur["game"],
+                "_studio_story_ctx",
+                {
+                    "story_id": story["id"],
+                    "scene_id": entry_scene["scene_id"],
+                    "carrier_scene_id": carrier_sid,
+                    "choice_map": choice_map,
+                    "flags": {},
+                    "node_bound": True,
+                    "theme": active_theme,
+                },
+            )
+        return f"激活剧情({story['name']})"
+
+    if kind == "apply_zone_preset":
+        target_zone = int(action["target_zone"])
+        z_idx = _normalize_zone_idx(target_zone)
+        pkey = str(action["preset_key"]).strip()
+        zones = _copy_mapping(_mget(_mget(cur, "map"), "zones"))
+        if not zones or (
+            str(z_idx) not in zones
+            and str(target_zone) not in zones
+            and not (active_theme == "rogue_6" and 1000 <= z_idx <= 1005)
+        ):
+            return f"跳过第{target_zone}层预设(目标层不在地图中)"
+
+        ending_id = str(action.get("ending_id") or "").strip()
+        res = apply_zone_to_live_run(
+            player_data,
+            z_idx,
+            preset_id=pkey,
+            clear_run_on_boss=bool(ending_id),
+            ending_id=ending_id,
+        )
+        boss_stage = str(action.get("boss_stage_id") or "").strip()
+        if boss_stage:
+            zones_mut = deepcopy(_copy_mapping(_mget(_mget(cur, "map"), "zones")))
+            z_obj = zones_mut.get(str(z_idx))
+            if isinstance(z_obj, dict) and isinstance(z_obj.get("nodes"), dict):
+                for nd in z_obj["nodes"].values():
+                    if isinstance(nd, dict) and int(nd.get("type") or 0) == 4:
+                        nd["stage"] = boss_stage
+                replace_overlay_dict(cur, "map", {"zones": zones_mut})
+        return f"编排第{target_zone}层({pkey}, {res['node_count']}节点)"
+
+    if kind == "splice_shortcut":
+        tpl = str(action.get("template") or "boss_shortcut").strip()
+        tz = action.get("target_zone")
+        z_idx_opt = _normalize_zone_idx(int(tz)) if tz is not None else None
+        spec: dict[str, Any] = {}
+        if action.get("boss_stage_id"):
+            spec["stage"] = str(action["boss_stage_id"]).strip()
+        if action.get("ending_id"):
+            spec["ending_id"] = str(action["ending_id"]).strip()
+        if "clear_run_on_win" in action and action["clear_run_on_win"] is not None:
+            spec["clear_run_on_win"] = bool(action["clear_run_on_win"])
+        rew_patch: dict[str, Any] = {}
+        if action.get("bonus_gold") is not None:
+            rew_patch["gold"] = int(action["bonus_gold"])
+        if action.get("bonus_hope") is not None:
+            rew_patch["hope"] = int(action["bonus_hope"])
+        if rew_patch:
+            spec["custom_rewards"] = rew_patch
+
+        sp_res = splice_node_into_live_run(
+            player_data,
+            zone_idx=z_idx_opt,
+            template=tpl,
+            node_spec=spec or None,
+        )
+        return f"热插捷径({tpl} -> #{sp_res['new_node_id']})"
+
+    if kind == "set_ending":
+        eid = str(action.get("ending_id") or "").strip()
+        end_res = set_live_ending(
+            player_data,
+            ending_id=eid,
+            trigger_victory_settle=False,
+        )
+        return f"切换结局({end_res['ending_id']})"
+
+    if kind == "banner_note":
+        text = str(action.get("text") or "").strip()
+        cur["game"]["_studio_last_banner"] = text
+        return text
+
+    return f"未知动作({kind})"
+
+
+def _run_rule_then_and_log(
+    player_data: Any,
+    cur: Any,
+    active_theme: str,
+    rule: dict[str, Any],
+    event_label: str,
+    display_floor: int,
+    fired_list: list[str],
+    log_list: list[dict[str, Any]],
+) -> dict[str, Any]:
+    summaries: list[str] = []
+    for act in rule.get("then") or []:
+        try:
+            msg = _execute_single_trigger_action(player_data, cur, active_theme, act)
+            if msg:
+                summaries.append(msg)
+        except Exception as exc:
+            summaries.append(f"[{act.get('kind', 'action')}跳过: {exc}]")
+
+    rid = str(rule["id"])
+    if rid not in fired_list:
+        fired_list.append(rid)
+
+    entry = {
+        "ts": int(time.time()),
+        "rule_id": rid,
+        "rule_name": str(rule.get("name") or rid),
+        "event": event_label,
+        "zone": display_floor,
+        "summary": " · ".join(summaries) if summaries else "已触发",
+    }
+    log_list.append(entry)
+    trimmed_log = log_list[-MAX_TRIGGER_LOG_ENTRIES:]
+    cur["_studio_fired_triggers"] = list(fired_list)
+    cur["_studio_trigger_log"] = list(trimmed_log)
+    return entry
+
+
+def evaluate_director_triggers(
+    player_data: Any,
+    event: str,
+    context: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Evaluate enabled conditional trigger rules safely against an active roguelike run."""
+    ev = str(event or "").strip()
+    if ev not in VALID_TRIGGER_EVENTS:
+        return []
+    try:
+        cur = _mget(_mget(player_data, "rlv2"), "current")
+        cur_plain = _copy_mapping(cur)
+        if not cur or not is_rlv2_active(cur_plain):
+            return []
+    except Exception:
+        return []
+
+    rules = get_saved_trigger_rules()
+    if not rules:
+        return []
+
+    game = _copy_mapping(_mget(cur, "game"))
+    active_theme = _safe_theme_id(player_data, game.get("theme"))
+    ctx = dict(context or {})
+    cur_zone_raw, _, _ = _resolve_cursor_info(cur)
+    display_floor = _to_display_floor(ctx.get("zone", cur_zone_raw)) or 1
+    fired_list, log_list = _extract_run_trigger_state(cur)
+
+    fired_entries: list[dict[str, Any]] = []
+    for rule in rules:
+        if not rule.get("enabled", True):
+            continue
+        r_theme = str(rule.get("theme") or "").strip()
+        if r_theme and r_theme != active_theme:
+            continue
+        if rule.get("once_per_run", True) and rule["id"] in fired_list:
+            continue
+        try:
+            matched = _when_matches_live_context(rule["when"], ev, cur, ctx)
+        except Exception:
+            matched = False
+        if not matched:
+            continue
+
+        entry = _run_rule_then_and_log(
+            player_data,
+            cur,
+            active_theme,
+            rule,
+            ev,
+            display_floor,
+            fired_list,
+            log_list,
+        )
+        fired_entries.append(entry)
+
+    return fired_entries
+
+
+def fire_trigger_rule_on_live_run(
+    player_data: Any,
+    rule_id: str,
+    *,
+    force: bool = True,
+) -> dict[str, Any]:
+    """Manually fire a saved trigger rule's 'then' actions against the active run."""
+    safe_id = _sanitize_trigger_id(rule_id, "rule_id")
+    cur = _require_active_game(player_data)
+    rules = get_saved_trigger_rules()
+    rule = next((r for r in rules if r["id"] == safe_id), None)
+    if rule is None:
+        raise KeyError(f"Trigger rule not found: {safe_id}")
+
+    game = _copy_mapping(_mget(cur, "game"))
+    active_theme = _safe_theme_id(player_data, game.get("theme"))
+    fired_list, log_list = _extract_run_trigger_state(cur)
+
+    if not force:
+        if not rule.get("enabled", True):
+            return {
+                "ok": True,
+                "fired": False,
+                "reason": "disabled",
+                "trigger_log": log_list,
+                "fired_triggers": fired_list,
+            }
+        if rule.get("once_per_run", True) and safe_id in fired_list:
+            return {
+                "ok": True,
+                "fired": False,
+                "reason": "already_fired",
+                "trigger_log": log_list,
+                "fired_triggers": fired_list,
+            }
+
+    cur_zone_raw, _, _ = _resolve_cursor_info(cur)
+    display_floor = _to_display_floor(cur_zone_raw) or 1
+    entry = _run_rule_then_and_log(
+        player_data,
+        cur,
+        active_theme,
+        rule,
+        "manual_fire",
+        display_floor,
+        fired_list,
+        log_list,
+    )
+    updated_fired, updated_log = _extract_run_trigger_state(cur)
+    return {
+        "ok": True,
+        "fired": True,
+        "entry": entry,
+        "trigger_log": updated_log,
+        "fired_triggers": updated_fired,
     }

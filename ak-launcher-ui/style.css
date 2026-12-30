@@ -941,6 +941,19 @@ button {
   color: var(--accent-1);
 }
 
+.topbar-bgm-btn.is-playing {
+  background: var(--accent-soft-strong);
+  border-color: var(--accent-1);
+  color: var(--tag-ink);
+  box-shadow: 0 0 12px rgba(56, 189, 248, 0.28);
+}
+
+.topbar-bgm-btn.is-muted-game {
+  border-color: rgba(245, 158, 11, 0.44);
+  color: var(--amber-1);
+  background: var(--amber-soft);
+}
+
 .win-controls-pill {
   display: inline-flex;
   align-items: center;
@@ -1049,13 +1062,13 @@ button {
 }
 
 /* ============================================================================
- * TIER 1: Bottom-Left Ultra-Compact Operator Strip (max-width 460px)
+ * TIER 1: Bottom-Left Ultra-Compact Operator Strip (max-width 504px)
  * ============================================================================ */
 .stage-bottom-bar {
   position: absolute;
   left: 16px;
   bottom: 14px;
-  max-width: 460px;
+  max-width: 504px;
   display: flex;
   flex-direction: column;
   align-items: flex-start;
@@ -1071,7 +1084,7 @@ button {
 
 /* Single-Row Compact Operator Bar */
 .operator-nameplate-card {
-  max-width: 460px;
+  max-width: 504px;
   border-radius: 14px;
   border: 1px solid var(--rim-card);
   background: var(--surface-glass);
@@ -1126,7 +1139,9 @@ button {
   letter-spacing: 0.01em;
   color: var(--ink-primary);
   white-space: nowrap;
-  flex-shrink: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 128px;
 }
 
 .op-skin-badge {
@@ -1136,7 +1151,7 @@ button {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  max-width: 112px;
+  max-width: 104px;
   padding-left: 6px;
   border-left: 1px solid var(--rim-divider);
 }
@@ -1144,8 +1159,53 @@ button {
 .nameplate-controls {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
   flex-shrink: 0;
+}
+
+.nameplate-fav-btn,
+.nameplate-random-btn {
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid var(--rim-divider);
+  background: var(--surface-glass-soft);
+  color: var(--ink-muted);
+  font-size: 12.5px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  transition: transform 0.14s ease, border-color 0.14s ease, background 0.14s ease, color 0.14s ease, box-shadow 0.16s ease;
+}
+
+.nameplate-random-btn {
+  font-size: 11.5px;
+  color: var(--ink-secondary);
+}
+
+.nameplate-fav-btn:hover,
+.nameplate-random-btn:hover {
+  transform: translateY(-1px);
+  background: var(--surface-hover);
+  border-color: var(--accent-2);
+  color: var(--ink-primary);
+}
+
+.nameplate-fav-btn.is-favorited {
+  color: #b45309;
+  border-color: rgba(217, 119, 6, 0.56);
+  background: linear-gradient(135deg, rgba(254, 243, 199, 0.94), rgba(251, 191, 36, 0.32));
+  box-shadow: 0 0 10px rgba(245, 158, 11, 0.28);
+}
+
+.launcher-viewport[data-glass="dark"] .nameplate-fav-btn.is-favorited {
+  color: #fde68a;
+  border-color: rgba(252, 211, 77, 0.54);
+  background: linear-gradient(135deg, rgba(251, 191, 36, 0.28), rgba(217, 119, 6, 0.20));
+  box-shadow: 0 0 12px rgba(251, 191, 36, 0.30);
 }
 
 /* Interactive Voice Wave Button + 4 Live Dancing Equalizer Bars */
@@ -2416,6 +2476,45 @@ button {
   word-break: break-word;
 }
 
+.sentinel-miss-candidates {
+  margin-top: 3px;
+  padding-left: 7px;
+  border-left: 2px solid var(--accent-2);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px;
+  min-width: 0;
+}
+
+.sentinel-cand-label {
+  font-size: 9.5px;
+  font-weight: 800;
+  color: var(--tag-ink);
+  flex-shrink: 0;
+}
+
+.sentinel-cand-list {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 3px;
+  min-width: 0;
+}
+
+.sentinel-cand-pill {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: var(--accent-soft);
+  border: 1px solid var(--rim-subtle);
+  color: var(--tag-ink);
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
 .sentinel-actions {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -2539,6 +2638,217 @@ button {
 .slot-apply-btn:disabled {
   opacity: 0.5;
   cursor: default;
+}
+
+/* --- Card 3.5: Ambient BGM Radio Card --- */
+.bgm-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.bgm-head-row {
+  margin-bottom: 0;
+  gap: 6px;
+  min-width: 0;
+}
+
+.bgm-head-row .card-head-left {
+  min-width: 0;
+}
+
+.bgm-head-row .mini-pill-tag {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.bgm-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.bgm-micro-btn {
+  height: 21px;
+  padding: 0 7px;
+  border-radius: 7px;
+  border: 1px solid var(--rim-subtle);
+  background: var(--surface-glass);
+  color: var(--tag-ink);
+  font-size: 10.5px;
+  font-weight: 800;
+  white-space: nowrap;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.bgm-micro-btn:hover {
+  background: var(--accent-1);
+  border-color: var(--accent-1);
+  color: #ffffff;
+}
+
+.bgm-micro-btn.is-danger {
+  border-color: rgba(225, 29, 72, 0.34);
+  color: var(--coral-1);
+}
+
+.bgm-micro-btn.is-danger:hover {
+  background: var(--coral-1);
+  border-color: var(--coral-1);
+  color: #ffffff;
+}
+
+.bgm-main-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.bgm-play-btn {
+  width: 31px;
+  height: 31px;
+  padding: 0;
+  border-radius: 9px;
+  border: 1px solid var(--rim-subtle);
+  background: var(--accent-soft-strong);
+  color: var(--tag-ink);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  transition: transform 0.14s ease, background 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.bgm-play-btn:hover {
+  transform: translateY(-1px);
+  background: var(--accent-1);
+  border-color: var(--accent-1);
+  color: #ffffff;
+}
+
+.bgm-play-btn.is-playing {
+  background: var(--cta-bg);
+  border-color: var(--cta-rim);
+  color: #ffffff;
+  box-shadow: 0 4px 12px rgba(2, 132, 199, 0.28);
+}
+
+.bgm-track-select {
+  height: 31px;
+  font-size: 11.5px;
+  padding: 0 7px;
+}
+
+.bgm-sub-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.bgm-vol-wrap {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex: 1;
+  min-width: 0;
+}
+
+.bgm-vol-icon {
+  color: var(--ink-muted);
+}
+
+.bgm-vol-wrap input[type="range"] {
+  flex: 1;
+  min-width: 0;
+  height: 16px;
+  accent-color: var(--accent-1);
+  cursor: pointer;
+}
+
+.bgm-vol-val {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  color: var(--ink-secondary);
+  width: 30px;
+  text-align: right;
+  flex-shrink: 0;
+}
+
+.bgm-check-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10.5px;
+  font-weight: 700;
+  color: var(--ink-secondary);
+  cursor: pointer;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.bgm-check-pill input[type="checkbox"],
+.tray-mini-toggle input[type="checkbox"],
+.carousel-check-label input[type="checkbox"] {
+  width: 13px;
+  height: 13px;
+  margin: 0;
+  accent-color: var(--accent-1);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+/* --- Card 5: Compact Tray & Game Auto-Link Row --- */
+.tray-quick-card {
+  padding: 6px 9px;
+  min-width: 0;
+}
+
+.tray-quick-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+
+.tray-mini-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10.5px;
+  font-weight: 700;
+  color: var(--ink-secondary);
+  cursor: pointer;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.quit-mini-btn {
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 7px;
+  border: 1px solid rgba(225, 29, 72, 0.32);
+  background: var(--coral-soft);
+  color: var(--coral-1);
+  font-size: 10.5px;
+  font-weight: 800;
+  flex-shrink: 0;
+  white-space: nowrap;
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+.quit-mini-btn:hover {
+  background: var(--coral-1);
+  border-color: var(--coral-1);
+  color: #ffffff;
 }
 
 /* --- Card 4: Quick Actions 2×3 Grid --- */
@@ -2881,6 +3191,53 @@ button {
   color: #ffffff;
 }
 
+/* Compact Studio Carousel & Startup Random Bar */
+.studio-carousel-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 14px;
+  border-bottom: 1px solid var(--rim-divider);
+  background: var(--surface-glass);
+  min-width: 0;
+}
+
+.carousel-check-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--ink-primary);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.carousel-select-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex-shrink: 0;
+}
+
+.carousel-select-label {
+  font-size: 10.5px;
+  font-weight: 700;
+  color: var(--ink-muted);
+  white-space: nowrap;
+}
+
+.carousel-select {
+  height: 25px;
+  padding: 0 7px;
+  font-size: 11px;
+  border-radius: 7px;
+  width: auto;
+  flex: 0 0 auto;
+}
+
 .panel-body {
   flex: 1;
   overflow-y: auto;
@@ -3019,6 +3376,61 @@ button {
   color: var(--tag-ink);
 }
 
+/* Studio Operator Favorites Filter Bar */
+.op-filter-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+
+.op-filter-chips {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.op-filter-chip {
+  height: 25px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid var(--rim-divider);
+  background: var(--surface-glass-soft);
+  color: var(--ink-secondary);
+  font-size: 11px;
+  font-weight: 800;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  transition: all 0.14s ease;
+}
+
+.op-filter-chip:hover:not(.is-active) {
+  background: var(--surface-hover);
+  border-color: var(--accent-2);
+  color: var(--ink-primary);
+}
+
+.op-filter-chip.is-active {
+  background: var(--accent-soft-strong);
+  border-color: var(--accent-1);
+  color: var(--tag-ink);
+}
+
+.op-filter-chip.is-fav-chip.is-active {
+  color: #b45309;
+  border-color: rgba(217, 119, 6, 0.56);
+  background: linear-gradient(135deg, rgba(254, 243, 199, 0.92), rgba(251, 191, 36, 0.30));
+}
+
+.launcher-viewport[data-glass="dark"] .op-filter-chip.is-fav-chip.is-active {
+  color: #fde68a;
+  border-color: rgba(252, 211, 77, 0.52);
+  background: linear-gradient(135deg, rgba(251, 191, 36, 0.26), rgba(217, 119, 6, 0.18));
+}
+
 .search-input-wrap {
   position: relative;
   display: flex;
@@ -3155,7 +3567,13 @@ button {
   display: flex;
   flex-direction: column;
   gap: 4px;
+  cursor: pointer;
   transition: transform 0.14s ease, border-color 0.14s ease, background 0.14s ease;
+}
+
+.op-card:focus-visible {
+  outline: 2px solid var(--accent-1);
+  outline-offset: -2px;
 }
 
 .op-card:hover {
@@ -3184,6 +3602,56 @@ button {
   justify-content: space-between;
   gap: 4px;
   min-width: 0;
+}
+
+.op-card-top-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.op-card-fav-btn {
+  width: 21px;
+  height: 21px;
+  padding: 0;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink-muted);
+  font-size: 12px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  opacity: 0.72;
+  transition: transform 0.14s ease, opacity 0.14s ease, color 0.14s ease, background 0.14s ease, border-color 0.14s ease;
+}
+
+.op-card:hover .op-card-fav-btn,
+.op-card-fav-btn:focus-visible {
+  opacity: 1;
+}
+
+.op-card-fav-btn:hover {
+  transform: scale(1.1);
+  background: var(--amber-soft);
+  border-color: rgba(217, 119, 6, 0.36);
+  color: var(--amber-1);
+}
+
+.op-card-fav-btn.is-favorited {
+  opacity: 1;
+  color: #b45309;
+  background: linear-gradient(135deg, rgba(254, 243, 199, 0.94), rgba(251, 191, 36, 0.30));
+  border-color: rgba(217, 119, 6, 0.52);
+}
+
+.launcher-viewport[data-glass="dark"] .op-card-fav-btn.is-favorited {
+  color: #fde68a;
+  background: linear-gradient(135deg, rgba(251, 191, 36, 0.26), rgba(217, 119, 6, 0.18));
+  border-color: rgba(252, 211, 77, 0.50);
 }
 
 .op-card-name {

@@ -563,3 +563,127 @@ export async function getDirectorReportCard(archiveId: string): Promise<RunRepor
     archive_id: String(card.archive_id || card.id || archiveId),
   };
 }
+
+/* ==========================================================================
+   Module 2B: Enriched Battle Timeline, Skill Axis & Stage Squad Leaderboard
+   ========================================================================== */
+
+export interface BattleTimelinePoint {
+  t: number;
+  dps: number;
+  dps5: number;
+  hps5: number;
+  dtps5: number;
+  enemies: number;
+  active_skills: number | string[];
+}
+
+export interface BattleSkillWindow {
+  char_id: string;
+  source_id: string;
+  name: string;
+  is_token: boolean;
+  start_sec: number;
+  end_sec: number;
+  dmg: number;
+  active: boolean;
+}
+
+export interface BattleDamageBreakdown {
+  phys_dmg: number;
+  arts_dmg: number;
+  true_dmg: number;
+  elem_dmg: number;
+}
+
+export interface StageLeaderboardStageOption {
+  stage_id: string;
+  stage_code: string;
+  stage_name: string;
+  run_count: number;
+  best_dps: number;
+  fastest_sec: number;
+}
+
+export interface StageLeaderboardSquadOp {
+  char_id: string;
+  name: string;
+  profession: string;
+}
+
+export interface StageLeaderboardEntry {
+  rank: number;
+  id: string;
+  created_at: number;
+  stage_id: string;
+  stage_code: string;
+  stage_name: string;
+  victory: boolean;
+  duration_sec: number;
+  total_damage: number;
+  total_dps: number;
+  peak_dps: number;
+  mvp_name: string;
+  mvp_char_id?: string;
+  squad: StageLeaderboardSquadOp[];
+  has_timeline?: boolean;
+}
+
+export interface StageLeaderboardResp {
+  ok: boolean;
+  stage_id: string;
+  victory_only: boolean;
+  stages: StageLeaderboardStageOption[];
+  entries: StageLeaderboardEntry[];
+}
+
+export async function getStageLeaderboard(opts?: {
+  stage_id?: string;
+  victory_only?: boolean;
+  limit?: number;
+}): Promise<StageLeaderboardResp> {
+  const query = qp({
+    stage_id: opts?.stage_id || undefined,
+    victory_only: opts?.victory_only ? "true" : undefined,
+    limit: opts?.limit ?? 30,
+  });
+  const raw = await api<any>(`${ADMIN_BASE}/reports/leaderboard${query}`);
+  const stagesRaw: any[] = Array.isArray(raw?.stages) ? raw.stages : [];
+  const entriesRaw: any[] = Array.isArray(raw?.entries) ? raw.entries : [];
+  return {
+    ok: raw?.ok !== false,
+    stage_id: String(raw?.stage_id || opts?.stage_id || ""),
+    victory_only: Boolean(raw?.victory_only ?? opts?.victory_only),
+    stages: stagesRaw.map((s) => ({
+      stage_id: String(s?.stage_id || ""),
+      stage_code: String(s?.stage_code || s?.stage_id || ""),
+      stage_name: String(s?.stage_name || s?.stage_id || ""),
+      run_count: Number(s?.run_count ?? 0),
+      best_dps: Number(s?.best_dps ?? 0),
+      fastest_sec: Number(s?.fastest_sec ?? 0),
+    })),
+    entries: entriesRaw.map((e, idx) => ({
+      rank: Number(e?.rank ?? idx + 1),
+      id: String(e?.id || ""),
+      created_at: Number(e?.created_at ?? 0),
+      stage_id: String(e?.stage_id || ""),
+      stage_code: String(e?.stage_code || e?.stage_id || ""),
+      stage_name: String(e?.stage_name || e?.stage_id || ""),
+      victory: e?.victory !== false,
+      duration_sec: Number(e?.duration_sec ?? 0),
+      total_damage: Number(e?.total_damage ?? 0),
+      total_dps: Number(e?.total_dps ?? 0),
+      peak_dps: Number(e?.peak_dps ?? e?.total_dps ?? 0),
+      mvp_name: String(e?.mvp_name || ""),
+      mvp_char_id: e?.mvp_char_id ? String(e.mvp_char_id) : "",
+      squad: Array.isArray(e?.squad)
+        ? e.squad.map((op: any) => ({
+            char_id: String(op?.char_id || ""),
+            name: String(op?.name || op?.char_id || ""),
+            profession: String(op?.profession || "UNKNOWN"),
+          }))
+        : [],
+      has_timeline: Boolean(e?.has_timeline),
+    })),
+  };
+}

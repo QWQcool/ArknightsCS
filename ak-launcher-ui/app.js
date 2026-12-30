@@ -50,7 +50,16 @@
     voice_lang: "cn",
     voice_volume: 0.85,
     spine_anim_speed: 1.0,
-    sidebar_default_open: false
+    sidebar_default_open: false,
+    favorite_operators: [],
+    random_fav_on_start: false,
+    carousel_interval_sec: 0,
+    bgm_enabled: false,
+    bgm_volume: 0.4,
+    bgm_track: "synth_terra",
+    mute_bgm_in_game: true,
+    close_to_tray: true,
+    auto_companion_on_game: true
   };
 
   const MODE_META = {
@@ -131,9 +140,43 @@
   let transformHudTimer = 0;
   let subtitleFadeTimer = 0;
   let spineLoadGen = 0;
+  let opFavFilterOnly = false;
+  let initialRandomFavDone = false;
+  let carouselTimer = 0;
+  let windowHiddenToTray = false;
+  let pendingDroppedAudioFallback = null;
 
   let particleEngine = null;
   let spineStage = null;
+
+  const BUILTIN_SYNTH_TRACKS = [
+    {
+      id: "synth_terra",
+      label: "✦ 泰拉星穹环境音 (内置离线合成)"
+    },
+    {
+      id: "synth_rhodes",
+      label: "✦ 罗德岛静谧夜航 (内置离线合成)"
+    }
+  ];
+
+  const bgmState = {
+    tracksLoaded: false,
+    customTracks: [],
+    akTracks: [],
+    extractingBgmId: "",
+    failedAkBgmIds: new Set(),
+    mutedByGame: false,
+    playing: false,
+    activeMode: "", // "" | "synth" | "audio"
+    activeTrackId: "",
+    audio: typeof Audio !== "undefined" ? new Audio() : null,
+    fadeTimer: 0,
+    audioCtx: null,
+    synthSession: null,
+    pendingUnlock: false,
+    deleteFallbackTimer: 0
+  };
 
   const DOUBLE_CLICK_DELAY_MS = 260;
 
@@ -153,7 +196,8 @@
     noClient: false,
     previewStage: false,
     panelParam: "",
-    pureParam: false
+    pureParam: false,
+    mockCandidates: false
   };
 
   // In-memory extracted official asset caches
@@ -356,8 +400,55 @@
       voice_lang: typeof s.voice_lang === "string" && s.voice_lang ? s.voice_lang : "cn",
       voice_volume: clampNum(s.voice_volume, 0, 1, 0.85),
       spine_anim_speed: clampNum(s.spine_anim_speed, 0.5, 1.5, 1.0),
-      sidebar_default_open: Boolean(s.sidebar_default_open)
+      sidebar_default_open: Boolean(s.sidebar_default_open),
+      favorite_operators: normalizeFavoriteList(s.favorite_operators),
+      random_fav_on_start: Boolean(s.random_fav_on_start),
+      carousel_interval_sec: clampNum(
+        Math.round(Number(s.carousel_interval_sec) || 0),
+        0,
+        86400,
+        0
+      ),
+      bgm_enabled: Boolean(s.bgm_enabled),
+      bgm_volume: normalizeUnitVolume(s.bgm_volume, 0.4),
+      bgm_track:
+        typeof s.bgm_track === "string" && s.bgm_track.trim()
+          ? s.bgm_track.trim()
+          : DEFAULT_SETTINGS.bgm_track,
+      mute_bgm_in_game:
+        s.mute_bgm_in_game === undefined ? true : Boolean(s.mute_bgm_in_game),
+      close_to_tray: s.close_to_tray === undefined ? true : Boolean(s.close_to_tray),
+      auto_companion_on_game:
+        s.auto_companion_on_game === undefined ? true : Boolean(s.auto_companion_on_game)
     };
+  }
+
+  function normalizeFavoriteList(raw) {
+    if (!Array.isArray(raw)) return [];
+    const seen = new Set();
+    const out = [];
+    raw.forEach((item) => {
+      if (typeof item === "string") {
+        const trimmed = item.trim();
+        if (trimmed && !seen.has(trimmed)) {
+          seen.add(trimmed);
+          out.push(trimmed);
+        }
+      }
+    });
+    return out;
+  }
+
+  function normalizeUnitVolume(raw, fallback) {
+    if (raw === undefined || raw === null || raw === "") return fallback;
+    const n = Number(raw);
+    if (!Number.isFinite(n)) return fallback;
+    if (n > 1) return Math.round(clampNum(n / 100, 0, 1, fallback) * 100) / 100;
+    return Math.round(clampNum(n, 0, 1, fallback) * 100) / 100;
+  }
+
+  function isAudioPath(pathOrUrl) {
+    return /\.(mp3|ogg|wav|flac|m4a)(\?|#|$)/i.test(String(pathOrUrl || ""));
   }
 
   function isVideoPath(pathOrUrl) {
@@ -707,6 +798,23 @@
       })
     ),
     custom_media: [],
+    custom_bgms: [],
+    ak_bgms: [
+      {
+        id: "ak:m_sys_void",
+        bgm_id: "m_sys_void",
+        name: "大厅 · 孤星星轨 (官方配乐)",
+        cached: false,
+        url: ""
+      },
+      {
+        id: "ak:m_sys_title",
+        bgm_id: "m_sys_title",
+        name: "序曲 · 罗德岛黎明 (官方配乐)",
+        cached: false,
+        url: ""
+      }
+    ],
     illust_gallery: [
       {
         filename: "sky_academy_hero.png",
@@ -1189,6 +1297,54 @@
       case "verify_client_symbols": {
         const rid = req.req_id || req.reqId || "";
         global.setTimeout(() => {
+          if (previewHints.mockCandidates) {
+            dispatchMockEvent({
+              type: "verify_symbols_result",
+              req_id: rid,
+              reqId: rid,
+              ok: true,
+              data: {
+                ok: false,
+                summary: {
+                  passed: 166,
+                  missed: 2,
+                  required_missed: 1,
+                  total: 168,
+                  hooks_passed: 61,
+                  hooks_total: 63
+                },
+                metadata: {
+                  version: 29,
+                  typedef_layout: "v29_264",
+                  type_count: 14820,
+                  method_count: 112430
+                },
+                patch_info: {},
+                groups: {
+                  "Battle & Trainer": {
+                    passed: 80,
+                    missed: 2,
+                    required_missed: 1,
+                    total: 82,
+                    items: [
+                      {
+                        ok: false,
+                        required: true,
+                        role: "hook",
+                        target: "Torappu.Battle.Character::ModifyHp(2)",
+                        detail: "参数数量变更或重命名",
+                        candidates: [
+                          "Torappu.Battle.Character::ModifyHp(3)",
+                          "Torappu.Battle.Character::ModifyHpInternal(2)"
+                        ]
+                      }
+                    ]
+                  }
+                }
+              }
+            });
+            return;
+          }
           dispatchMockEvent({
             type: "verify_symbols_result",
             req_id: rid,
@@ -1231,6 +1387,61 @@
             }
           });
         }, 420);
+        break;
+      }
+      case "list_bgm_tracks": {
+        dispatchMockEvent({
+          type: "bgm_tracks",
+          reqId: req.reqId,
+          ok: true,
+          custom: mockStore.custom_bgms.slice(),
+          official: mockStore.ak_client_assets_ready ? mockStore.ak_bgms.slice() : []
+        });
+        break;
+      }
+      case "pick_bgm_file": {
+        showToast("预览模式支持直接将本地 MP3 / OGG / WAV / FLAC / M4A 拖入窗口播放", "info");
+        break;
+      }
+      case "delete_custom_bgm":
+      case "delete_bgm_file":
+      case "delete_bgm_track": {
+        const fname =
+          req.filename || String(req.track || "").replace(/^custom:/, "");
+        mockStore.custom_bgms = mockStore.custom_bgms.filter(
+          (item) => item.filename !== fname
+        );
+        dispatchMockEvent({
+          type: "bgm_deleted",
+          reqId: req.reqId,
+          ok: true,
+          filename: fname
+        });
+        break;
+      }
+      case "extract_ak_bgm": {
+        const bgmId = req.bgm_id || req.id || "";
+        global.setTimeout(() => {
+          dispatchMockEvent({
+            type: "ak_bgm_extracted",
+            reqId: req.reqId,
+            ok: false,
+            bgm_id: bgmId,
+            error: "独立浏览器预览未挂载本地客户端解包服务，请使用内置离线合成音或拖入本地音频"
+          });
+        }, 320);
+        break;
+      }
+      case "win_close": {
+        if (req.force_quit || !appState.settings.close_to_tray) {
+          showToast("已请求直接退出启动器（预览模拟）", "info");
+        } else {
+          showToast("已隐藏到系统托盘（预览模拟，按住 Shift 点击 × 可直接退出）", "info");
+        }
+        break;
+      }
+      case "quit_app": {
+        showToast("已请求完全退出启动器程序（预览模拟）", "info");
         break;
       }
       case "window_minimize":
@@ -1323,6 +1534,9 @@
           settingsHydrated = true;
           renderVisualStage();
           renderControlsFromSettings();
+          renderFavoriteUi();
+          syncCarouselTimer();
+          syncBgmPlayback();
         }
         break;
       }
@@ -1373,6 +1587,46 @@
       }
       case "media_deleted": {
         handleMediaDeleted(msg);
+        break;
+      }
+      case "bgm_tracks":
+      case "bgm_tracks_list":
+      case "list_bgm_tracks_result": {
+        handleBgmTracksList(msg);
+        break;
+      }
+      case "bgm_imported": {
+        handleBgmImported(msg);
+        break;
+      }
+      case "bgm_deleted":
+      case "custom_bgm_deleted": {
+        handleBgmDeleted(msg);
+        break;
+      }
+      case "ak_bgm_extracted":
+      case "ak_bgm_ready": {
+        handleAkBgmExtracted(msg);
+        break;
+      }
+      case "game_running_changed": {
+        const nextRunning = Boolean(msg.running);
+        const changed = appState.game_running !== nextRunning;
+        appState.game_running = nextRunning;
+        if (changed) {
+          renderEnvAndStatus();
+          renderTaskProgress();
+        }
+        syncBgmPlayback();
+        break;
+      }
+      case "window_visibility_changed":
+      case "tray_visibility_changed": {
+        if (typeof msg.visible === "boolean") {
+          windowHiddenToTray = !msg.visible;
+        } else if (typeof msg.hidden === "boolean") {
+          windowHiddenToTray = msg.hidden;
+        }
         break;
       }
       case "slots_list": {
@@ -1521,6 +1775,7 @@
     if (typeof s.server_running === "boolean") appState.server_running = s.server_running;
     if (typeof s.admin_running === "boolean") appState.admin_running = s.admin_running;
     if (typeof s.bridge_running === "boolean") appState.bridge_running = s.bridge_running;
+    const prevGameRunning = appState.game_running;
     if (typeof s.game_running === "boolean") appState.game_running = s.game_running;
     if (typeof s.ak_cache_bytes === "number") appState.ak_cache_bytes = s.ak_cache_bytes;
     if (typeof s.ak_client_assets_ready === "boolean") {
@@ -1581,6 +1836,8 @@
 
     if (settingsApplied) {
       renderAll();
+      syncCarouselTimer();
+      syncBgmPlayback();
     } else {
       renderEnvAndStatus();
       renderCompanionButtons();
@@ -1591,6 +1848,20 @@
       renderCatalogOnboardingState();
       renderCacheSizeBadge();
       renderSentinelCard();
+      renderFavoriteUi();
+      renderBgmControls();
+      if (prevGameRunning !== appState.game_running) {
+        syncBgmPlayback();
+      }
+    }
+
+    if (
+      Array.isArray(s.bgm_tracks) ||
+      Array.isArray(s.custom_bgms) ||
+      Array.isArray(s.ak_bgms) ||
+      Array.isArray(s.official_bgms)
+    ) {
+      handleBgmTracksList(s);
     }
 
     // Honor settings.sidebar_default_open (default false) once on initial state hydration
@@ -1617,6 +1888,8 @@
       !appState.catalog.loading
     ) {
       requestOfficialCatalog();
+    } else {
+      maybeExecuteInitialRandomFav();
     }
   }
 
@@ -1647,6 +1920,7 @@
       }
       renderCatalogOnboardingState();
       renderVisualStage();
+      maybeExecuteInitialRandomFav();
       return;
     }
 
@@ -1697,6 +1971,13 @@
     renderSceneCatalog();
     renderVisualStage();
     renderNameplate();
+    renderFavoriteUi();
+
+    maybeExecuteInitialRandomFav();
+
+    if (appState.catalog.available) {
+      sendIpc({ type: "list_bgm_tracks", cmd: "list_bgm_tracks" });
+    }
 
     if (appState.catalog.available || appState.catalog.bundled_ready) {
       ensureOfficialVisualsLoaded();
@@ -2092,6 +2373,11 @@
     failedSpineCharartAttempted.clear();
     voiceFetchAttempted.clear();
     voiceFetchInFlight.clear();
+    bgmState.failedAkBgmIds.clear();
+    bgmState.akTracks.forEach((t) => {
+      t.cached = false;
+      t.url = "";
+    });
     assetMissingDepDetected = false;
     assetMissingDepToastShown = false;
     spineLoadGen += 1;
@@ -2100,10 +2386,15 @@
     if (spineStage) spineStage.unload();
     appState.ak_cache_bytes = Number(msg.remaining_bytes) || 0;
     renderCacheSizeBadge();
+    renderBgmTrackOptions();
+    renderBgmControls();
     showToast(`已清理本地素材缓存，释放 ${formatBytes(msg.freed_bytes || 0)}`, "ok");
     appendLog("cache", `已清理本地官方资源缓存 (${formatBytes(msg.freed_bytes || 0)})`, "ok");
     if (isOfficialTerraActive()) {
       ensureOfficialVisualsLoaded();
+    }
+    if (appState.settings.bgm_enabled && String(appState.settings.bgm_track || "").startsWith("ak:")) {
+      syncBgmPlayback();
     }
   }
 
@@ -2236,6 +2527,8 @@
       text = "正在解包高清干员立绘...";
     } else if (appState.loadingHomebgId) {
       text = "正在解包官方泰拉场景...";
+    } else if (bgmState.extractingBgmId) {
+      text = "正在解包官方客户端配乐...";
     }
     dom.stageLoadingText.textContent = text;
     dom.stageLoadingPill.classList.toggle("is-hidden", !text);
@@ -2716,6 +3009,28 @@
    * Custom Media Import / Delete / Drop
    * ========================================================================== */
   function handleMediaImported(msg) {
+    const isBgmTarget =
+      msg.target === "bgm" ||
+      msg.kind === "bgm" ||
+      msg.kind === "audio" ||
+      isAudioPath(msg.url || msg.filename || "");
+    if (isBgmTarget) {
+      if ((msg.ok === false || !msg.url) && pendingDroppedAudioFallback) {
+        const fb = pendingDroppedAudioFallback;
+        pendingDroppedAudioFallback = null;
+        const payload = {
+          type: "import_dropped_bgm",
+          cmd: "import_dropped_bgm",
+          path: fb.path
+        };
+        if (fb.dropToken) payload.drop_token = fb.dropToken;
+        sendIpc(payload);
+        return;
+      }
+      pendingDroppedAudioFallback = null;
+      handleBgmImported(msg);
+      return;
+    }
     if (msg.ok === false || !msg.url) {
       if (!msg.cancelled) {
         const errText = msg.message || msg.error || "导入自定义素材失败";
@@ -2794,8 +3109,20 @@
   function handleNativeFileDropped(filePath, dropToken) {
     if (!filePath) return;
     const name = baseName(filePath);
+    if (isAudioPath(name)) {
+      pendingDroppedAudioFallback = { path: filePath, dropToken: dropToken || "" };
+      const payload = {
+        type: "import_dropped_file",
+        cmd: "import_dropped_file",
+        path: filePath,
+        target: "bgm"
+      };
+      if (dropToken) payload.drop_token = dropToken;
+      sendIpc(payload);
+      return;
+    }
     if (!/\.(png|jpg|jpeg|webp|gif|mp4|webm)$/i.test(name)) {
-      showToast("仅支持 PNG / JPG / WebP / GIF / MP4 / WebM 素材文件", "warn");
+      showToast("仅支持 PNG/JPG/WebP/GIF/MP4/WebM 视觉素材或 MP3/OGG/WAV/FLAC/M4A 音乐", "warn");
       return;
     }
     if (/\.(mp4|webm|gif|jpg|jpeg)$/i.test(name)) {
@@ -2808,6 +3135,1233 @@
     pendingDropToken = dropToken || "";
     dom.dropChoiceName.textContent = `已拖入 ${name}`;
     dom.dropChoiceBar.classList.remove("is-hidden");
+  }
+
+  /* ==========================================================================
+   * Operator Favorites & Wallpaper Carousel Engine
+   * ========================================================================== */
+  function getCurrentFavoriteKeys() {
+    const s = appState.settings;
+    const terraActive = isOfficialTerraActive();
+    if (terraActive && s.visual_mode === "ak_spine" && s.ak_dynchar_id) {
+      const cid = getActiveOperatorCharId();
+      const aliases = [s.ak_dynchar_id];
+      if (cid && cid !== s.ak_dynchar_id) aliases.push(cid);
+      return { primaryKey: s.ak_dynchar_id, aliasKeys: aliases };
+    }
+    if (terraActive && s.visual_mode === "ak_static" && s.ak_charart_id) {
+      return { primaryKey: s.ak_charart_id, aliasKeys: [s.ak_charart_id] };
+    }
+    if (s.visual_mode === "custom" && s.custom_hero_url) {
+      const customKey = `custom:${baseName(s.custom_hero_url)}`;
+      return { primaryKey: customKey, aliasKeys: [customKey] };
+    }
+    const themeKey = `theme:${s.theme}`;
+    return { primaryKey: themeKey, aliasKeys: [themeKey, s.theme] };
+  }
+
+  function isCurrentHeroFavorited() {
+    const favs = appState.settings.favorite_operators || [];
+    if (favs.length === 0) return false;
+    const { aliasKeys } = getCurrentFavoriteKeys();
+    return aliasKeys.some((k) => favs.includes(k));
+  }
+
+  function isCatalogItemFavorited(item, isSpineTab) {
+    if (!item || !item.id) return false;
+    const favs = appState.settings.favorite_operators || [];
+    if (favs.length === 0) return false;
+    if (favs.includes(item.id)) return true;
+    if (isSpineTab && item.char_id && favs.includes(item.char_id)) return true;
+    return false;
+  }
+
+  function toggleCurrentHeroFavorite() {
+    const { primaryKey, aliasKeys } = getCurrentFavoriteKeys();
+    if (!primaryKey) return;
+    const favs = normalizeFavoriteList(appState.settings.favorite_operators);
+    const wasFav = aliasKeys.some((k) => favs.includes(k));
+    if (wasFav) {
+      appState.settings.favorite_operators = favs.filter((id) => !aliasKeys.includes(id));
+      showToast("已从看板收藏夹移除", "info");
+    } else {
+      favs.push(primaryKey);
+      appState.settings.favorite_operators = normalizeFavoriteList(favs);
+      showToast("★ 已加入看板收藏夹", "ok");
+    }
+    persistSettings(true);
+    renderFavoriteUi();
+    renderOperatorCatalog();
+  }
+
+  function toggleCatalogItemFavorite(item, isSpineTab) {
+    if (!item || !item.id) return;
+    const favs = normalizeFavoriteList(appState.settings.favorite_operators);
+    const hasExact = favs.includes(item.id);
+    const hasCharAlias = Boolean(isSpineTab && item.char_id && favs.includes(item.char_id));
+    if (hasExact || hasCharAlias) {
+      appState.settings.favorite_operators = favs.filter((id) => {
+        if (id === item.id) return false;
+        if (!hasExact && hasCharAlias && id === item.char_id) return false;
+        return true;
+      });
+      showToast(`已取消收藏：${item.name || item.id}`, "info");
+    } else {
+      favs.push(item.id);
+      appState.settings.favorite_operators = normalizeFavoriteList(favs);
+      showToast(`★ 已收藏看板：${item.name || item.id}`, "ok");
+    }
+    persistSettings(true);
+    renderFavoriteUi();
+    renderOperatorCatalog();
+  }
+
+  function countFavoritedForSubtab(isSpineTab) {
+    const sourceList = isSpineTab ? appState.catalog.dynchars : appState.catalog.chararts;
+    if (!Array.isArray(sourceList) || sourceList.length === 0) {
+      return (appState.settings.favorite_operators || []).length;
+    }
+    let count = 0;
+    sourceList.forEach((item) => {
+      if (isCatalogItemFavorited(item, isSpineTab)) count += 1;
+    });
+    return count;
+  }
+
+  function renderFavoriteUi() {
+    const curFav = isCurrentHeroFavorited();
+    if (dom.btnFavCurrent) {
+      dom.btnFavCurrent.classList.toggle("is-favorited", curFav);
+      dom.btnFavCurrent.setAttribute("aria-pressed", String(curFav));
+      dom.btnFavCurrent.title = curFav ? "已收藏当前看板（点击取消收藏）" : "收藏当前看板";
+    }
+    if (dom.btnOpFilterAll && dom.btnOpFilterFav) {
+      const favCount = countFavoritedForSubtab(activeOpSubtab === "spine");
+      dom.btnOpFilterAll.classList.toggle("is-active", !opFavFilterOnly);
+      dom.btnOpFilterAll.setAttribute("aria-pressed", String(!opFavFilterOnly));
+      dom.btnOpFilterFav.classList.toggle("is-active", opFavFilterOnly);
+      dom.btnOpFilterFav.setAttribute("aria-pressed", String(opFavFilterOnly));
+      dom.btnOpFilterFav.textContent = `★ 收藏 (${favCount})`;
+    }
+  }
+
+  function getActiveHeroPoolKey() {
+    const s = appState.settings;
+    const terraActive = isOfficialTerraActive();
+    if (terraActive && s.visual_mode === "ak_spine") return `ak_spine:${s.ak_dynchar_id}`;
+    if (terraActive && s.visual_mode === "ak_static") return `ak_static:${s.ak_charart_id}`;
+    if (s.visual_mode === "custom" && s.custom_hero_url) {
+      return `custom:${baseName(s.custom_hero_url)}`;
+    }
+    return `builtin:${s.theme}`;
+  }
+
+  function resolveFavoriteCandidatesPool() {
+    const favs = appState.settings.favorite_operators || [];
+    const seen = new Set();
+    const pool = [];
+    const pushUnique = (entry) => {
+      const key = `${entry.kind}:${entry.id}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      pool.push(entry);
+    };
+
+    favs.forEach((favId) => {
+      const dynExact = appState.catalog.dynchars.find((d) => d.id === favId);
+      if (dynExact) {
+        pushUnique({
+          kind: "ak_spine",
+          id: dynExact.id,
+          label: dynExact.name || dynExact.id
+        });
+        return;
+      }
+      const artExact = appState.catalog.chararts.find((c) => c.id === favId);
+      if (artExact) {
+        const dynByChar = appState.catalog.dynchars.find((d) => d.char_id === favId);
+        if (dynByChar && appState.settings.visual_mode !== "ak_static") {
+          pushUnique({
+            kind: "ak_spine",
+            id: dynByChar.id,
+            label: dynByChar.name || dynByChar.id
+          });
+        } else {
+          pushUnique({
+            kind: "ak_static",
+            id: artExact.id,
+            label: artExact.name || artExact.id
+          });
+        }
+        return;
+      }
+      const dynAlias = appState.catalog.dynchars.find((d) => d.char_id === favId);
+      if (dynAlias) {
+        pushUnique({
+          kind: "ak_spine",
+          id: dynAlias.id,
+          label: dynAlias.name || dynAlias.id
+        });
+        return;
+      }
+      if (favId.startsWith("theme:")) {
+        const tid = favId.slice(6);
+        if (THEMES && THEMES.map[tid]) {
+          pushUnique({ kind: "builtin", id: tid, label: THEMES.get(tid).name });
+        }
+        return;
+      }
+      if (THEMES && THEMES.map[favId]) {
+        pushUnique({ kind: "builtin", id: favId, label: THEMES.get(favId).name });
+        return;
+      }
+      if (favId.startsWith("custom:")) {
+        const fname = favId.slice(7);
+        const media =
+          appState.custom_media.find((m) => m.filename === fname && m.kind !== "video") ||
+          appState.illust_gallery.find((m) => m.filename === fname);
+        if (media && media.url) {
+          pushUnique({
+            kind: "custom",
+            id: fname,
+            url: media.url,
+            label: media.char_hint || fname
+          });
+        }
+      }
+    });
+
+    return pool;
+  }
+
+  function switchToRandomOperator(opts) {
+    const options = opts || {};
+    const favPool = resolveFavoriteCandidatesPool();
+    const usingFavs = favPool.length > 0;
+    let pool = favPool;
+
+    if (!usingFavs) {
+      if (
+        appState.settings.visual_mode === "ak_static" &&
+        appState.catalog.chararts.length > 0
+      ) {
+        pool = appState.catalog.chararts.map((c) => ({
+          kind: "ak_static",
+          id: c.id,
+          label: c.name || c.id
+        }));
+      } else if (appState.catalog.dynchars.length > 0) {
+        pool = appState.catalog.dynchars.map((d) => ({
+          kind: "ak_spine",
+          id: d.id,
+          label: d.name || d.id
+        }));
+      } else if (appState.catalog.chararts.length > 0) {
+        pool = appState.catalog.chararts.map((c) => ({
+          kind: "ak_static",
+          id: c.id,
+          label: c.name || c.id
+        }));
+      } else if (THEMES && Array.isArray(THEMES.list)) {
+        pool = THEMES.list.map((t) => ({
+          kind: "builtin",
+          id: t.id,
+          label: t.name
+        }));
+      }
+    }
+
+    if (!pool || pool.length === 0) return false;
+
+    const activeKey = getActiveHeroPoolKey();
+    const candidates = pool.filter((entry) => `${entry.kind}:${entry.id}` !== activeKey);
+
+    if (candidates.length === 0) {
+      if (!options.silent && !options.fromCarousel && !options.fromStartup) {
+        showToast("收藏夹当前仅 1 位看板且已在舞台展示，可点击 ★ 添加更多看板", "info");
+      }
+      return false;
+    }
+
+    const chosen = candidates[Math.floor(Math.random() * candidates.length)];
+    if (!chosen) return false;
+
+    if (chosen.kind === "ak_spine") {
+      selectOfficialDynchar(chosen.id);
+    } else if (chosen.kind === "ak_static") {
+      selectOfficialCharart(chosen.id);
+    } else if (chosen.kind === "custom" && chosen.url) {
+      const safeUrl = sanitizeLocalMediaUrl(chosen.url);
+      if (safeUrl) {
+        appState.settings.custom_hero_url = safeUrl;
+        appState.settings.visual_mode = "custom";
+        appState.settings.hide_hero = false;
+        persistSettings(true);
+        renderVisualStage();
+        renderControlsFromSettings();
+      }
+    } else if (chosen.kind === "builtin") {
+      selectTheme(chosen.id, Boolean(options.silent));
+    }
+
+    if (!options.silent) {
+      showToast(
+        `🎲 已随机切换${usingFavs ? "收藏" : ""}看板：${chosen.label}`,
+        "ok"
+      );
+    }
+    return true;
+  }
+
+  function maybeExecuteInitialRandomFav() {
+    if (initialRandomFavDone || !settingsHydrated) return;
+    const expectsCatalog = Boolean(
+      appState.ak_client_assets_ready ||
+        appState.ak_bundled_assets_ready ||
+        previewHints.spineBase ||
+        previewHints.homebgUrl
+    );
+    if (expectsCatalog && !appState.catalog.loaded) return;
+
+    initialRandomFavDone = true;
+    if (appState.settings.random_fav_on_start) {
+      switchToRandomOperator({ silent: true, fromStartup: true });
+    }
+  }
+
+  function syncCarouselTimer() {
+    if (carouselTimer) {
+      global.clearInterval(carouselTimer);
+      carouselTimer = 0;
+    }
+    const sec = Number(appState.settings.carousel_interval_sec) || 0;
+    if (sec <= 0) return;
+
+    const intervalMs = Math.max(15, sec) * 1000;
+    carouselTimer = global.setInterval(() => {
+      if (
+        appState.game_running ||
+        document.hidden ||
+        windowHiddenToTray ||
+        isHeroDragging ||
+        appState.loadingDyncharId ||
+        appState.loadingCharartId
+      ) {
+        return;
+      }
+      switchToRandomOperator({ silent: true, fromCarousel: true });
+    }, intervalMs);
+  }
+
+  /* ==========================================================================
+   * Ambient BGM Radio Player (Offline Web Audio Synth + Local Custom + Official AK)
+   * ========================================================================== */
+  const SYNTH_PRESETS = {
+    synth_terra: {
+      // Airy Fmaj9 celestial starlight chord pad
+      voices: [
+        { freq: 174.61, type: "sine", detune: -4, gain: 0.30 },
+        { freq: 261.63, type: "triangle", detune: 3, gain: 0.20 },
+        { freq: 329.63, type: "sine", detune: -2, gain: 0.17 },
+        { freq: 392.0, type: "sine", detune: 4, gain: 0.15 },
+        { freq: 523.25, type: "triangle", detune: -3, gain: 0.09, shimmer: true }
+      ],
+      cutoffHz: 640,
+      filterQ: 0.65,
+      lfoHz: 0.085,
+      lfoDepthHz: 210,
+      shimmerHz: 0.052,
+      shimmerDepth: 0.045
+    },
+    synth_rhodes: {
+      // Warm nocturnal Dm9 / Am7 Rhodes Island bridge deck pad
+      voices: [
+        { freq: 110.0, type: "sine", detune: -3, gain: 0.28 },
+        { freq: 146.83, type: "sine", detune: 2, gain: 0.26 },
+        { freq: 220.0, type: "triangle", detune: -4, gain: 0.17 },
+        { freq: 261.63, type: "sine", detune: 3, gain: 0.15, shimmer: true },
+        { freq: 329.63, type: "sine", detune: -2, gain: 0.11 }
+      ],
+      cutoffHz: 430,
+      filterQ: 0.78,
+      lfoHz: 0.055,
+      lfoDepthHz: 135,
+      shimmerHz: 0.041,
+      shimmerDepth: 0.038
+    }
+  };
+
+  function setupBgmAudio() {
+    if (bgmState.audio) {
+      const a = bgmState.audio;
+      a.loop = true;
+      a.preload = "auto";
+      a.addEventListener("play", () => {
+        bgmState.playing = true;
+        renderBgmControls();
+      });
+      a.addEventListener("pause", () => {
+        if (bgmState.activeMode === "audio") {
+          bgmState.playing = false;
+          renderBgmControls();
+        }
+      });
+      a.addEventListener("error", () => {
+        if (bgmState.activeMode === "audio") {
+          bgmState.playing = false;
+          renderBgmControls();
+        }
+      });
+    }
+
+    // Smoothly unlock suspended Web Audio / HTML5 Audio on first user interaction if bgm_enabled was persisted
+    const unlockOnGesture = () => {
+      if (!bgmState.pendingUnlock) return;
+      bgmState.pendingUnlock = false;
+      if (appState.settings.bgm_enabled && !shouldMuteBgmForGame()) {
+        syncBgmPlayback();
+      }
+    };
+    document.addEventListener("pointerdown", unlockOnGesture, { passive: true });
+    document.addEventListener("keydown", unlockOnGesture, { passive: true });
+  }
+
+  function clearBgmFadeTimer() {
+    if (bgmState.fadeTimer) {
+      global.clearInterval(bgmState.fadeTimer);
+      bgmState.fadeTimer = 0;
+    }
+  }
+
+  function fadeBgmAudioTo(targetVolume, durationMs, onComplete) {
+    clearBgmFadeTimer();
+    const a = bgmState.audio;
+    if (!a) {
+      if (onComplete) onComplete();
+      return;
+    }
+    const clampedTarget = clampNum(targetVolume, 0, 1, 0);
+    if (!durationMs || durationMs <= 20) {
+      a.volume = clampedTarget;
+      if (onComplete) onComplete();
+      return;
+    }
+    const startVol = clampNum(a.volume, 0, 1, 0);
+    const steps = Math.max(4, Math.round(durationMs / 30));
+    let step = 0;
+    bgmState.fadeTimer = global.setInterval(() => {
+      step += 1;
+      const ratio = Math.min(1, step / steps);
+      a.volume = clampNum(startVol + (clampedTarget - startVol) * ratio, 0, 1, clampedTarget);
+      if (step >= steps) {
+        clearBgmFadeTimer();
+        if (onComplete) onComplete();
+      }
+    }, 30);
+  }
+
+  function ensureBgmAudioContext() {
+    if (bgmState.audioCtx) return bgmState.audioCtx;
+    const Ctor = global.AudioContext || global.webkitAudioContext;
+    if (!Ctor) return null;
+    try {
+      bgmState.audioCtx = new Ctor();
+      return bgmState.audioCtx;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function retireSynthSession(session, immediate) {
+    if (!session) return;
+    const ctx = session.ctx;
+    const stopNodes = () => {
+      session.oscillators.forEach((osc) => {
+        try {
+          osc.stop();
+          osc.disconnect();
+        } catch (_) {
+          // ignore
+        }
+      });
+      try {
+        session.masterGain.disconnect();
+      } catch (_) {
+        // ignore
+      }
+      if (bgmState.audioCtx && !bgmState.synthSession && bgmState.audioCtx.state === "running") {
+        bgmState.audioCtx.suspend().catch(() => {});
+      }
+    };
+
+    if (immediate || !ctx || ctx.state !== "running") {
+      stopNodes();
+      return;
+    }
+    try {
+      const now = ctx.currentTime;
+      session.masterGain.gain.cancelScheduledValues(now);
+      session.masterGain.gain.setValueAtTime(
+        Math.max(0.0001, session.masterGain.gain.value),
+        now
+      );
+      session.masterGain.gain.linearRampToValueAtTime(0.0001, now + 0.22);
+    } catch (_) {
+      // ignore
+    }
+    global.setTimeout(stopNodes, 260);
+  }
+
+  function startSynthSession(presetId, unitVolume) {
+    const ctx = ensureBgmAudioContext();
+    if (!ctx) return false;
+
+    const preset = SYNTH_PRESETS[presetId] || SYNTH_PRESETS.synth_terra;
+    const targetGain = Math.max(0.0001, clampNum(unitVolume, 0, 1, 0.4) * 0.24);
+
+    if (bgmState.synthSession && bgmState.synthSession.presetId === presetId) {
+      if (ctx.state === "suspended") {
+        ctx.resume().catch(() => {
+          bgmState.pendingUnlock = true;
+        });
+      }
+      try {
+        const now = ctx.currentTime;
+        bgmState.synthSession.masterGain.gain.cancelScheduledValues(now);
+        bgmState.synthSession.masterGain.gain.setTargetAtTime(targetGain, now, 0.16);
+      } catch (_) {
+        // ignore
+      }
+      bgmState.activeMode = "synth";
+      bgmState.activeTrackId = presetId;
+      bgmState.playing = ctx.state === "running";
+      if (ctx.state !== "running") {
+        ctx
+          .resume()
+          .then(() => {
+            if (bgmState.synthSession && bgmState.activeMode === "synth") {
+              bgmState.playing = true;
+              renderBgmControls();
+            }
+          })
+          .catch(() => {
+            bgmState.pendingUnlock = true;
+            bgmState.playing = false;
+            renderBgmControls();
+          });
+      }
+      renderBgmControls();
+      return true;
+    }
+
+    const prev = bgmState.synthSession;
+    bgmState.synthSession = null;
+    if (prev) retireSynthSession(prev, false);
+
+    const now = ctx.currentTime;
+    const masterGain = ctx.createGain();
+    masterGain.gain.setValueAtTime(0.0001, now);
+    masterGain.connect(ctx.destination);
+
+    const filter = ctx.createBiquadFilter();
+    filter.type = "lowpass";
+    filter.frequency.setValueAtTime(preset.cutoffHz, now);
+    filter.Q.setValueAtTime(preset.filterQ, now);
+    filter.connect(masterGain);
+
+    const oscillators = [];
+
+    // Gentle low-pass cutoff LFO
+    const filterLfo = ctx.createOscillator();
+    filterLfo.type = "sine";
+    filterLfo.frequency.setValueAtTime(preset.lfoHz, now);
+    const filterLfoGain = ctx.createGain();
+    filterLfoGain.gain.setValueAtTime(preset.lfoDepthHz, now);
+    filterLfo.connect(filterLfoGain);
+    filterLfoGain.connect(filter.frequency);
+    filterLfo.start(now);
+    oscillators.push(filterLfo);
+
+    // Subtle shimmer amplitude LFO
+    const shimmerLfo = ctx.createOscillator();
+    shimmerLfo.type = "sine";
+    shimmerLfo.frequency.setValueAtTime(preset.shimmerHz, now);
+    const shimmerLfoGain = ctx.createGain();
+    shimmerLfoGain.gain.setValueAtTime(preset.shimmerDepth, now);
+    shimmerLfo.connect(shimmerLfoGain);
+    shimmerLfo.start(now);
+    oscillators.push(shimmerLfo);
+
+    preset.voices.forEach((v) => {
+      const osc = ctx.createOscillator();
+      osc.type = v.type;
+      osc.frequency.setValueAtTime(v.freq, now);
+      if (v.detune) osc.detune.setValueAtTime(v.detune, now);
+      const vGain = ctx.createGain();
+      vGain.gain.setValueAtTime(v.gain, now);
+      if (v.shimmer) {
+        shimmerLfoGain.connect(vGain.gain);
+      }
+      osc.connect(vGain);
+      vGain.connect(filter);
+      osc.start(now);
+      oscillators.push(osc);
+    });
+
+    masterGain.gain.setTargetAtTime(targetGain, now, 0.26);
+
+    const session = {
+      ctx,
+      presetId,
+      masterGain,
+      oscillators
+    };
+    bgmState.synthSession = session;
+    bgmState.activeMode = "synth";
+    bgmState.activeTrackId = presetId;
+
+    if (ctx.state === "running") {
+      bgmState.playing = true;
+      renderBgmControls();
+    } else {
+      ctx
+        .resume()
+        .then(() => {
+          if (bgmState.synthSession === session) {
+            bgmState.playing = true;
+            renderBgmControls();
+          }
+        })
+        .catch(() => {
+          bgmState.pendingUnlock = true;
+          bgmState.playing = false;
+          renderBgmControls();
+        });
+    }
+    return true;
+  }
+
+  function stopAudioElementSmooth(immediate) {
+    const a = bgmState.audio;
+    if (!a) return;
+    if (immediate || a.paused) {
+      clearBgmFadeTimer();
+      try {
+        a.pause();
+      } catch (_) {
+        // ignore
+      }
+      return;
+    }
+    fadeBgmAudioTo(0, 220, () => {
+      try {
+        a.pause();
+      } catch (_) {
+        // ignore
+      }
+    });
+  }
+
+  function stopAllBgmOutputs(immediate) {
+    if (bgmState.synthSession) {
+      const prev = bgmState.synthSession;
+      bgmState.synthSession = null;
+      retireSynthSession(prev, Boolean(immediate));
+    }
+    stopAudioElementSmooth(Boolean(immediate));
+    bgmState.playing = false;
+    bgmState.activeMode = "";
+  }
+
+  function shouldMuteBgmForGame() {
+    return Boolean(appState.game_running && appState.settings.mute_bgm_in_game);
+  }
+
+  function playBgmAudioUrl(rawUrl, trackId) {
+    const cleanUrl = sanitizeLocalMediaUrl(rawUrl);
+    if (!cleanUrl || !bgmState.audio) {
+      bgmState.playing = false;
+      renderBgmControls();
+      return;
+    }
+
+    if (bgmState.synthSession) {
+      const prev = bgmState.synthSession;
+      bgmState.synthSession = null;
+      retireSynthSession(prev, false);
+    }
+
+    const a = bgmState.audio;
+    const targetVol = clampNum(appState.settings.bgm_volume, 0, 1, 0.4);
+    bgmState.activeMode = "audio";
+    bgmState.activeTrackId = trackId;
+
+    const sameSrc = a.dataset && a.dataset.trackUrl === cleanUrl;
+    if (!sameSrc) {
+      clearBgmFadeTimer();
+      try {
+        a.pause();
+      } catch (_) {
+        // ignore
+      }
+      if (a.dataset) a.dataset.trackUrl = cleanUrl;
+      a.src = cleanUrl;
+      a.currentTime = 0;
+    }
+
+    if (a.paused) {
+      a.volume = Math.min(0.04, targetVol);
+      const p = a.play();
+      if (p && typeof p.then === "function") {
+        p.then(() => {
+          bgmState.playing = true;
+          fadeBgmAudioTo(targetVol, 240);
+          renderBgmControls();
+        }).catch(() => {
+          bgmState.pendingUnlock = true;
+          bgmState.playing = false;
+          renderBgmControls();
+        });
+      } else {
+        bgmState.playing = true;
+        fadeBgmAudioTo(targetVol, 240);
+        renderBgmControls();
+      }
+    } else {
+      bgmState.playing = true;
+      fadeBgmAudioTo(targetVol, 160);
+      renderBgmControls();
+    }
+  }
+
+  function syncBgmPlayback() {
+    const s = appState.settings;
+    const wantEnabled = Boolean(s.bgm_enabled);
+    const mutedForGame = wantEnabled && shouldMuteBgmForGame();
+    bgmState.mutedByGame = mutedForGame;
+
+    if (!wantEnabled || mutedForGame) {
+      stopAllBgmOutputs(false);
+      renderBgmControls();
+      return;
+    }
+
+    const track = s.bgm_track || "synth_terra";
+    if (track === "synth_terra" || track === "synth_rhodes") {
+      stopAudioElementSmooth(false);
+      startSynthSession(track, s.bgm_volume);
+      return;
+    }
+
+    if (track.startsWith("custom:")) {
+      const fname = track.slice(7);
+      const found = bgmState.customTracks.find(
+        (t) => t.id === track || t.filename === fname
+      );
+      const rawUrl =
+        (found && found.url) ||
+        (fname ? `/custom-bgm/${encodeURIComponent(fname)}` : "");
+      playBgmAudioUrl(rawUrl, track);
+      return;
+    }
+
+    if (track.startsWith("ak:")) {
+      const bgmId = track.slice(3);
+      if (!bgmId) return;
+      const found = bgmState.akTracks.find(
+        (t) => t.id === track || t.bgm_id === bgmId
+      );
+      if (found && found.cached && found.url) {
+        playBgmAudioUrl(found.url, track);
+      } else if (
+        bgmState.extractingBgmId !== bgmId &&
+        !bgmState.failedAkBgmIds.has(bgmId)
+      ) {
+        stopAllBgmOutputs(false);
+        requestExtractAkBgm(bgmId);
+      } else {
+        renderBgmControls();
+      }
+      return;
+    }
+
+    // Unknown track fallback -> built-in synth
+    appState.settings.bgm_track = "synth_terra";
+    stopAudioElementSmooth(false);
+    startSynthSession("synth_terra", s.bgm_volume);
+    renderBgmTrackOptions();
+  }
+
+  function applyLiveBgmVolume(unitVol) {
+    const v = clampNum(unitVol, 0, 1, 0.4);
+    if (bgmState.activeMode === "synth" && bgmState.synthSession) {
+      const ctx = bgmState.synthSession.ctx;
+      if (ctx && ctx.state === "running") {
+        const now = ctx.currentTime;
+        bgmState.synthSession.masterGain.gain.cancelScheduledValues(now);
+        bgmState.synthSession.masterGain.gain.setTargetAtTime(
+          Math.max(0.0001, v * 0.24),
+          now,
+          0.04
+        );
+      }
+    } else if (bgmState.activeMode === "audio" && bgmState.audio) {
+      clearBgmFadeTimer();
+      bgmState.audio.volume = v;
+    }
+  }
+
+  function normalizeBgmTracksPayload(msg) {
+    const root =
+      msg && msg.data && typeof msg.data === "object" && !Array.isArray(msg.data)
+        ? msg.data
+        : msg || {};
+
+    const customOut = [];
+    const akOut = [];
+    const seenCustom = new Set();
+    const seenAk = new Set();
+
+    const pushCustom = (item) => {
+      if (!item) return;
+      const rawObj = typeof item === "string" ? { filename: item } : item;
+      const fname = String(
+        rawObj.filename ||
+          String(rawObj.id || "").replace(/^custom:/, "") ||
+          baseName(rawObj.url || "")
+      ).trim();
+      if (!fname || seenCustom.has(fname)) return;
+      seenCustom.add(fname);
+      const rawUrl = rawObj.url || `/custom-bgm/${encodeURIComponent(fname)}`;
+      customOut.push({
+        id: `custom:${fname}`,
+        filename: fname,
+        label: String(rawObj.label || rawObj.name || rawObj.title || fname),
+        url: sanitizeLocalMediaUrl(rawUrl)
+      });
+    };
+
+    const pushAk = (item) => {
+      if (!item || typeof item !== "object") return;
+      const bgmId = String(
+        item.bgm_id || String(item.id || "").replace(/^ak:/, "")
+      ).trim();
+      if (!bgmId || seenAk.has(bgmId)) return;
+      seenAk.add(bgmId);
+      const cleanUrl = item.url ? sanitizeLocalMediaUrl(item.url) : "";
+      akOut.push({
+        id: `ak:${bgmId}`,
+        bgm_id: bgmId,
+        label: String(item.label || item.name || item.title || bgmId),
+        cached: Boolean(item.cached && cleanUrl),
+        url: cleanUrl
+      });
+    };
+
+    if (Array.isArray(root.tracks) || Array.isArray(root.bgm_tracks)) {
+      const flat = Array.isArray(root.tracks) ? root.tracks : root.bgm_tracks;
+      flat.forEach((item) => {
+        if (!item || typeof item !== "object") return;
+        const idStr = String(item.id || "");
+        const kindStr = String(item.kind || item.source || "").toLowerCase();
+        if (kindStr === "custom" || idStr.startsWith("custom:")) {
+          pushCustom(item);
+        } else if (
+          kindStr === "ak" ||
+          kindStr === "official" ||
+          idStr.startsWith("ak:") ||
+          item.bgm_id
+        ) {
+          pushAk(item);
+        }
+      });
+    }
+
+    const customArr =
+      root.custom || root.custom_tracks || root.custom_bgms || null;
+    if (Array.isArray(customArr)) {
+      customArr.forEach(pushCustom);
+    }
+
+    const akArr =
+      root.official ||
+      root.ak_tracks ||
+      root.ak_bgms ||
+      root.official_bgms ||
+      root.official_tracks ||
+      null;
+    if (Array.isArray(akArr)) {
+      akArr.forEach(pushAk);
+    }
+
+    return { customOut, akOut };
+  }
+
+  function handleBgmTracksList(msg) {
+    if (msg && msg.ok === false) return;
+    const { customOut, akOut } = normalizeBgmTracksPayload(msg);
+
+    // Preserve any local preview blob tracks created in standalone browser mode
+    const blobTracks = bgmState.customTracks.filter(
+      (t) => t.url && t.url.startsWith("blob:")
+    );
+    blobTracks.forEach((bt) => {
+      if (!customOut.some((c) => c.id === bt.id)) {
+        customOut.unshift(bt);
+      }
+    });
+
+    bgmState.tracksLoaded = true;
+    bgmState.customTracks = customOut;
+    bgmState.akTracks = akOut;
+
+    const cur = appState.settings.bgm_track || "synth_terra";
+    if (
+      cur.startsWith("custom:") &&
+      !bgmState.customTracks.some((t) => t.id === cur)
+    ) {
+      appState.settings.bgm_track = "synth_terra";
+      persistSettings(true);
+    }
+
+    renderBgmTrackOptions();
+    renderBgmControls();
+    if (appState.settings.bgm_enabled) {
+      syncBgmPlayback();
+    }
+  }
+
+  function handleBgmImported(msg) {
+    pendingDroppedAudioFallback = null;
+    if (msg.ok === false) {
+      if (!msg.cancelled) {
+        const errText = msg.message || msg.error || "导入音乐文件失败";
+        appendLog("bgm", errText, "error");
+        showToast(errText, "err");
+      }
+      return;
+    }
+
+    const trackObj =
+      msg.track && typeof msg.track === "object" ? msg.track : null;
+    const fname = String(
+      msg.filename ||
+        (trackObj && (trackObj.filename || String(trackObj.id || "").replace(/^custom:/, ""))) ||
+        String((typeof msg.track === "string" ? msg.track : "") || msg.id || "").replace(/^custom:/, "") ||
+        baseName(msg.url || (trackObj && trackObj.url) || "")
+    ).trim();
+    if (!fname) return;
+
+    const rawUrl = msg.url || `/custom-bgm/${encodeURIComponent(fname)}`;
+    const cleanUrl = sanitizeLocalMediaUrl(rawUrl);
+    if (!cleanUrl) {
+      showToast("已拒绝非本地来源的音乐地址", "err");
+      return;
+    }
+
+    const trackId = `custom:${fname}`;
+    const existingIdx = bgmState.customTracks.findIndex((t) => t.id === trackId);
+    const entry = {
+      id: trackId,
+      filename: fname,
+      label: String(msg.label || msg.name || fname),
+      url: cleanUrl
+    };
+    if (existingIdx >= 0) {
+      bgmState.customTracks[existingIdx] = entry;
+    } else {
+      bgmState.customTracks.unshift(entry);
+    }
+    if (!HAS_NATIVE_IPC) {
+      mockStore.custom_bgms = bgmState.customTracks.slice();
+    }
+
+    appState.settings.bgm_track = trackId;
+    appState.settings.bgm_enabled = true;
+    persistSettings(true);
+    renderBgmTrackOptions();
+    renderBgmControls();
+    syncBgmPlayback();
+    appendLog("bgm", `已导入自定义音乐: ${fname}`, "ok");
+    showToast(`已导入并切换音乐: ${fname}`, "ok");
+  }
+
+  function requestDeleteCustomBgm() {
+    const cur = String(appState.settings.bgm_track || "");
+    if (!cur.startsWith("custom:")) return;
+    const filename = cur.slice(7);
+    if (!filename) return;
+
+    const found = bgmState.customTracks.find((t) => t.id === cur);
+    if (found && found.url && found.url.startsWith("blob:")) {
+      handleBgmDeleted({ ok: true, filename });
+      return;
+    }
+
+    if (bgmState.deleteFallbackTimer) {
+      global.clearTimeout(bgmState.deleteFallbackTimer);
+      bgmState.deleteFallbackTimer = 0;
+    }
+
+    sendIpc({
+      type: "delete_custom_bgm",
+      cmd: "delete_custom_bgm",
+      filename,
+      track: cur
+    });
+
+    // Fallback alias if backend registered delete_bgm_file instead
+    bgmState.deleteFallbackTimer = global.setTimeout(() => {
+      bgmState.deleteFallbackTimer = 0;
+      if (bgmState.customTracks.some((t) => t.filename === filename)) {
+        sendIpc({
+          type: "delete_bgm_file",
+          cmd: "delete_bgm_file",
+          filename,
+          track: cur
+        });
+      }
+    }, 340);
+  }
+
+  function handleBgmDeleted(msg) {
+    if (bgmState.deleteFallbackTimer) {
+      global.clearTimeout(bgmState.deleteFallbackTimer);
+      bgmState.deleteFallbackTimer = 0;
+    }
+    if (msg.ok === false) {
+      const errText = msg.message || msg.error || "删除自定义音乐失败";
+      appendLog("bgm", errText, "error");
+      showToast(errText, "err");
+      return;
+    }
+    const filename = String(
+      msg.filename || String(msg.track || "").replace(/^custom:/, "")
+    ).trim();
+    const trackId = `custom:${filename}`;
+    bgmState.customTracks = bgmState.customTracks.filter(
+      (t) => t.id !== trackId && t.filename !== filename
+    );
+
+    if (appState.settings.bgm_track === trackId) {
+      appState.settings.bgm_track = "synth_terra";
+      persistSettings(true);
+      syncBgmPlayback();
+    }
+    renderBgmTrackOptions();
+    renderBgmControls();
+    showToast(`已删除自定义音乐: ${filename}`, "info");
+  }
+
+  function requestExtractAkBgm(bgmId) {
+    if (!bgmId) return;
+    bgmState.extractingBgmId = bgmId;
+    updateStageLoadingPill();
+    renderBgmTrackOptions();
+    renderBgmControls();
+    sendIpc({
+      type: "extract_ak_bgm",
+      cmd: "extract_ak_bgm",
+      bgm_id: bgmId,
+      id: bgmId
+    });
+  }
+
+  function handleAkBgmExtracted(msg) {
+    const bgmId = String(
+      msg.bgm_id || msg.id || String(msg.track || "").replace(/^ak:/, "")
+    ).trim();
+    if (bgmState.extractingBgmId === bgmId || !bgmId) {
+      bgmState.extractingBgmId = "";
+    }
+    updateStageLoadingPill();
+
+    if (msg.ok === false || !msg.url) {
+      if (bgmId) bgmState.failedAkBgmIds.add(bgmId);
+      const errText = msg.error || msg.message || "解包官方配乐失败";
+      appendLog("bgm", `官方配乐 ${bgmId} 解包失败: ${errText}`, "warn");
+      if (isMissingAssetExtractorDepError(errText)) {
+        assetMissingDepDetected = true;
+        assetMissingDepToastShown = true;
+        showToast(ASSET_MISSING_DEP_HINT, "err", 6800);
+      } else {
+        showToast(`官方配乐加载失败: ${errText}`, "warn");
+      }
+      renderBgmTrackOptions();
+      renderBgmControls();
+      return;
+    }
+
+    const cleanUrl = sanitizeLocalMediaUrl(msg.url);
+    if (!cleanUrl) {
+      appendLog("bgm", `官方配乐 ${bgmId} 返回非法本地地址`, "error");
+      renderBgmControls();
+      return;
+    }
+
+    bgmState.failedAkBgmIds.delete(bgmId);
+    const trackId = `ak:${bgmId}`;
+    const found = bgmState.akTracks.find(
+      (t) => t.id === trackId || t.bgm_id === bgmId
+    );
+    if (found) {
+      found.cached = true;
+      found.url = cleanUrl;
+    } else {
+      bgmState.akTracks.push({
+        id: trackId,
+        bgm_id: bgmId,
+        label: String(msg.name || msg.label || bgmId),
+        cached: true,
+        url: cleanUrl
+      });
+    }
+
+    if (!msg.cached) {
+      appendLog("bgm", `已解包官方客户端配乐: ${bgmId}`, "ok");
+      sendIpc({ type: "get_state" });
+    }
+
+    renderBgmTrackOptions();
+    renderBgmControls();
+    if (
+      appState.settings.bgm_enabled &&
+      appState.settings.bgm_track === trackId &&
+      !shouldMuteBgmForGame()
+    ) {
+      playBgmAudioUrl(cleanUrl, trackId);
+    }
+  }
+
+  function renderBgmTrackOptions() {
+    const sel = dom.selBgmTrack;
+    if (!sel) return;
+    const curTrack = appState.settings.bgm_track || "synth_terra";
+    sel.textContent = "";
+
+    // Group 1: Built-in Offline Synth
+    const grpSynth = document.createElement("optgroup");
+    grpSynth.label = "内置离线合成音";
+    BUILTIN_SYNTH_TRACKS.forEach((t) => {
+      const opt = document.createElement("option");
+      opt.value = t.id;
+      opt.textContent = t.label;
+      grpSynth.appendChild(opt);
+    });
+    sel.appendChild(grpSynth);
+
+    // Group 2: Local Custom Audio
+    const grpCustom = document.createElement("optgroup");
+    grpCustom.label = "本地自定义音乐";
+    const customList = bgmState.customTracks.slice();
+    if (
+      !bgmState.tracksLoaded &&
+      curTrack.startsWith("custom:") &&
+      !customList.some((t) => t.id === curTrack)
+    ) {
+      const fname = curTrack.slice(7);
+      customList.push({ id: curTrack, filename: fname, label: fname, url: "" });
+    }
+    if (customList.length === 0) {
+      const placeholder = document.createElement("option");
+      placeholder.value = "";
+      placeholder.disabled = true;
+      placeholder.textContent = "暂无自定义音乐（点击「+ 导入音乐」或拖入音频）";
+      grpCustom.appendChild(placeholder);
+    } else {
+      customList.forEach((t) => {
+        const opt = document.createElement("option");
+        opt.value = t.id;
+        opt.textContent = `♪ ${t.label}`;
+        grpCustom.appendChild(opt);
+      });
+    }
+    sel.appendChild(grpCustom);
+
+    // Group 3: Official Client BGM
+    const grpAk = document.createElement("optgroup");
+    grpAk.label = "本机客户端官方配乐";
+    const akList = bgmState.akTracks.slice();
+    if (
+      !bgmState.tracksLoaded &&
+      curTrack.startsWith("ak:") &&
+      !akList.some((t) => t.id === curTrack)
+    ) {
+      const bid = curTrack.slice(3);
+      akList.push({ id: curTrack, bgm_id: bid, label: bid, cached: false, url: "" });
+    }
+    if (akList.length === 0) {
+      const placeholder = document.createElement("option");
+      placeholder.value = "";
+      placeholder.disabled = true;
+      placeholder.textContent = appState.exe_exists
+        ? "暂无可用官方配乐条目"
+        : "选择 Arknights.exe 后解锁官方配乐";
+      grpAk.appendChild(placeholder);
+    } else {
+      akList.forEach((t) => {
+        const opt = document.createElement("option");
+        opt.value = t.id;
+        const prefix =
+          bgmState.extractingBgmId === t.bgm_id
+            ? "⟳ "
+            : t.cached
+              ? "✓ "
+              : "✦ ";
+        opt.textContent = `${prefix}${t.label}`;
+        grpAk.appendChild(opt);
+      });
+    }
+    sel.appendChild(grpAk);
+
+    const hasMatch = Array.from(sel.options).some(
+      (o) => !o.disabled && o.value === curTrack
+    );
+    sel.value = hasMatch ? curTrack : "synth_terra";
+  }
+
+  function renderBgmControls() {
+    if (!dom.bgmCard) return;
+    const s = appState.settings;
+    const isEnabled = Boolean(s.bgm_enabled);
+    const isMutedGame = isEnabled && shouldMuteBgmForGame();
+    const isExtracting = Boolean(bgmState.extractingBgmId);
+    const isCustom = String(s.bgm_track || "").startsWith("custom:");
+    const pct = Math.round(clampNum(s.bgm_volume, 0, 1, 0.4) * 100);
+
+    dom.btnBgmDelete.classList.toggle("is-hidden", !isCustom);
+    dom.rangeBgmVol.value = String(pct);
+    dom.valBgmVol.textContent = `${pct}%`;
+    dom.chkMuteBgmIngame.checked = Boolean(s.mute_bgm_in_game);
+
+    const showActive = isEnabled && !isMutedGame;
+    dom.btnBgmToggle.classList.toggle("is-playing", showActive);
+    dom.btnBgmToggle.setAttribute("aria-pressed", String(isEnabled));
+    dom.iconBgmPlay.classList.toggle("is-hidden", showActive);
+    dom.iconBgmPause.classList.toggle("is-hidden", !showActive);
+
+    if (dom.selBgmTrack && dom.selBgmTrack.value !== s.bgm_track) {
+      const canSelect = Array.from(dom.selBgmTrack.options).some(
+        (o) => !o.disabled && o.value === s.bgm_track
+      );
+      if (canSelect) dom.selBgmTrack.value = s.bgm_track;
+    }
+
+    if (isExtracting) {
+      dom.bgmStatusBadge.textContent = "解包中...";
+    } else if (isMutedGame) {
+      dom.bgmStatusBadge.textContent = "游戏中静音";
+    } else if (isEnabled) {
+      dom.bgmStatusBadge.textContent = bgmState.pendingUnlock ? "点击唤醒" : "播放中";
+    } else {
+      dom.bgmStatusBadge.textContent = "待机";
+    }
+
+    if (dom.btnTopbarBgm) {
+      dom.btnTopbarBgm.classList.toggle("is-playing", showActive);
+      dom.btnTopbarBgm.classList.toggle("is-muted-game", isMutedGame);
+      dom.btnTopbarBgm.setAttribute("aria-pressed", String(isEnabled));
+    }
   }
 
   /* ==========================================================================
@@ -2865,6 +4419,7 @@
 
   function renderAll() {
     renderVisualStage();
+    renderBgmTrackOptions();
     renderControlsFromSettings();
     renderEnvAndStatus();
     renderCompanionButtons();
@@ -2877,6 +4432,8 @@
     renderSceneCatalog();
     renderCacheSizeBadge();
     renderSentinelCard();
+    renderFavoriteUi();
+    renderBgmControls();
   }
 
   function renderVisualStage() {
@@ -3066,6 +4623,7 @@
     }
 
     updateVoiceUiState();
+    renderFavoriteUi();
   }
 
   function loadBackdropMedia(rawSrc, isVideo) {
@@ -3247,6 +4805,34 @@
     dom.chkParticles.checked = s.particles_enabled;
     dom.chkHideHero.checked = s.hide_hero;
 
+    // Studio favorites & carousel settings
+    if (dom.chkRandomFavStart) {
+      dom.chkRandomFavStart.checked = Boolean(s.random_fav_on_start);
+    }
+    if (dom.selCarouselInterval) {
+      const secVal = String(Number(s.carousel_interval_sec) || 0);
+      const hasOpt = Array.from(dom.selCarouselInterval.options).some(
+        (o) => o.value === secVal
+      );
+      if (!hasOpt && Number(secVal) > 0) {
+        const customOpt = document.createElement("option");
+        customOpt.value = secVal;
+        customOpt.textContent = `每 ${secVal} 秒`;
+        dom.selCarouselInterval.appendChild(customOpt);
+      }
+      dom.selCarouselInterval.value = secVal;
+    }
+
+    // Tray & Game Auto-Link switches (Settings modal + right Control Drawer)
+    if (dom.chkCloseToTray) dom.chkCloseToTray.checked = Boolean(s.close_to_tray);
+    if (dom.chkDockCloseTray) dom.chkDockCloseTray.checked = Boolean(s.close_to_tray);
+    if (dom.chkAutoCompanionGame) {
+      dom.chkAutoCompanionGame.checked = Boolean(s.auto_companion_on_game);
+    }
+    if (dom.chkDockAutoCompanion) {
+      dom.chkDockAutoCompanion.checked = Boolean(s.auto_companion_on_game);
+    }
+
     // Settings switches
     dom.chkSidebarDefaultOpen.checked = Boolean(s.sidebar_default_open);
     dom.chkDisableImgui.checked = s.disable_imgui;
@@ -3257,6 +4843,8 @@
     dom.chkKeepServer.checked = s.keep_server;
 
     updateVoiceUiState();
+    renderFavoriteUi();
+    renderBgmControls();
   }
 
   function renderCacheSizeBadge() {
@@ -3352,6 +4940,8 @@
     const isSpineTab = activeOpSubtab === "spine";
     const sourceList = isSpineTab ? appState.catalog.dynchars : appState.catalog.chararts;
 
+    renderFavoriteUi();
+
     if (appState.catalog.loading) {
       dom.opSearchMeta.textContent = "正在扫描本地客户端干员资源...";
       dom.btnOpLoadMore.classList.add("is-hidden");
@@ -3359,6 +4949,9 @@
     }
 
     const filtered = sourceList.filter((item) => {
+      if (opFavFilterOnly && !isCatalogItemFavorited(item, isSpineTab)) {
+        return false;
+      }
       if (!q) return true;
       const hay = `${item.name || ""} ${item.appellation || ""} ${item.skin_name || ""} ${item.label || ""} ${item.id || ""} ${item.char_id || ""}`.toLowerCase();
       return hay.includes(q);
@@ -3374,16 +4967,23 @@
       });
     }
 
-    dom.opSearchMeta.textContent = q
-      ? `匹配 ${filtered.length} / ${sourceList.length} 项`
-      : isSpineTab
-        ? `共 ${sourceList.length} 套官方动态 Spine 立绘 · 点击即刻预览`
-        : `共 ${sourceList.length} 位全干员静态高清立绘 · 支持形态切换`;
+    dom.opSearchMeta.textContent =
+      q || opFavFilterOnly
+        ? `${opFavFilterOnly ? "★ 收藏筛选 · " : ""}匹配 ${filtered.length} / ${sourceList.length} 项`
+        : isSpineTab
+          ? `共 ${sourceList.length} 套官方动态 Spine 立绘 · 点击即刻预览`
+          : `共 ${sourceList.length} 位全干员静态高清立绘 · 支持形态切换`;
 
     if (filtered.length === 0) {
       const empty = document.createElement("div");
       empty.className = "gallery-empty";
-      empty.textContent = q ? `未找到包含「${opSearchQuery}」的干员` : "暂无可用干员资源";
+      empty.textContent = opFavFilterOnly
+        ? q
+          ? `收藏夹中未找到包含「${opSearchQuery}」的干员`
+          : "当前分类暂无收藏看板，点击卡片右上角 ★ 或左下角 ★ 即可加入收藏"
+        : q
+          ? `未找到包含「${opSearchQuery}」的干员`
+          : "暂无可用干员资源";
       grid.appendChild(empty);
       dom.btnOpLoadMore.classList.add("is-hidden");
       return;
@@ -3400,9 +5000,11 @@
       const isLoading = isSpineTab
         ? appState.loadingDyncharId === item.id
         : appState.loadingCharartId === item.id;
+      const isFav = isCatalogItemFavorited(item, isSpineTab);
 
-      const card = document.createElement("button");
-      card.type = "button";
+      const card = document.createElement("div");
+      card.setAttribute("role", "button");
+      card.tabIndex = 0;
       card.className = `op-card${isCurrent ? " is-active" : ""}${isDefault ? " is-default-pin" : ""}`;
 
       const top = document.createElement("div");
@@ -3413,21 +5015,40 @@
       nameEl.textContent = item.name || item.id;
       top.appendChild(nameEl);
 
+      const topRight = document.createElement("div");
+      topRight.className = "op-card-top-right";
+
       if (isLoading) {
         const sp = document.createElement("span");
         sp.className = "card-inline-spinner";
-        top.appendChild(sp);
+        topRight.appendChild(sp);
       } else if (isCurrent) {
         const b = document.createElement("span");
         b.className = "op-card-badge is-current";
         b.textContent = "当前";
-        top.appendChild(b);
+        topRight.appendChild(b);
       } else if (isDefault) {
         const b = document.createElement("span");
         b.className = "op-card-badge is-default";
-        b.textContent = "★ 默认";
-        top.appendChild(b);
+        b.textContent = "默认";
+        topRight.appendChild(b);
       }
+
+      const favBtn = document.createElement("button");
+      favBtn.type = "button";
+      favBtn.className = `op-card-fav-btn${isFav ? " is-favorited" : ""}`;
+      favBtn.setAttribute("aria-pressed", String(isFav));
+      favBtn.title = isFav ? "取消收藏此看板" : "收藏此看板";
+      favBtn.textContent = "★";
+      favBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        toggleCatalogItemFavorite(item, isSpineTab);
+      });
+      favBtn.addEventListener("keydown", (e) => {
+        e.stopPropagation();
+      });
+      topRight.appendChild(favBtn);
+      top.appendChild(topRight);
 
       const skinEl = document.createElement("div");
       skinEl.className = "op-card-skin";
@@ -3440,11 +5061,18 @@
       idEl.textContent = item.id;
 
       card.append(top, skinEl, idEl);
-      card.addEventListener("click", () => {
+      const activateCard = () => {
         if (isSpineTab) {
           selectOfficialDynchar(item.id);
         } else {
           selectOfficialCharart(item.id);
+        }
+      };
+      card.addEventListener("click", activateCard);
+      card.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          activateCard();
         }
       });
 
@@ -4166,7 +5794,7 @@
   /* ==========================================================================
    * User Actions
    * ========================================================================== */
-  function selectTheme(themeId) {
+  function selectTheme(themeId, silentToast) {
     if (!THEMES.map[themeId]) return;
     stopVoicePlayback();
     appState.settings.visual_mode = "builtin";
@@ -4182,7 +5810,9 @@
     renderMediaGalleries();
     renderOperatorCatalog();
     renderSceneCatalog();
-    showToast(`已切换原创主题：${THEMES.get(themeId).name}`, "ok");
+    if (!silentToast) {
+      showToast(`已切换原创主题：${THEMES.get(themeId).name}`, "ok");
+    }
   }
 
   function triggerRestoreConfirm() {
@@ -4615,6 +6245,60 @@
     el.classList.add(cls);
   }
 
+  function formatSymbolCandidate(cand) {
+    if (typeof cand === "string") {
+      const text = cand.trim();
+      return text ? { text, title: text } : null;
+    }
+    if (!cand || typeof cand !== "object") return null;
+
+    let base = String(
+      cand.label ||
+        cand.signature ||
+        cand.full_name ||
+        cand.target ||
+        (cand.type_name && cand.method_name
+          ? `${cand.type_name}::${cand.method_name}`
+          : "") ||
+        cand.method_name ||
+        cand.method ||
+        cand.name ||
+        ""
+    ).trim();
+
+    const argcVal =
+      typeof cand.argc === "number"
+        ? cand.argc
+        : typeof cand.param_count === "number"
+          ? cand.param_count
+          : null;
+    if (base && argcVal !== null && !base.includes("(")) {
+      base = `${base}(${argcVal})`;
+    }
+
+    const extraParts = [];
+    const rawScore =
+      typeof cand.score === "number"
+        ? cand.score
+        : typeof cand.similarity === "number"
+          ? cand.similarity
+          : null;
+    if (rawScore !== null && Number.isFinite(rawScore)) {
+      const pct = rawScore <= 1 ? `${Math.round(rawScore * 100)}%` : String(rawScore);
+      extraParts.push(pct);
+    }
+    if (cand.rva) extraParts.push(String(cand.rva));
+    if (cand.reason || cand.note) extraParts.push(String(cand.reason || cand.note));
+
+    if (!base) return null;
+    const text =
+      extraParts.length > 0 && rawScore !== null
+        ? `${base} (${rawScore <= 1 ? Math.round(rawScore * 100) + "%" : rawScore})`
+        : base;
+    const title = extraParts.length > 0 ? `${base} [${extraParts.join(" · ")}]` : base;
+    return { text, title };
+  }
+
   function renderSentinelDetails(symState) {
     if (!dom.sentinelDetailsWrap || !dom.sentinelDetailsBody) return;
     const st = appState.sentinel;
@@ -4639,7 +6323,8 @@
             group: gname,
             target: String(item.target || ""),
             detail: String(item.detail || ""),
-            required: item.required !== false
+            required: item.required !== false,
+            candidates: Array.isArray(item.candidates) ? item.candidates : []
           });
         }
       });
@@ -4734,6 +6419,33 @@
           detail.className = "sentinel-miss-detail";
           detail.textContent = item.detail;
           row.appendChild(detail);
+        }
+
+        if (Array.isArray(item.candidates) && item.candidates.length > 0) {
+          const formattedCands = item.candidates
+            .map(formatSymbolCandidate)
+            .filter(Boolean);
+          if (formattedCands.length > 0) {
+            const candRow = document.createElement("div");
+            candRow.className = "sentinel-miss-candidates";
+
+            const candLabel = document.createElement("span");
+            candLabel.className = "sentinel-cand-label";
+            candLabel.textContent = "候选替换: ";
+            candRow.appendChild(candLabel);
+
+            const candList = document.createElement("div");
+            candList.className = "sentinel-cand-list";
+            formattedCands.forEach((cand) => {
+              const pill = document.createElement("span");
+              pill.className = "sentinel-cand-pill";
+              pill.textContent = cand.text;
+              if (cand.title) pill.title = cand.title;
+              candList.appendChild(pill);
+            });
+            candRow.appendChild(candList);
+            row.appendChild(candRow);
+          }
         }
         list.appendChild(row);
       });
@@ -5124,8 +6836,19 @@
       if (files.length === 0) return;
       const file = files[0];
       const name = file.name || "dropped_media";
+      if (isAudioPath(name)) {
+        const blobUrl = URL.createObjectURL(file);
+        localBlobUrls.add(blobUrl);
+        handleBgmImported({
+          ok: true,
+          filename: name,
+          url: blobUrl,
+          track: `custom:${name}`
+        });
+        return;
+      }
       if (!/\.(png|jpg|jpeg|webp|gif|mp4|webm)$/i.test(name)) {
-        showToast("仅支持 PNG / JPG / WebP / GIF / MP4 / WebM 素材文件", "warn");
+        showToast("仅支持 PNG/JPG/WebP/GIF/MP4/WebM 视觉素材或 MP3/OGG/WAV/FLAC/M4A 音乐", "warn");
         return;
       }
       const blobUrl = URL.createObjectURL(file);
@@ -5168,7 +6891,34 @@
     });
 
     dom.btnWinMin.addEventListener("click", () => sendIpc({ type: "window_minimize" }));
-    dom.btnWinClose.addEventListener("click", () => sendIpc({ type: "window_close" }));
+    dom.btnWinClose.addEventListener("click", (e) => {
+      const forceQuit = Boolean(appState.settings.close_to_tray && e && e.shiftKey);
+      sendIpc({
+        type: "win_close",
+        cmd: "win_close",
+        force_quit: forceQuit
+      });
+    });
+
+    const triggerQuitApp = () => {
+      sendIpc({ type: "quit_app", cmd: "quit_app" });
+    };
+    dom.btnQuitApp.addEventListener("click", triggerQuitApp);
+    dom.btnDockQuit.addEventListener("click", triggerQuitApp);
+
+    // Topbar Quick BGM Toggle (Left-click play/pause; Right-click opens Control Drawer BGM card)
+    dom.btnTopbarBgm.addEventListener("click", () => {
+      appState.settings.bgm_enabled = !appState.settings.bgm_enabled;
+      persistSettings(true);
+      syncBgmPlayback();
+      if (appState.settings.bgm_enabled && shouldMuteBgmForGame()) {
+        showToast("已开启氛围电台（游戏运行中自动静音，退出游戏后恢复）", "info");
+      }
+    });
+    dom.btnTopbarBgm.addEventListener("contextmenu", (e) => {
+      e.preventDefault();
+      setActivePanel("dock", true);
+    });
 
     dom.btnOpenStudio.addEventListener("click", () => setActivePanel("studio"));
     dom.btnToggleDock.addEventListener("click", () => setActivePanel("dock"));
@@ -5218,7 +6968,14 @@
       dom.clientUnlockBanner.classList.add("is-hidden");
     });
 
-    // Operator Nameplate & Voice Controls
+    // Operator Nameplate, Favorites, Random Switch & Voice Controls
+    dom.btnFavCurrent.addEventListener("click", toggleCurrentHeroFavorite);
+    dom.btnRandomHero.addEventListener("click", () => {
+      switchToRandomOperator({ silent: false });
+    });
+    dom.btnStudioRandomOp.addEventListener("click", () => {
+      switchToRandomOperator({ silent: false });
+    });
     dom.btnPlayVoice.addEventListener("click", () => playOperatorVoice("talk", false));
     dom.quotePill.addEventListener("click", () => playOperatorVoice("talk", false));
 
@@ -5340,6 +7097,44 @@
       });
     });
 
+    // Ambient BGM Radio Card Controls
+    dom.btnBgmToggle.addEventListener("click", () => {
+      appState.settings.bgm_enabled = !appState.settings.bgm_enabled;
+      persistSettings(true);
+      syncBgmPlayback();
+      if (appState.settings.bgm_enabled && shouldMuteBgmForGame()) {
+        showToast("已开启氛围电台（当前游戏运行中自动静音，退出游戏后平滑恢复）", "info");
+      }
+    });
+    dom.selBgmTrack.addEventListener("change", () => {
+      const nextTrack = dom.selBgmTrack.value;
+      if (!nextTrack) return;
+      if (nextTrack.startsWith("ak:")) {
+        bgmState.failedAkBgmIds.delete(nextTrack.slice(3));
+      }
+      appState.settings.bgm_track = nextTrack;
+      appState.settings.bgm_enabled = true;
+      persistSettings(true);
+      renderBgmControls();
+      syncBgmPlayback();
+    });
+    dom.rangeBgmVol.addEventListener("input", () => {
+      const nextVol = clampNum(Number(dom.rangeBgmVol.value) / 100, 0, 1, 0.4);
+      appState.settings.bgm_volume = Math.round(nextVol * 100) / 100;
+      dom.valBgmVol.textContent = `${Math.round(nextVol * 100)}%`;
+      applyLiveBgmVolume(nextVol);
+      persistSettings(false);
+    });
+    dom.chkMuteBgmIngame.addEventListener("change", () => {
+      appState.settings.mute_bgm_in_game = dom.chkMuteBgmIngame.checked;
+      persistSettings(true);
+      syncBgmPlayback();
+    });
+    dom.btnBgmImport.addEventListener("click", () => {
+      sendIpc({ type: "pick_bgm_file", cmd: "pick_bgm_file" });
+    });
+    dom.btnBgmDelete.addEventListener("click", requestDeleteCustomBgm);
+
     // Quick Action Grid
     dom.btnQuickWebgm.addEventListener("click", () => {
       sendIpc({ type: "run_action", action: "open_web_gm" });
@@ -5384,11 +7179,42 @@
     dom.tabBtnScenes.addEventListener("click", () => setStudioTab("scenes"));
     dom.tabBtnCustom.addEventListener("click", () => setStudioTab("custom"));
 
-    // Studio Tab 1: Official Operators
+    // Studio Tab 1: Official Operators, Favorites Filter & Carousel Controls
     dom.btnStudioPickExe.addEventListener("click", () => sendIpc({ type: "pick_exe_file" }));
     dom.btnScenesPickExe.addEventListener("click", () => sendIpc({ type: "pick_exe_file" }));
     dom.btnSubtabSpine.addEventListener("click", () => setOpSubtab("spine"));
     dom.btnSubtabCharart.addEventListener("click", () => setOpSubtab("charart"));
+
+    dom.btnOpFilterAll.addEventListener("click", () => {
+      if (!opFavFilterOnly) return;
+      opFavFilterOnly = false;
+      opRenderLimit = 60;
+      renderOperatorCatalog();
+    });
+    dom.btnOpFilterFav.addEventListener("click", () => {
+      opFavFilterOnly = !opFavFilterOnly;
+      opRenderLimit = 60;
+      renderOperatorCatalog();
+    });
+    dom.chkRandomFavStart.addEventListener("change", () => {
+      appState.settings.random_fav_on_start = dom.chkRandomFavStart.checked;
+      persistSettings(true);
+    });
+    dom.selCarouselInterval.addEventListener("change", () => {
+      const sec = clampNum(
+        Math.round(Number(dom.selCarouselInterval.value) || 0),
+        0,
+        86400,
+        0
+      );
+      appState.settings.carousel_interval_sec = sec;
+      persistSettings(true);
+      syncCarouselTimer();
+      showToast(
+        sec > 0 ? `已开启看板自动轮播（每 ${Math.round(sec / 60) || sec} ${sec >= 60 ? "分钟" : "秒"}）` : "已关闭看板自动轮播",
+        "info"
+      );
+    });
 
     dom.inputOpSearch.addEventListener("input", () => {
       opSearchQuery = dom.inputOpSearch.value || "";
@@ -5572,6 +7398,37 @@
       sendIpc({ type: "ak_clear_cache" });
     });
 
+    // Synced System Tray & Game Auto-Link Toggles (Settings modal <-> Control Drawer)
+    const applyCloseToTray = (checked) => {
+      appState.settings.close_to_tray = Boolean(checked);
+      if (dom.chkCloseToTray) dom.chkCloseToTray.checked = appState.settings.close_to_tray;
+      if (dom.chkDockCloseTray) dom.chkDockCloseTray.checked = appState.settings.close_to_tray;
+      persistSettings(true);
+    };
+    dom.chkCloseToTray.addEventListener("change", () =>
+      applyCloseToTray(dom.chkCloseToTray.checked)
+    );
+    dom.chkDockCloseTray.addEventListener("change", () =>
+      applyCloseToTray(dom.chkDockCloseTray.checked)
+    );
+
+    const applyAutoCompanionGame = (checked) => {
+      appState.settings.auto_companion_on_game = Boolean(checked);
+      if (dom.chkAutoCompanionGame) {
+        dom.chkAutoCompanionGame.checked = appState.settings.auto_companion_on_game;
+      }
+      if (dom.chkDockAutoCompanion) {
+        dom.chkDockAutoCompanion.checked = appState.settings.auto_companion_on_game;
+      }
+      persistSettings(true);
+    };
+    dom.chkAutoCompanionGame.addEventListener("change", () =>
+      applyAutoCompanionGame(dom.chkAutoCompanionGame.checked)
+    );
+    dom.chkDockAutoCompanion.addEventListener("change", () =>
+      applyAutoCompanionGame(dom.chkDockAutoCompanion.checked)
+    );
+
     const settingBindMap = [
       [dom.chkSidebarDefaultOpen, "sidebar_default_open"],
       [dom.chkDisableImgui, "disable_imgui"],
@@ -5727,6 +7584,10 @@
         setPureMode(true);
       }
 
+      if (params.get("mock_candidates") === "1") {
+        previewHints.mockCandidates = true;
+      }
+
       if (params.get("logs") === "1") {
         appendLog("launch", "已检测到 Bilibili PC 客户端 (Arknights.exe)", "info");
         appendLog("launch", "ak_bootstrap.dll & ak_mod.dll 校验通过 (SHA-256 匹配)", "ok");
@@ -5766,6 +7627,7 @@
       "btn-open-studio",
       "btn-toggle-dock",
       "dock-live-dot",
+      "btn-topbar-bgm",
       "btn-pure-mode",
       "btn-open-settings",
       "btn-win-min",
@@ -5776,6 +7638,8 @@
       "op-mode-badge",
       "op-name",
       "op-skin-badge",
+      "btn-fav-current",
+      "btn-random-hero",
       "btn-play-voice",
       "voice-btn-label",
       "btn-voice-lang",
@@ -5844,12 +7708,26 @@
       "btn-refresh-slots",
       "slot-select",
       "btn-activate-slot",
+      "bgm-card",
+      "bgm-status-badge",
+      "btn-bgm-import",
+      "btn-bgm-delete",
+      "btn-bgm-toggle",
+      "icon-bgm-play",
+      "icon-bgm-pause",
+      "sel-bgm-track",
+      "range-bgm-vol",
+      "val-bgm-vol",
+      "chk-mute-bgm-ingame",
       "btn-quick-webgm",
       "btn-quick-hud",
       "btn-quick-rail",
       "btn-quick-restore",
       "restore-btn-label",
       "btn-dock-log",
+      "chk-dock-close-tray",
+      "chk-dock-auto-companion",
+      "btn-dock-quit",
       "btn-launch",
       "cta-main-label",
       "cta-sub-label",
@@ -5862,6 +7740,8 @@
       "tab-btn-scenes",
       "tab-count-scenes",
       "tab-btn-custom",
+      "chk-random-fav-start",
+      "sel-carousel-interval",
       "studio-pane-operators",
       "studio-client-onboard",
       "btn-studio-pick-exe",
@@ -5870,6 +7750,9 @@
       "count-spine-badge",
       "btn-subtab-charart",
       "count-charart-badge",
+      "btn-op-filter-all",
+      "btn-op-filter-fav",
+      "btn-studio-random-op",
       "input-op-search",
       "btn-clear-op-search",
       "op-search-meta",
@@ -5925,6 +7808,9 @@
       "cache-size-badge",
       "btn-open-cache-dir",
       "btn-clear-cache",
+      "chk-close-to-tray",
+      "chk-auto-companion-game",
+      "btn-quit-app",
       "chk-sidebar-default-open",
       "chk-disable-imgui",
       "chk-no-trainer",
@@ -5955,6 +7841,7 @@
     updatePreviewBodyClass();
     buildThemeCards();
     setupVoiceAudio();
+    setupBgmAudio();
 
     if (PARTICLES && dom.particlesCanvas) {
       particleEngine = new PARTICLES.LauncherParticles(dom.particlesCanvas);
@@ -5979,6 +7866,7 @@
 
     sendIpc({ type: "get_state" });
     sendIpc({ type: "list_slots" });
+    sendIpc({ type: "list_bgm_tracks", cmd: "list_bgm_tracks" });
 
     if (HAS_NATIVE_IPC) {
       global.setInterval(() => {

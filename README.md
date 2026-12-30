@@ -10,7 +10,7 @@
 ![Python](https://img.shields.io/badge/Python-3.12-3b82f6)
 ![Native](https://img.shields.io/badge/C%2B%2B20-Zig%200.17%20Dual--DLL-f59e0b)
 ![Web%20GM](https://img.shields.io/badge/Web%20GM-React%2019%20%7C%20100%25%20Offline-10b981)
-![Symbols](https://img.shields.io/badge/IL2CPP%20Symbols-136%2F136%20Verified-a78bfa)
+![Symbols](https://img.shields.io/badge/IL2CPP%20Symbols-168%2F168%20Verified-a78bfa)
 
 [实机画面](#实机画面展示) · [系统架构](#系统架构一览) · [目录结构](#目录结构) · [核心特性](#核心特性) · [快速上手](#快速上手windows-pc) · [数据同步与自检](#数据同步与全量自检)
 

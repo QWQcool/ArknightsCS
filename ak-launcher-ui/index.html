@@ -118,7 +118,7 @@
             <span>看板 / 场景</span>
           </button>
 
-          <button id="btn-toggle-dock" type="button" class="glass-pill-btn dock-toggle-btn" title="展开 / 收起右侧控制台 (环境 · 存档 · 工具)" aria-expanded="false">
+          <button id="btn-toggle-dock" type="button" class="glass-pill-btn dock-toggle-btn" title="展开 / 收起右侧控制台 (环境 · 电台 · 存档 · 工具)" aria-expanded="false">
             <svg class="ui-icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
               <line x1="4" y1="7" x2="20" y2="7" />
               <line x1="4" y1="12" x2="20" y2="12" />
@@ -126,6 +126,14 @@
             </svg>
             <span>控制台</span>
             <span id="dock-live-dot" class="dock-live-dot" aria-hidden="true"></span>
+          </button>
+
+          <button id="btn-topbar-bgm" type="button" class="glass-icon-btn topbar-bgm-btn" title="氛围电台 BGM 播放 / 暂停（右键定位电台面板）" aria-label="氛围电台开关" aria-pressed="false">
+            <svg class="ui-icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M9 18V5l12-2v13" />
+              <circle cx="6" cy="18" r="3" />
+              <circle cx="18" cy="16" r="3" />
+            </svg>
           </button>
 
           <button id="btn-pure-mode" type="button" class="glass-icon-btn" title="纯净赏鉴模式 (快捷键 H)" aria-label="纯净赏鉴模式">
@@ -141,7 +149,7 @@
                 <line x1="3.5" y1="8.5" x2="12.5" y2="8.5" />
               </svg>
             </button>
-            <button id="btn-win-close" type="button" class="win-btn win-close" title="关闭启动器" aria-label="关闭">
+            <button id="btn-win-close" type="button" class="win-btn win-close" title="关闭 (开启托盘常驻时隐藏到托盘，按住 Shift 点击直接退出)" aria-label="关闭">
               <svg class="ui-icon-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
                 <line x1="4" y1="4" x2="12" y2="12" />
                 <line x1="12" y1="4" x2="4" y2="12" />
@@ -178,6 +186,16 @@
             </div>
 
             <div class="nameplate-controls">
+              <!-- Quick Star Favorite Toggle (lit champagne-gold when favorited) -->
+              <button id="btn-fav-current" type="button" class="nameplate-fav-btn" title="收藏 / 取消收藏当前看板" aria-label="收藏当前看板" aria-pressed="false">
+                <span aria-hidden="true">★</span>
+              </button>
+
+              <!-- Quick Random Favorite / All Operator Switcher -->
+              <button id="btn-random-hero" type="button" class="nameplate-random-btn" title="随机切换一位收藏看板（无收藏时从全部干员随机）" aria-label="随机切换看板">
+                <span aria-hidden="true">🎲</span>
+              </button>
+
               <!-- Interactive Voice Wave Button + 4 Live Equalizer Bars -->
               <button id="btn-play-voice" type="button" class="voice-wave-btn" title="播放干员语音 / 切换台词">
                 <svg class="voice-speaker-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -452,6 +470,55 @@
             </div>
           </div>
 
+          <!-- Card 3.5: Ambient BGM Radio Player (Offline Web Audio Synth + Custom Audio + Official Client BGM) -->
+          <div id="bgm-card" class="deck-card bgm-card">
+            <div class="card-head-row bgm-head-row">
+              <div class="card-head-left">
+                <span class="card-title">氛围电台 / BGM</span>
+                <span id="bgm-status-badge" class="mini-pill-tag">待机</span>
+              </div>
+              <div class="bgm-head-actions">
+                <button id="btn-bgm-import" type="button" class="bgm-micro-btn" title="导入本地 MP3 / OGG / WAV / FLAC / M4A 音乐">+ 导入音乐</button>
+                <button id="btn-bgm-delete" type="button" class="bgm-micro-btn is-danger is-hidden" title="删除当前选中的本地自定义音乐">删除</button>
+              </div>
+            </div>
+
+            <div class="bgm-main-row">
+              <button id="btn-bgm-toggle" type="button" class="bgm-play-btn" title="播放 / 暂停氛围电台" aria-label="播放或暂停氛围电台" aria-pressed="false">
+                <svg id="icon-bgm-play" class="ui-icon-sm" viewBox="0 0 24 24" fill="currentColor">
+                  <path d="M8 5.2c0-1 .9-1.6 1.8-1.1l10 6.8c.8.5.8 1.7 0 2.2l-10 6.8c-.9.5-1.8-.1-1.8-1.1V5.2z" />
+                </svg>
+                <svg id="icon-bgm-pause" class="ui-icon-sm is-hidden" viewBox="0 0 24 24" fill="currentColor">
+                  <rect x="6" y="5" width="4" height="14" rx="1.2" />
+                  <rect x="14" y="5" width="4" height="14" rx="1.2" />
+                </svg>
+              </button>
+
+              <select id="sel-bgm-track" class="glass-select bgm-track-select" aria-label="选择氛围电台曲目">
+                <optgroup label="内置离线合成音">
+                  <option value="synth_terra">✦ 泰拉星穹环境音 (内置离线合成)</option>
+                  <option value="synth_rhodes">✦ 罗德岛静谧夜航 (内置离线合成)</option>
+                </optgroup>
+              </select>
+            </div>
+
+            <div class="bgm-sub-row">
+              <label class="bgm-vol-wrap" title="调整氛围电台音量">
+                <svg class="ui-icon-xs bgm-vol-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+                  <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
+                  <path d="M15.54 8.46a5 5 0 0 1 0 7.07" />
+                </svg>
+                <input id="range-bgm-vol" type="range" min="0" max="100" step="2" value="40" aria-label="背景音乐音量" />
+                <span id="val-bgm-vol" class="bgm-vol-val">40%</span>
+              </label>
+
+              <label class="bgm-check-pill" title="检测到明日方舟客户端运行时自动静音，游戏退出后平滑恢复">
+                <input id="chk-mute-bgm-ingame" type="checkbox" checked />
+                <span>游戏运行时自动静音</span>
+              </label>
+            </div>
+          </div>
+
           <!-- Card 4: Quick Tools 2×3 Grid -->
           <div class="deck-card quick-card">
             <div class="quick-grid">
@@ -501,6 +568,21 @@
               </button>
             </div>
           </div>
+
+          <!-- Card 5: Compact System Tray & Game Auto-Link Row + 1-Click Exit -->
+          <div class="deck-card tray-quick-card">
+            <div class="tray-quick-row">
+              <label class="tray-mini-toggle" title="关闭按钮 (×) 最小化到系统托盘（按住 Shift 点击 × 可直接退出）">
+                <input id="chk-dock-close-tray" type="checkbox" checked />
+                <span>托盘常驻</span>
+              </label>
+              <label class="tray-mini-toggle" title="检测到游戏启动自动唤起伴侣 HUD">
+                <input id="chk-dock-auto-companion" type="checkbox" checked />
+                <span>游戏自动唤起伴侣</span>
+              </label>
+              <button id="btn-dock-quit" type="button" class="quit-mini-btn" title="完全退出启动器与系统托盘常驻">退出程序</button>
+            </div>
+          </div>
         </div>
       </aside>
 
@@ -539,6 +621,23 @@
           </button>
         </div>
 
+        <!-- Compact Favorites Startup Random & Wallpaper Carousel Bar -->
+        <div class="studio-carousel-strip" aria-label="收藏与自动轮播设置">
+          <label class="carousel-check-label" title="每次启动时自动从收藏夹随机挑选一位看板（无收藏时从全部干员随机）">
+            <input id="chk-random-fav-start" type="checkbox" />
+            <span>启动时随机收藏看板</span>
+          </label>
+          <div class="carousel-select-wrap">
+            <label for="sel-carousel-interval" class="carousel-select-label">自动轮播</label>
+            <select id="sel-carousel-interval" class="glass-select carousel-select" aria-label="看板自动轮播间隔">
+              <option value="0">关闭</option>
+              <option value="60">每 1 分钟</option>
+              <option value="180">每 3 分钟</option>
+              <option value="300">每 5 分钟</option>
+            </select>
+          </div>
+        </div>
+
         <div class="panel-body">
 
           <!-- ========== TAB 1: Official Dynamic Spine (102) / Static HD (482) ========== -->
@@ -562,6 +661,15 @@
                   <span>全干员静态高清</span>
                   <span id="count-charart-badge" class="subtab-count">0</span>
                 </button>
+              </div>
+
+              <!-- Operator Favorites Filter Bar -->
+              <div class="op-filter-bar" role="group" aria-label="干员收藏筛选">
+                <div class="op-filter-chips">
+                  <button id="btn-op-filter-all" type="button" class="op-filter-chip is-active" aria-pressed="true">全部干员</button>
+                  <button id="btn-op-filter-fav" type="button" class="op-filter-chip is-fav-chip" aria-pressed="false">★ 收藏 (0)</button>
+                </div>
+                <button id="btn-studio-random-op" type="button" class="micro-link-btn" title="随机切换一位收藏看板（无收藏时从全部干员随机）">🎲 随机看板</button>
               </div>
 
               <!-- Live Search Input -->
@@ -656,7 +764,7 @@
                   <polyline points="17 8 12 3 7 8" />
                   <line x1="12" y1="3" x2="12" y2="15" />
                 </svg>
-                <span>将本地图片、GIF 或 MP4 / WebM 视频拖入窗口即可换装</span>
+                <span>将本地图片、GIF、MP4/WebM 视频或 MP3/OGG/WAV/FLAC 音乐拖入窗口即可换装</span>
               </div>
 
               <div class="studio-btn-row">
@@ -800,6 +908,44 @@
             </div>
           </div>
 
+          <!-- System Tray & Game Auto-Link Section -->
+          <div class="panel-section">
+            <div class="section-head">
+              <span class="section-title">桌面常驻 &amp; 游戏联动</span>
+              <span class="section-hint">自动保存</span>
+            </div>
+            <div class="settings-switch-list">
+              <label class="switch-row">
+                <div class="switch-copy">
+                  <span class="switch-title">关闭按钮 (×) 最小化到系统托盘</span>
+                  <span class="switch-sub">保持后台轻量常驻与氛围轮播；按住 Shift 点击 × 直接退出</span>
+                </div>
+                <input id="chk-close-to-tray" type="checkbox" class="ios-switch" checked />
+              </label>
+
+              <label class="switch-row">
+                <div class="switch-copy">
+                  <span class="switch-title">检测到游戏启动自动唤起伴侣 HUD</span>
+                  <span class="switch-sub">无论从何处启动明日方舟，自动连接并唤醒透明伴侣悬浮条</span>
+                </div>
+                <input id="chk-auto-companion-game" type="checkbox" class="ios-switch" checked />
+              </label>
+
+              <label class="switch-row">
+                <div class="switch-copy">
+                  <span class="switch-title">同步唤起战术侧栏</span>
+                  <span class="switch-sub">自动贴合 Arknights 窗口侧边显示实时战况面板</span>
+                </div>
+                <input id="chk-auto-rail" type="checkbox" class="ios-switch" />
+              </label>
+            </div>
+
+            <div class="studio-btn-row">
+              <button id="btn-show-console" type="button" class="soft-action-btn">打开伴侣完整控制台</button>
+              <button id="btn-quit-app" type="button" class="soft-action-btn cache-danger-btn" title="彻底退出启动器与系统托盘常驻">退出程序</button>
+            </div>
+          </div>
+
           <!-- Launch Flags Section -->
           <div class="panel-section">
             <div class="section-head">
@@ -834,17 +980,9 @@
               <label class="switch-row">
                 <div class="switch-copy">
                   <span class="switch-title">启动后自动弹出伴侣 HUD</span>
-                  <span class="switch-sub">游戏就绪后显示透明悬浮 DPS 监视条</span>
+                  <span class="switch-sub">通过本启动器拉起游戏就绪后显示悬浮 DPS 监视条</span>
                 </div>
                 <input id="chk-auto-hud" type="checkbox" class="ios-switch" />
-              </label>
-
-              <label class="switch-row">
-                <div class="switch-copy">
-                  <span class="switch-title">启动后自动弹出伴侣侧栏</span>
-                  <span class="switch-sub">自动贴合 Arknights 窗口侧边显示战况</span>
-                </div>
-                <input id="chk-auto-rail" type="checkbox" class="ios-switch" />
               </label>
 
               <label class="switch-row">
@@ -863,10 +1001,6 @@
                 <input id="chk-keep-server" type="checkbox" class="ios-switch" />
               </label>
             </div>
-
-            <button id="btn-show-console" type="button" class="soft-action-btn full-width-btn">
-              打开伴侣完整控制台窗口 (Companion Console)
-            </button>
           </div>
 
           <!-- Maintenance Tools Section -->
@@ -921,9 +1055,9 @@
           <div class="drop-target-sub">支持透明 PNG / WebP 人物立绘</div>
         </div>
         <div class="drop-target-card" data-drop-target="bg">
-          <div class="drop-target-badge">WALLPAPER</div>
-          <div class="drop-target-title">设为背景壁纸 / 动态视频</div>
-          <div class="drop-target-sub">支持 PNG / JPG / WebP / GIF / MP4 / WebM</div>
+          <div class="drop-target-badge">WALLPAPER / BGM</div>
+          <div class="drop-target-title">设为壁纸 / 动态视频 / 电台音乐</div>
+          <div class="drop-target-sub">支持 PNG / JPG / WebP / GIF / MP4 / WebM 及 MP3 / OGG / WAV / FLAC 音乐</div>
         </div>
       </div>
 

@@ -63,6 +63,7 @@ import {
 } from "../../components";
 import { useApp } from "../../store/appStore";
 import type { ThemeMode } from "../../types/api";
+import { DirectorTriggersPanel } from "./DirectorTriggersPanel";
 import { MapSvgCanvas } from "./MapSvgCanvas";
 import {
   STUDIO_NODE_TYPE_LIST,
@@ -1210,56 +1211,66 @@ export const LiveDirectorPanel: React.FC<LiveDirectorPanelProps> = ({
     setNodeDirty(true);
   };
 
-  // Standby when no active run
+  // Standby when no active run (still renders Scripted Triggers below so rules can be armed pre-run!)
   if (!live || !live.active) {
     return (
-      <Panel
-        title="局内实时肉鸽导演 · STANDBY"
-        code="D1 // LIVE DIRECTOR"
-        accent="yellow"
-        reticle
-        actions={
-          <Button
-            variant="secondary"
-            size="xs"
-            loading={loading}
-            onClick={() => void fetchLive({ silent: false })}
-          >
-            <RefreshCw size={11} />
-            重新检测
-          </Button>
-        }
-      >
-        <EmptyState
-          icon={<Radio size={28} />}
-          title={loadError ? "局内导演连接异常" : "当前未检测到进行中的肉鸽对局"}
-          description={
-            loadError
-              ? `错误详情: ${loadError}（请确认后端服务已启动并已加载导演路由）`
-              : `玩家 ${playerId || "default"} 当前未处于集成战略对局内。请在游戏内进入任意主题肉鸽后点击「重新检测」，即可实时编排下一层、热插终局 Boss 捷径、修改单节点奖励/剧情/自制关卡。`
+      <div className="flex flex-col gap-3">
+        <Panel
+          title="局内实时肉鸽导演 · STANDBY"
+          code="D1 // LIVE DIRECTOR"
+          accent="yellow"
+          reticle
+          actions={
+            <Button
+              variant="secondary"
+              size="xs"
+              loading={loading}
+              onClick={() => void fetchLive({ silent: false })}
+            >
+              <RefreshCw size={11} />
+              重新检测
+            </Button>
           }
-          action={
-            <div className="flex items-center justify-center gap-2 flex-wrap">
-              <Button variant="primary" size="sm" loading={loading} onClick={() => void fetchLive()}>
-                <RefreshCw size={12} />
-                刷新对局状态
-              </Button>
-              {onSwitchToArchives && (
-                <Button variant="cyan" size="sm" onClick={onSwitchToArchives}>
-                  <Archive size={12} />
-                  打开种子地图档案库
+        >
+          <EmptyState
+            icon={<Radio size={28} />}
+            title={loadError ? "局内导演连接异常" : "当前未检测到进行中的肉鸽对局"}
+            description={
+              loadError
+                ? `错误详情: ${loadError}（请确认后端服务已启动并已加载导演路由）`
+                : `玩家 ${playerId || "default"} 当前未处于集成战略对局内。你可先在下方预部署「条件剧本触发器」，并在游戏内进入任意主题肉鸽后点击「重新检测」。`
+            }
+            action={
+              <div className="flex items-center justify-center gap-2 flex-wrap">
+                <Button variant="primary" size="sm" loading={loading} onClick={() => void fetchLive()}>
+                  <RefreshCw size={12} />
+                  刷新对局状态
                 </Button>
-              )}
-              {onSwitchToEditor && (
-                <Button variant="secondary" size="sm" onClick={onSwitchToEditor}>
-                  <Compass size={12} />
-                  前往离线地图包编辑器
-                </Button>
-              )}
-            </div>
-          }
+                {onSwitchToArchives && (
+                  <Button variant="cyan" size="sm" onClick={onSwitchToArchives}>
+                    <Archive size={12} />
+                    打开种子地图档案库
+                  </Button>
+                )}
+                {onSwitchToEditor && (
+                  <Button variant="secondary" size="sm" onClick={onSwitchToEditor}>
+                    <Compass size={12} />
+                    前往离线地图包编辑器
+                  </Button>
+                )}
+              </div>
+            }
+          />
+        </Panel>
+
+        <DirectorTriggersPanel
+          playerId={playerId}
+          refreshTick={refreshTick}
+          liveActive={false}
+          stories={stories}
+          endings={mergedEndings}
         />
-      </Panel>
+      </div>
     );
   }
 
@@ -1996,6 +2007,19 @@ export const LiveDirectorPanel: React.FC<LiveDirectorPanelProps> = ({
           )}
         </Panel>
       </div>
+
+      {/* 5. Module 2C-1: Conditional Scripted Triggers & Live Trigger Log */}
+      <DirectorTriggersPanel
+        playerId={playerId}
+        refreshTick={refreshTick}
+        liveActive={live.active}
+        liveTheme={live.theme}
+        liveTriggerLog={live.trigger_log}
+        liveFiredTriggers={live.fired_triggers}
+        stories={stories}
+        endings={mergedEndings}
+        onFired={() => void fetchLive({ silent: true, keepZone: true, selectNode: selectedNodeId })}
+      />
 
       {/* Save Run Archive Modal */}
       <Modal

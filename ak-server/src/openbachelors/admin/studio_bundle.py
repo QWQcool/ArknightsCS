@@ -20,7 +20,7 @@ from ..const.filepath import (
     STAGE_TABLE,
 )
 from ..util.const_json_loader import const_json_loader
-from . import studio_chars, studio_levels, studio_roguelike, studio_stories
+from . import studio_chars, studio_director, studio_levels, studio_roguelike, studio_stories
 from .battle_reports import list_battle_reports
 from .snapshots import _atomic_write_json, is_rlv2_active
 from .trainer_state import trainer_state_store
@@ -205,6 +205,9 @@ def export_studio_bundle(
 
     if include_rules:
         payload["runtime_rules"] = studio_roguelike.get_studio_rules()
+        saved_triggers = studio_director.get_saved_trigger_rules()
+        if saved_triggers:
+            payload["director_triggers"] = saved_triggers
 
     return {
         "schema": "akbundle/v1",
@@ -354,7 +357,14 @@ def validate_studio_bundle(bundle: dict[str, Any]) -> dict[str, Any]:
     if not sha256_ok:
         errors.append("Bundle sha256 mismatch")
 
-    for section in ("roguelike_packs", "story_packs", "custom_chars", "custom_levels", "tech_tree_enabled_ids"):
+    for section in (
+        "roguelike_packs",
+        "story_packs",
+        "custom_chars",
+        "custom_levels",
+        "tech_tree_enabled_ids",
+        "director_triggers",
+    ):
         sec_val = payload.get(section)
         if isinstance(sec_val, list) and len(sec_val) > MAX_BUNDLE_ITEMS:
             errors.append(f"payload.{section} exceeds max {MAX_BUNDLE_ITEMS} items")
@@ -588,6 +598,45 @@ def validate_studio_bundle(bundle: dict[str, Any]) -> dict[str, Any]:
                         f"Campaign runtime_rules.active_pack_id references missing pack: {active_pid}"
                     )
 
+    # 7. director_triggers (backward-compatible optional list for 2C-1 scripted campaigns)
+    triggers_raw = payload.get("director_triggers")
+    if triggers_raw is None:
+        triggers_list: list[Any] = []
+    elif not isinstance(triggers_raw, list):
+        errors.append("payload.director_triggers must be a list")
+        triggers_list = []
+    elif len(triggers_raw) > MAX_BUNDLE_ITEMS:
+        triggers_list = []
+    else:
+        triggers_list = triggers_raw
+
+    existing_trigger_ids = {r["id"] for r in studio_director.get_saved_trigger_rules()}
+    seen_bundle_triggers: set[str] = set()
+    for idx, t_raw in enumerate(triggers_list):
+        try:
+            norm_t = studio_director.validate_trigger_rule(t_raw)
+        except Exception as exc:
+            errors.append(f"director_triggers[{idx}]: {exc}")
+            continue
+        tid = norm_t["id"]
+        if tid in seen_bundle_triggers:
+            errors.append(f"director_triggers[{idx}]: duplicate trigger id '{tid}' in bundle")
+            continue
+        seen_bundle_triggers.add(tid)
+        if tid in existing_trigger_ids:
+            conflicts.append({"kind": "director_trigger", "id": tid, "reason": "existing"})
+        for act in norm_t["then"]:
+            if act.get("kind") == "trigger_story":
+                ref_sid = str(act.get("story_pack_id") or "").strip()
+                if ref_sid and ref_sid not in avail_story_ids:
+                    missing_refs.append(
+                        {"kind": "story_pack", "id": ref_sid, "owner": f"trigger:{tid}"}
+                    )
+                    if is_campaign_bundle:
+                        errors.append(
+                            f"Campaign director_trigger '{tid}' references missing story_pack_id: {ref_sid}"
+                        )
+
     counts = {
         "roguelike_packs": len(packs_raw),
         "story_packs": len(stories_raw),
@@ -596,6 +645,7 @@ def validate_studio_bundle(bundle: dict[str, Any]) -> dict[str, Any]:
         "operator_mods": len(mods_raw),
         "tech_tree_enabled_ids": len(tech_raw) if isinstance(tech_raw, list) else 0,
         "runtime_rules": len(rules_raw) if isinstance(rules_raw, dict) else 0,
+        "director_triggers": len(triggers_list),
     }
     ok = schema_ok and sha256_ok and not errors
     return {
@@ -644,6 +694,7 @@ def _import_studio_bundle_with_txn(
         "custom_chars": [],
         "custom_levels": [],
         "operator_mods": [],
+        "director_triggers": [],
     }
     skipped: dict[str, list[str]] = {
         "roguelike_packs": [],
@@ -651,6 +702,7 @@ def _import_studio_bundle_with_txn(
         "custom_chars": [],
         "custom_levels": [],
         "operator_mods": [],
+        "director_triggers": [],
     }
 
     owns_txn = txn is None
@@ -783,6 +835,29 @@ def _import_studio_bundle_with_txn(
                     else:
                         studio_roguelike.update_studio_rules(patch)
                     rules_imported = True
+
+        # 7. director_triggers (skip when omitted from payload)
+        if "director_triggers" in payload and isinstance(payload["director_triggers"], list):
+            triggers_in = payload["director_triggers"]
+            if triggers_in:
+                existing_rules = studio_director.get_saved_trigger_rules()
+                by_id: dict[str, dict[str, Any]] = {r["id"]: r for r in existing_rules}
+                ordered_ids: list[str] = [r["id"] for r in existing_rules]
+                triggers_changed = False
+                for t_raw in triggers_in:
+                    norm_t = studio_director.validate_trigger_rule(t_raw)
+                    tid = norm_t["id"]
+                    if tid in by_id and use_mode == "merge":
+                        skipped["director_triggers"].append(tid)
+                        continue
+                    if tid not in by_id:
+                        ordered_ids.append(tid)
+                    by_id[tid] = norm_t
+                    imported["director_triggers"].append(tid)
+                    triggers_changed = True
+                if triggers_changed:
+                    active_txn.track(studio_director.DIRECTOR_TRIGGERS_PATH)
+                    studio_director.save_all_trigger_rules([by_id[k] for k in ordered_ids])
     except Exception:
         if owns_txn:
             active_txn.rollback()
@@ -950,12 +1025,18 @@ def inspect_campaign(pack_id: str) -> dict[str, Any]:
     level_ids = sorted(level_set)
     missing_story_ids = [sid for sid in story_ids if sid not in existing_story_ids]
     missing_level_ids = [lid for lid in level_ids if lid not in existing_level_ids]
+    pack_theme = str(pack.get("theme") or "rogue_5")
+    matching_triggers = [
+        r
+        for r in studio_director.get_saved_trigger_rules()
+        if r.get("theme") in ("", pack_theme)
+    ]
 
     return {
         "ok": True,
         "pack_id": str(pack.get("id") or pack_id),
         "pack_name": str(pack.get("name") or pack_id),
-        "theme": str(pack.get("theme") or "rogue_5"),
+        "theme": pack_theme,
         "zone_count": len(zones),
         "node_count": node_count,
         "story_ids": story_ids,
@@ -964,6 +1045,7 @@ def inspect_campaign(pack_id: str) -> dict[str, Any]:
         "missing_level_ids": missing_level_ids,
         "custom_reward_nodes": custom_reward_nodes,
         "boss_clear_nodes": boss_clear_nodes,
+        "trigger_ids": [r["id"] for r in matching_triggers],
         "ready": len(missing_story_ids) == 0 and len(missing_level_ids) == 0,
     }
 
@@ -991,8 +1073,30 @@ def export_campaign_bundle(
             f"Campaign pack '{resolved_pack_id}' has unresolved dependencies: {', '.join(missing_parts)}"
         )
 
+    pack_theme = str(pack.get("theme") or "rogue_5")
+    campaign_triggers = [
+        r
+        for r in studio_director.get_saved_trigger_rules()
+        if r.get("theme") in ("", pack_theme)
+    ]
+
+    story_id_set = set(info["story_ids"])
+    for trig in campaign_triggers:
+        for act in trig.get("then") or []:
+            if act.get("kind") == "trigger_story":
+                tsid = str(act.get("story_pack_id") or "").strip()
+                if tsid:
+                    try:
+                        studio_stories.get_story(tsid)
+                        story_id_set.add(tsid)
+                    except (KeyError, ValueError) as exc:
+                        raise ValueError(
+                            f"Campaign trigger '{trig['id']}' references missing story_pack_id: {tsid}"
+                        ) from exc
+
+    all_story_ids = sorted(story_id_set)
     stories: list[dict[str, Any]] = [
-        studio_stories.get_story(sid) for sid in info["story_ids"]
+        studio_stories.get_story(sid) for sid in all_story_ids
     ]
     levels: list[dict[str, Any]] = [
         studio_levels.get_level(lid) for lid in info["level_ids"]
@@ -1003,6 +1107,7 @@ def export_campaign_bundle(
         "story_packs": stories,
         "custom_chars": [],
         "custom_levels": levels,
+        "director_triggers": campaign_triggers,
     }
 
     if include_tech:
@@ -1027,9 +1132,10 @@ def export_campaign_bundle(
         "sha256": compute_bundle_sha256(payload),
         "campaign_meta": {
             "entry_pack_id": resolved_pack_id,
-            "theme": str(pack.get("theme") or "rogue_5"),
-            "story_ids": info["story_ids"],
+            "theme": pack_theme,
+            "story_ids": all_story_ids,
             "level_ids": info["level_ids"],
+            "trigger_ids": [t["id"] for t in campaign_triggers],
             "description": bundle_desc,
         },
         "payload": payload,

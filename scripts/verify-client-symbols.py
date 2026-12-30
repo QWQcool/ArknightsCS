@@ -16,7 +16,9 @@ Run with: ak-server\\.venv\\Scripts\\python.exe scripts\\verify-client-symbols.p
 from __future__ import annotations
 
 import argparse
+import difflib
 import json
+import re
 import struct
 import sys
 from dataclasses import asdict, dataclass, field
@@ -457,6 +459,7 @@ class CheckResult:
     required: bool
     ok: bool
     detail: str = ""
+    candidates: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -600,6 +603,343 @@ class Il2CppMetadata:
         if same_name_arities:
             return False, self.type_defs[td_idx].full_name, f"arity mismatch (found {sorted(set(same_name_arities))})"
         return False, self.type_defs[td_idx].full_name, "method not found"
+
+    def _resolve_parent_td(self, td: TypeDef) -> Optional[int]:
+        if td.parent_index in self.byval_to_td:
+            return self.byval_to_td[td.parent_index]
+        if 0 <= td.parent_index < len(self.type_defs):
+            return td.parent_index
+        return None
+
+    def _display_type_name(self, td_idx: int) -> str:
+        chain: list[TypeDef] = []
+        visited: set[int] = set()
+        cur: Optional[int] = td_idx
+        while cur is not None and 0 <= cur < len(self.type_defs) and cur not in visited:
+            visited.add(cur)
+            td = self.type_defs[cur]
+            chain.append(td)
+            if td.declaring_type_index < 0:
+                break
+            if td.declaring_type_index in self.byval_to_td:
+                cur = self.byval_to_td[td.declaring_type_index]
+            elif 0 <= td.declaring_type_index < len(self.type_defs):
+                cur = td.declaring_type_index
+            else:
+                break
+        if not chain:
+            return ""
+        chain.reverse()
+        root_name = chain[0].full_name
+        if len(chain) == 1:
+            return root_name
+        return "+".join([root_name, *(t.name for t in chain[1:])])
+
+    def _find_matching_types(self, spec: str) -> list[int]:
+        parts = spec.split("+")
+        current = list(self.by_full_name.get(parts[0], []))
+        for sub in parts[1:]:
+            nxt: list[int] = []
+            seen: set[int] = set()
+            for td_idx in current:
+                for nt_idx in self.get_nested_indices(td_idx):
+                    if self.type_defs[nt_idx].name == sub and nt_idx not in seen:
+                        seen.add(nt_idx)
+                        nxt.append(nt_idx)
+            current = nxt
+            if not current:
+                break
+        return current
+
+    def suggest_candidates(
+        self,
+        full_class: str,
+        method_name: Optional[str],
+        argc: Optional[int],
+        limit: int = 6,
+    ) -> list[str]:
+        if limit <= 0:
+            return []
+
+        matching_tds = self._find_matching_types(full_class)
+
+        # Case A — Class exists
+        if matching_tds:
+            if method_name is None:
+                return []
+
+            best_by_key: dict[tuple[str, str, int], tuple[int, int, str]] = {}
+            for root_td_idx in matching_tds:
+                visited: set[int] = set()
+                cur: Optional[int] = root_td_idx
+                hop = 0
+                while cur is not None and cur not in visited and hop <= 3:
+                    visited.add(cur)
+                    td = self.type_defs[cur]
+                    disp_cls = self._display_type_name(cur)
+                    for m in self.get_methods(cur):
+                        scored = _score_candidate_method(method_name, argc, m)
+                        if scored is None:
+                            continue
+                        score, tag = scored
+                        label = f"{disp_cls}::{m.name}({m.parameter_count}) {tag}"
+                        key = (disp_cls, m.name, m.parameter_count)
+                        prev = best_by_key.get(key)
+                        if prev is None or (score, -hop) > (prev[0], -prev[1]):
+                            best_by_key[key] = (score, hop, label)
+                    cur = self._resolve_parent_td(td)
+                    hop += 1
+
+            ranked = sorted(best_by_key.values(), key=lambda item: (-item[0], item[1], item[2]))
+            return [item[2] for item in ranked[:limit]]
+
+        # Case B — Class itself is missing
+        short_cls = full_class.rsplit(".", 1)[-1].rsplit("+", 1)[-1]
+        if not short_cls:
+            return []
+
+        short_low = short_cls.lower()
+        short_len = len(short_low)
+        outer_prefix = full_class.rsplit(".", 1)[0] if "." in full_class else ""
+        root_ns = outer_prefix.split(".", 1)[0] if outer_prefix else ""
+
+        sm = difflib.SequenceMatcher(None, short_low, "")
+        c0 = short_low[0]
+        c_last = short_low[-1]
+        mid = short_len // 2
+        tok_head = short_low[:3]
+        tok_mid = short_low[max(0, mid - 1) : max(0, mid - 1) + 3]
+        tok_tail = short_low[-3:]
+
+        class_cands: list[tuple[int, int, str, int]] = []
+        for td in self.type_defs:
+            tname = td.name
+            if not tname or tname[0] == "<":
+                continue
+            if tname == short_cls:
+                if self._display_type_name(td.index) == full_class:
+                    continue
+                base_score = 92
+                cls_tag = "[moved-class]"
+            else:
+                if abs(len(tname) - short_len) > 6:
+                    continue
+                cand_low = tname.lower()
+                if short_len >= 6:
+                    if not (
+                        (cand_low[0] == c0 and cand_low[-1] == c_last)
+                        or tok_head in cand_low
+                        or tok_mid in cand_low
+                        or tok_tail in cand_low
+                    ):
+                        continue
+                elif cand_low[0] != c0 and cand_low[-1] != c_last and tok_head not in cand_low:
+                    continue
+                sm.set_seq2(cand_low)
+                if sm.real_quick_ratio() < 0.68 or sm.quick_ratio() < 0.68:
+                    continue
+                ratio = sm.ratio()
+                if ratio < 0.68:
+                    continue
+                base_score = int(ratio * 80)
+                cls_tag = "[similar-class]"
+
+            ns_aff = (
+                2
+                if (outer_prefix and td.namespace == outer_prefix)
+                else (1 if (root_ns and td.namespace.startswith(root_ns)) else 0)
+            )
+            class_cands.append((base_score, ns_aff, cls_tag, td.index))
+
+        if not class_cands:
+            return []
+
+        class_cands.sort(key=lambda item: (-item[0], -item[1], item[3]))
+
+        if method_name is None:
+            best_cls: dict[str, tuple[int, int, str]] = {}
+            for base_score, ns_aff, cls_tag, td_idx in class_cands:
+                disp_cls = self._display_type_name(td_idx)
+                label = f"{disp_cls} {cls_tag}"
+                prev_c = best_cls.get(disp_cls)
+                if prev_c is None or (base_score, ns_aff) > (prev_c[0], prev_c[1]):
+                    best_cls[disp_cls] = (base_score, ns_aff, label)
+            ranked_cls = sorted(best_cls.values(), key=lambda item: (-item[0], -item[1], item[2]))
+            return [item[2] for item in ranked_cls[:limit]]
+
+        # Inspect methods on all moved-class matches plus top similar-class matches
+        shortlist: list[tuple[int, int, str, int]] = []
+        similar_kept = 0
+        for item in class_cands:
+            if item[2] == "[moved-class]":
+                shortlist.append(item)
+            elif similar_kept < 48:
+                shortlist.append(item)
+                similar_kept += 1
+
+        best_entries: dict[str, tuple[int, int, int, str]] = {}
+        for base_score, ns_aff, cls_tag, td_idx in shortlist:
+            disp_cls = self._display_type_name(td_idx)
+            visited_p: set[int] = set()
+            cur_p: Optional[int] = td_idx
+            hop_p = 0
+            method_hits: list[tuple[int, int, MethodDef]] = []
+            while cur_p is not None and cur_p not in visited_p and hop_p <= 3:
+                visited_p.add(cur_p)
+                cur_td = self.type_defs[cur_p]
+                for m in self.get_methods(cur_p):
+                    if m.name == method_name and (argc is None or m.parameter_count == argc):
+                        method_hits.append((105, hop_p, m))
+                    else:
+                        m_scored = _score_candidate_method(method_name, argc, m)
+                        if m_scored is not None:
+                            method_hits.append((m_scored[0], hop_p, m))
+                cur_p = self._resolve_parent_td(cur_td)
+                hop_p += 1
+
+            if method_hits:
+                method_hits.sort(key=lambda h: (-h[0], h[1], h[2].name, h[2].parameter_count))
+                kept_per_cls = 0
+                for m_sub, _hop, m in method_hits:
+                    dedup_key = f"{disp_cls}::{m.name}({m.parameter_count})"
+                    total_score = base_score + 15
+                    label = f"{dedup_key} {cls_tag}"
+                    prev_e = best_entries.get(dedup_key)
+                    if prev_e is None or (total_score, m_sub, ns_aff) > (prev_e[0], prev_e[1], prev_e[2]):
+                        best_entries[dedup_key] = (total_score, m_sub, ns_aff, label)
+                        kept_per_cls += 1
+                        if kept_per_cls >= 2:
+                            break
+            else:
+                label = f"{disp_cls} {cls_tag}"
+                prev_e = best_entries.get(disp_cls)
+                if prev_e is None or (base_score, 0, ns_aff) > (prev_e[0], prev_e[1], prev_e[2]):
+                    best_entries[disp_cls] = (base_score, 0, ns_aff, label)
+
+        ranked_entries = sorted(
+            best_entries.values(),
+            key=lambda item: (-item[0], -item[1], -item[2], item[3]),
+        )
+        return [item[3] for item in ranked_entries[:limit]]
+
+
+def _normalize_method_name(name: str) -> str:
+    s = name.lstrip("_")
+    low = s.lower()
+    if low.startswith("get_") or low.startswith("set_"):
+        s = s[4:].lstrip("_")
+    return s.lower()
+
+
+def _score_candidate_method(
+    method_name: str, argc: Optional[int], cand: MethodDef
+) -> Optional[tuple[int, str]]:
+    if cand.name == method_name:
+        if argc is not None and cand.parameter_count != argc:
+            return 100, "[same-name diff-argc]"
+        return None
+
+    if (cand.name in (".ctor", ".cctor") and not method_name.startswith(".")) or (
+        cand.name.startswith("<") and not method_name.startswith("<")
+    ):
+        return None
+
+    t_low = method_name.lower()
+    c_low = cand.name.lower()
+    norm_t = _normalize_method_name(method_name)
+    norm_c = _normalize_method_name(cand.name)
+
+    if t_low == c_low or (norm_t and norm_t == norm_c):
+        return 88, "[case/accessor]"
+
+    if (len(t_low) >= 3 and len(c_low) >= 3 and (t_low in c_low or c_low in t_low)) or (
+        len(norm_t) >= 3 and len(norm_c) >= 3 and (norm_t in norm_c or norm_c in norm_t)
+    ):
+        return 78, "[substring]"
+
+    ratio = difflib.SequenceMatcher(None, t_low, c_low).ratio()
+    if ratio >= 0.56:
+        return int(ratio * 75), f"[fuzzy {ratio:.2f}]"
+    return None
+
+
+def suggest_native_export_candidates(
+    exports: set[str],
+    primary_symbol: str,
+    label: str,
+    limit: int = 4,
+) -> list[str]:
+    """Suggest closest PE export replacements when MSVC decoration or C export name changes."""
+    if not exports or limit <= 0:
+        return []
+
+    mangled_head = primary_symbol.split("@@", 1)[0] if "@@" in primary_symbol else ""
+    bare_head = mangled_head.lstrip("?")
+
+    cls_name = ""
+    meth_name = ""
+    if mangled_head.startswith("??0") or mangled_head.startswith("??1"):
+        cls_name = mangled_head[3:]
+        meth_name = mangled_head[:3]
+    elif "@" in bare_head:
+        meth_name, cls_name = bare_head.split("@", 1)
+
+    if not cls_name and "::" in label:
+        raw_cls, raw_meth = label.split("::", 1)
+        cls_name = raw_cls.strip()
+        raw_meth = raw_meth.split("(", 1)[0].strip()
+        if raw_meth.startswith("~"):
+            meth_name = "??1"
+        elif raw_meth == cls_name:
+            meth_name = "??0"
+        else:
+            meth_name = raw_meth
+
+    prim_low = primary_symbol.lower()
+    meth_low = meth_name.lower()
+    cls_low = cls_name.lower()
+
+    scored: list[tuple[int, str]] = []
+    for exp in exports:
+        if not exp or exp == primary_symbol:
+            continue
+        exp_low = exp.lower()
+        score = 0
+
+        if mangled_head and (exp.startswith(f"{mangled_head}@@") or (bare_head and bare_head in exp)):
+            sim = difflib.SequenceMatcher(None, primary_symbol, exp).ratio()
+            score = 100 + int(sim * 20)
+        elif cls_name and f"@{cls_name}@@" in exp:
+            exp_head = exp.split("@@", 1)[0].lstrip("?")
+            exp_meth = exp_head.split("@", 1)[0]
+            if meth_name in ("??0", "??1") and exp.startswith(f"{meth_name}{cls_name}@@"):
+                sim = difflib.SequenceMatcher(None, primary_symbol, exp).ratio()
+                score = 98 + int(sim * 20)
+            elif meth_low and not meth_low.startswith("?"):
+                em_low = exp_meth.lower()
+                if em_low == meth_low:
+                    score = 95
+                elif len(meth_low) >= 3 and (meth_low in em_low or em_low in meth_low):
+                    score = 82
+                else:
+                    r = difflib.SequenceMatcher(None, meth_low, em_low).ratio()
+                    if r >= 0.58:
+                        score = int(r * 78)
+        elif not primary_symbol.startswith("?") and not exp.startswith("?"):
+            if len(prim_low) >= 4 and (prim_low in exp_low or exp_low in prim_low):
+                score = 85
+            else:
+                r = difflib.SequenceMatcher(None, prim_low, exp_low).ratio()
+                if r >= 0.60:
+                    score = int(r * 80)
+        elif cls_low and cls_low in exp_low and meth_low and not meth_low.startswith("?") and meth_low in exp_low:
+            score = 75
+
+        if score > 0:
+            scored.append((score, exp))
+
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    return [sym for _sc, sym in scored[:limit]]
 
 
 def _score_typedef_layout(
@@ -1135,8 +1475,17 @@ def verify_game_dir(game_dir: Path) -> dict[str, Any]:
                 CheckResult("Qt5/libcurl", f"{dll_name}!{entry['label']}", "export", entry["required"], True, detail)
             )
         else:
+            export_cands = suggest_native_export_candidates(exports, primary, entry["label"])
             results.append(
-                CheckResult("Qt5/libcurl", f"{dll_name}!{entry['label']}", "export", entry["required"], False, f"missing {primary}")
+                CheckResult(
+                    "Qt5/libcurl",
+                    f"{dll_name}!{entry['label']}",
+                    "export",
+                    entry["required"],
+                    False,
+                    f"missing {primary}",
+                    candidates=export_cands,
+                )
             )
 
     patch_info = {
@@ -1185,7 +1534,10 @@ def verify_game_dir(game_dir: Path) -> dict[str, Any]:
                         ok = True
                         detail = f"fallback {fb_cls}::{fb_m}({fb_argc}) [{fb_detail}]"
                         break
-            results.append(CheckResult(group, target, spec["role"], spec["required"], ok, detail))
+            il2cpp_cands = [] if ok else meta.suggest_candidates(cls_name, m_name, argc)
+            results.append(
+                CheckResult(group, target, spec["role"], spec["required"], ok, detail, candidates=il2cpp_cands)
+            )
 
     groups: dict[str, dict[str, Any]] = {}
     for gname in ("Qt5/libcurl", *IL2CPP_SPECS.keys()):
@@ -1248,6 +1600,9 @@ def format_text(report: dict[str, Any], quiet: bool = False) -> str:
                 if not item["ok"]:
                     tag = "MISS" if item["required"] else "OPT-MISS"
                     lines.append(f"  [{tag}] {gname}: {item['target']} — {item['detail']}")
+                    cands = item.get("candidates") or []
+                    if cands:
+                        lines.append(f"           candidates: {', '.join(cands)}")
         return "\n".join(lines)
 
     for name in ("hgdownloadsdk.dll", "hgdownloadsdk.dll.bak"):
@@ -1272,6 +1627,10 @@ def format_text(report: dict[str, Any], quiet: bool = False) -> str:
                 mark = "MISS" if item["required"] else "OPT "
             suffix = f" ({item['detail']})" if item["detail"] else ""
             lines.append(f"  [{mark}] [{item['role']}] {item['target']}{suffix}")
+            if not item["ok"]:
+                cands = item.get("candidates") or []
+                if cands:
+                    lines.append(f"           candidates: {', '.join(cands)}")
     return "\n".join(lines)
 
 
@@ -1312,7 +1671,13 @@ def format_markdown(report: dict[str, Any]) -> str:
         lines.extend(["", f"### {gname}", "", "| Status | Role | Symbol | Detail |", "| :--- | :--- | :--- | :--- |"])
         for item in gdata["items"]:
             mark = "PASS" if item["ok"] else ("MISS" if item["required"] else "OPT-MISS")
-            lines.append(f"| {mark} | `{item['role']}` | `{item['target']}` | {item['detail']} |")
+            detail_cell = item["detail"]
+            cands = item.get("candidates") or []
+            if not item["ok"] and cands:
+                cand_hint = "candidates: " + ", ".join(f"`{c}`" for c in cands)
+                detail_cell = f"{detail_cell} — {cand_hint}" if detail_cell else cand_hint
+            detail_cell = detail_cell.replace("|", "\\|")
+            lines.append(f"| {mark} | `{item['role']}` | `{item['target']}` | {detail_cell} |")
     return "\n".join(lines)
 
 

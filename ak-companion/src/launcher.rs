@@ -39,8 +39,9 @@ use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 use crate::protocol::{
-    asset_cache_dir, bundled_cache_dir, custom_backgrounds_dir, custom_illusts_dirs,
-    encode_rel_url_path, encode_uri_component, primary_custom_illusts_dir,
+    asset_cache_dir, bundled_cache_dir, custom_backgrounds_dir, custom_bgm_dir,
+    custom_illusts_dirs, encode_rel_url_path, encode_uri_component, is_supported_bgm_ext,
+    primary_custom_illusts_dir,
 };
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -585,7 +586,7 @@ fn validate_dropped_media_source(src_path: &Path) -> Result<PathBuf, String> {
         .unwrap_or_default();
     if media_kind_for_ext(&ext).is_none() {
         return Err(format!(
-            "不支持的媒体格式 .{ext}（仅支持 PNG/JPG/WebP/GIF/MP4/WebM）"
+            "不支持的媒体格式 .{ext}（仅支持 PNG/JPG/WebP/GIF/MP4/WebM/MP3/OGG/WAV/FLAC/M4A）"
         ));
     }
     let canon = fs::canonicalize(src_path)
@@ -830,7 +831,122 @@ fn default_settings_map() -> Map<String, Value> {
     m.insert("auto_open_hud".into(), json!(false));
     m.insert("auto_open_rail".into(), json!(false));
     m.insert("auto_open_web_gm".into(), json!(false));
+    m.insert("close_to_tray".into(), json!(true));
+    m.insert("auto_companion_on_game".into(), json!(true));
+    m.insert("favorite_operators".into(), json!([]));
+    m.insert("random_fav_on_start".into(), json!(false));
+    m.insert("carousel_interval_sec".into(), json!(0));
+    m.insert("bgm_enabled".into(), json!(false));
+    m.insert("bgm_volume".into(), json!(0.45));
+    m.insert("bgm_track".into(), json!("synth_terra"));
+    m.insert("mute_bgm_in_game".into(), json!(true));
     m
+}
+
+fn sanitize_favorite_operators_array(arr: &[Value]) -> Vec<Value> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for item in arr {
+        let Some(s) = item.as_str() else {
+            continue;
+        };
+        let trimmed = s.trim();
+        if trimmed.is_empty() || trimmed.len() > 160 || trimmed.contains('\0') {
+            continue;
+        }
+        if seen.insert(trimmed.to_string()) {
+            out.push(Value::String(trimmed.to_string()));
+            if out.len() >= 200 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn sanitize_shell_and_bgm_settings(
+    settings: &mut Map<String, Value>,
+    fallback: Option<&Map<String, Value>>,
+) {
+    for (key, def) in [
+        ("close_to_tray", true),
+        ("auto_companion_on_game", true),
+        ("auto_open_rail", false),
+        ("random_fav_on_start", false),
+        ("bgm_enabled", false),
+        ("mute_bgm_in_game", true),
+    ] {
+        let val = settings
+            .get(key)
+            .and_then(|v| v.as_bool())
+            .or_else(|| fallback.and_then(|fb| fb.get(key)).and_then(|v| v.as_bool()))
+            .unwrap_or(def);
+        settings.insert(key.into(), json!(val));
+    }
+
+    let favs = if let Some(arr) = settings.get("favorite_operators").and_then(|v| v.as_array()) {
+        sanitize_favorite_operators_array(arr)
+    } else if let Some(arr) = fallback
+        .and_then(|fb| fb.get("favorite_operators"))
+        .and_then(|v| v.as_array())
+    {
+        sanitize_favorite_operators_array(arr)
+    } else {
+        Vec::new()
+    };
+    settings.insert("favorite_operators".into(), Value::Array(favs));
+
+    let parse_sec = |v: &Value| -> Option<u32> {
+        if let Some(u) = v.as_u64() {
+            Some(u.min(3600) as u32)
+        } else if let Some(i) = v.as_i64() {
+            Some(i.clamp(0, 3600) as u32)
+        } else if let Some(f) = v.as_f64() {
+            if f.is_finite() {
+                Some(f.round().clamp(0.0, 3600.0) as u32)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+    let carousel_sec = settings
+        .get("carousel_interval_sec")
+        .and_then(parse_sec)
+        .or_else(|| {
+            fallback
+                .and_then(|fb| fb.get("carousel_interval_sec"))
+                .and_then(parse_sec)
+        })
+        .unwrap_or(0);
+    settings.insert("carousel_interval_sec".into(), json!(carousel_sec));
+
+    let parse_vol = |v: &Value| -> Option<f64> {
+        v.as_f64()
+            .filter(|n| n.is_finite())
+            .map(|n| n.clamp(0.0, 1.0))
+    };
+    let bgm_vol = settings
+        .get("bgm_volume")
+        .and_then(parse_vol)
+        .or_else(|| fallback.and_then(|fb| fb.get("bgm_volume")).and_then(parse_vol))
+        .unwrap_or(0.45);
+    settings.insert("bgm_volume".into(), json!(bgm_vol));
+
+    let parse_track = |v: &Value| -> Option<String> {
+        let s = v.as_str()?.trim();
+        if s.is_empty() || s.contains('\0') {
+            return None;
+        }
+        Some(s.chars().take(256).collect())
+    };
+    let bgm_track = settings
+        .get("bgm_track")
+        .and_then(parse_track)
+        .or_else(|| fallback.and_then(|fb| fb.get("bgm_track")).and_then(parse_track))
+        .unwrap_or_else(|| "synth_terra".to_string());
+    settings.insert("bgm_track".into(), json!(bgm_track));
 }
 
 fn sanitize_hero_transform(raw: Option<&Value>, base: Option<&Value>) -> Value {
@@ -919,10 +1035,12 @@ fn merge_settings_with_defaults(existing: Option<Map<String, Value>>) -> Map<Str
     normalize_settings_mode(&mut merged, !has_explicit_mode && has_legacy_launch_mode);
     let sanitized_ht = sanitize_hero_transform(merged.get("hero_transform"), None);
     merged.insert("hero_transform".into(), sanitized_ht);
+    sanitize_shell_and_bgm_settings(&mut merged, None);
     merged
 }
 
 fn apply_settings_patch(mut base: Map<String, Value>, patch: &Map<String, Value>) -> Map<String, Value> {
+    let prev_base = base.clone();
     let prefer_launch_mode = patch.contains_key("launch_mode") && !patch.contains_key("mode");
     for (k, v) in patch {
         if k == "frida_compat" {
@@ -938,6 +1056,7 @@ fn apply_settings_patch(mut base: Map<String, Value>, patch: &Map<String, Value>
     normalize_settings_mode(&mut base, prefer_launch_mode);
     let sanitized_ht = sanitize_hero_transform(base.get("hero_transform"), None);
     base.insert("hero_transform".into(), sanitized_ht);
+    sanitize_shell_and_bgm_settings(&mut base, Some(&prev_base));
     base
 }
 
@@ -1335,6 +1454,7 @@ fn media_kind_for_ext(ext_lower: &str) -> Option<&'static str> {
     match ext_lower {
         "png" | "jpg" | "jpeg" | "webp" | "gif" => Some("image"),
         "mp4" | "webm" => Some("video"),
+        "mp3" | "ogg" | "oga" | "wav" | "flac" | "m4a" => Some("bgm"),
         _ => None,
     }
 }
@@ -1361,6 +1481,9 @@ fn scan_custom_media(repo_root: &Path) -> Vec<Value> {
         let Some(kind) = media_kind_for_ext(&ext) else {
             continue;
         };
+        if !matches!(kind, "image" | "video") {
+            continue;
+        }
         let mtime = entry
             .metadata()
             .ok()
@@ -1518,6 +1641,7 @@ pub fn build_state_payload(
         .unwrap_or(Value::Null);
 
     let custom_media = scan_custom_media(&ctx.repo_root);
+    let custom_bgms = scan_custom_bgm_tracks_in_dir(&custom_bgm_dir());
     let illust_gallery = scan_illust_gallery(&ctx.repo_root);
     let ak_cache_bytes = dir_size_bytes(&asset_cache_dir());
     let ak_client_assets_ready = detect_client_assets_ready(&exe_path, exe_exists);
@@ -1549,6 +1673,7 @@ pub fn build_state_payload(
         "settings_rev": settings_rev,
         "settings": Value::Object(settings),
         "custom_media": custom_media,
+        "custom_bgms": custom_bgms,
         "illust_gallery": illust_gallery,
         "companion": companion.to_json(),
     })
@@ -1666,7 +1791,7 @@ pub fn import_media_file(
         .and_then(|e| e.to_str())
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
-    let Some(kind) = media_kind_for_ext(&ext) else {
+    let Some(kind) = media_kind_for_ext(&ext).filter(|k| matches!(*k, "image" | "video")) else {
         return Err(format!(
             "不支持的媒体格式 .{ext}（仅支持 PNG/JPG/WebP/GIF/MP4/WebM）"
         ));
@@ -1730,7 +1855,7 @@ pub fn delete_custom_media_file(repo_root: &Path, filename: &str) -> Result<(), 
         .and_then(|e| e.to_str())
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
-    if media_kind_for_ext(&ext).is_none() {
+    if !matches!(media_kind_for_ext(&ext), Some("image" | "video")) {
         return Err("仅允许删除受支持的自定义媒体文件".to_string());
     }
 
@@ -1757,6 +1882,252 @@ pub fn delete_custom_media_file(repo_root: &Path, filename: &str) -> Result<(), 
     }
     // Unlink the verified original directory entry directly (never a canonicalized symlink target).
     fs::remove_file(&target).map_err(|e| format!("删除文件失败: {e}"))
+}
+
+fn is_windows_reserved_device_stem(stem: &str) -> bool {
+    let upper = stem.trim().to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+fn sanitize_bgm_filename_stem(raw_stem: &str) -> String {
+    let mut out = String::with_capacity(raw_stem.len());
+    let mut prev_sep = false;
+    for ch in raw_stem.chars() {
+        if ch.is_alphanumeric() || matches!(ch, '_' | '-' | '(' | ')' | '[' | ']') {
+            out.push(ch);
+            prev_sep = false;
+        } else if !prev_sep && !out.is_empty() {
+            out.push('_');
+            prev_sep = true;
+        }
+        if out.chars().count() >= 64 {
+            break;
+        }
+    }
+    let cleaned = out
+        .trim_matches(|c: char| c == '_' || c == '.' || c.is_whitespace())
+        .to_string();
+    if is_windows_reserved_device_stem(&cleaned) {
+        String::new()
+    } else {
+        cleaned
+    }
+}
+
+fn verify_custom_bgm_dir_safe(bgm_dir: &Path) -> Result<(), String> {
+    if let Some(custom_media_dir) = bgm_dir.parent() {
+        if let Some(app_dir) = custom_media_dir.parent() {
+            let is_app = app_dir
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(|n| n.eq_ignore_ascii_case("ArknightsCS"))
+                .unwrap_or(false);
+            if is_app && app_dir.exists() && is_reparse_point(app_dir) {
+                return Err("应用数据目录为重解析点，已拒绝访问自定义 BGM".to_string());
+            }
+        }
+        let is_cm = custom_media_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(|n| n.eq_ignore_ascii_case("custom_media"))
+            .unwrap_or(false);
+        if is_cm && custom_media_dir.exists() && is_reparse_point(custom_media_dir) {
+            return Err("custom_media 目录为重解析点，已拒绝访问自定义 BGM".to_string());
+        }
+    }
+    if bgm_dir.exists() && is_reparse_point(bgm_dir) {
+        return Err("自定义 BGM 目录为重解析点，已拒绝访问".to_string());
+    }
+    Ok(())
+}
+
+pub fn import_custom_bgm_file_to_dir(bgm_dir: &Path, src_path: &Path) -> Result<Value, String> {
+    let validated_src = validate_dropped_media_source(src_path)?;
+    let meta = fs::symlink_metadata(&validated_src)
+        .map_err(|e| format!("无法读取音频文件信息: {e}"))?;
+    if meta.file_type().is_symlink()
+        || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        || !meta.file_type().is_file()
+    {
+        return Err("禁止导入符号链接或重解析点音频文件".to_string());
+    }
+    if meta.len() == 0 {
+        return Err("音频文件为空".to_string());
+    }
+    if meta.len() > MAX_IMPORT_BYTES {
+        return Err("音频文件过大（上限 200 MB）".to_string());
+    }
+
+    let ext = validated_src
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !is_supported_bgm_ext(&ext) {
+        return Err(format!(
+            "不支持的音频格式 .{ext}（仅支持 MP3/OGG/WAV/FLAC/M4A）"
+        ));
+    }
+
+    verify_custom_bgm_dir_safe(bgm_dir)?;
+    fs::create_dir_all(bgm_dir).map_err(|e| format!("无法创建自定义 BGM 目录: {e}"))?;
+    verify_custom_bgm_dir_safe(bgm_dir)?;
+
+    let raw_stem = validated_src
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("bgm");
+    let clean_stem = sanitize_bgm_filename_stem(raw_stem);
+    let ts_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+
+    let base_stem = if clean_stem.is_empty() {
+        format!("bgm_{ts_ms}")
+    } else {
+        clean_stem
+    };
+
+    let mut final_stem = base_stem.clone();
+    let mut filename = format!("{final_stem}.{ext}");
+    let mut dest_path = bgm_dir.join(&filename);
+    if dest_path.exists() || fs::symlink_metadata(&dest_path).is_ok() {
+        final_stem = format!("{base_stem}_{}", ts_ms % 1_000_000);
+        filename = format!("{final_stem}.{ext}");
+        dest_path = bgm_dir.join(&filename);
+    }
+
+    fs::copy(&validated_src, &dest_path).map_err(|e| format!("复制音频文件失败: {e}"))?;
+
+    let url = format!("/custom-bgm/{}", encode_uri_component(&filename));
+    Ok(json!({
+        "id": format!("custom:{filename}"),
+        "filename": filename,
+        "name": final_stem,
+        "url": url,
+    }))
+}
+
+pub fn scan_custom_bgm_tracks_in_dir(bgm_dir: &Path) -> Vec<Value> {
+    if !bgm_dir.exists() || verify_custom_bgm_dir_safe(bgm_dir).is_err() {
+        return Vec::new();
+    }
+    let Ok(entries) = fs::read_dir(bgm_dir) else {
+        return Vec::new();
+    };
+    let mut rows: Vec<(u128, String, Value)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(sym_meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if sym_meta.file_type().is_symlink()
+            || (sym_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            || !sym_meta.file_type().is_file()
+        {
+            continue;
+        }
+        let Some(filename) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if !is_supported_bgm_ext(&ext) {
+            continue;
+        }
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(filename);
+        let mtime = sym_meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let url = format!("/custom-bgm/{}", encode_uri_component(filename));
+        rows.push((
+            mtime,
+            filename.to_string(),
+            json!({
+                "id": format!("custom:{filename}"),
+                "filename": filename,
+                "name": stem,
+                "url": url,
+            }),
+        ));
+    }
+    rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    rows.into_iter().map(|r| r.2).collect()
+}
+
+pub fn delete_custom_bgm_file_in_dir(bgm_dir: &Path, filename: &str) -> Result<(), String> {
+    if filename.is_empty()
+        || filename == "."
+        || filename == ".."
+        || filename.contains('/')
+        || filename.contains('\\')
+        || filename.contains('\0')
+        || filename.contains(':')
+    {
+        return Err("非法音频文件名".to_string());
+    }
+    let ext = Path::new(filename)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !is_supported_bgm_ext(&ext) {
+        return Err("仅允许删除受支持的自定义音频文件".to_string());
+    }
+
+    if !bgm_dir.exists() {
+        return Err("自定义 BGM 目录不存在".to_string());
+    }
+    verify_custom_bgm_dir_safe(bgm_dir)?;
+
+    let target = bgm_dir.join(filename);
+    if target.parent() != Some(bgm_dir) {
+        return Err("禁止访问自定义 BGM 目录外文件".to_string());
+    }
+    let sym_meta = fs::symlink_metadata(&target).map_err(|_| "目标音频文件不存在".to_string())?;
+    if sym_meta.file_type().is_symlink()
+        || (sym_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    {
+        return Err("拒绝删除符号链接或重解析点条目".to_string());
+    }
+    if !sym_meta.file_type().is_file() {
+        return Err("目标不是常规音频文件".to_string());
+    }
+    fs::remove_file(&target).map_err(|e| format!("删除音频文件失败: {e}"))
 }
 
 // ---------------------------------------------------------------------------
@@ -2834,6 +3205,153 @@ fn try_cached_voice(
     Some((resolved_lang, base_url, manifest))
 }
 
+#[derive(Debug, Clone)]
+struct CachedOfficialBgm {
+    bgm_id: String,
+    safe_id: String,
+    name: String,
+    category: String,
+    url: String,
+}
+
+fn read_bgm_manifest(dir: &Path) -> Option<(Value, String)> {
+    if is_reparse_point(dir) {
+        return None;
+    }
+    let mf_path = dir.join("manifest.json");
+    if is_reparse_point(&mf_path) {
+        return None;
+    }
+    let raw = fs::read_to_string(&mf_path).ok()?;
+    let val: Value = serde_json::from_str(&raw).ok()?;
+    if let Some(ver) = val.get("schema").or_else(|| val.get("schema_version")) {
+        if ver.as_u64() != Some(1) {
+            return None;
+        }
+    }
+    if val.get("kind").and_then(|v| v.as_str()) != Some("bgm") {
+        return None;
+    }
+    let audio_file = val
+        .get("audio_file")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && is_safe_manifest_filename(s))?
+        .to_string();
+    let audio_path = dir.join(&audio_file);
+    if is_reparse_point(&audio_path) {
+        return None;
+    }
+    let meta = fs::metadata(&audio_path).ok()?;
+    if !meta.is_file() || meta.len() == 0 {
+        return None;
+    }
+    Some((val, audio_file))
+}
+
+fn try_cached_bgm(cache_dir: &Path, bgm_id: &str) -> Option<CachedOfficialBgm> {
+    let safe_id = compute_safe_id(bgm_id);
+    if !is_safe_manifest_filename(&safe_id) {
+        return None;
+    }
+    let dir = cache_dir.join("bgms").join(&safe_id);
+    let (manifest, audio_file) = read_bgm_manifest(&dir)?;
+    let url = rel_to_cache_url(&format!("bgms/{safe_id}/{audio_file}"), false).ok()?;
+    let resolved_id = manifest
+        .get("bgm_id")
+        .or_else(|| manifest.get("id"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(bgm_id)
+        .to_string();
+    let name = manifest
+        .get("name")
+        .or_else(|| manifest.get("title"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&resolved_id)
+        .to_string();
+    let category = manifest
+        .get("category")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    Some(CachedOfficialBgm {
+        bgm_id: resolved_id,
+        safe_id,
+        name,
+        category,
+        url,
+    })
+}
+
+fn scan_cached_official_bgms(cache_dir: &Path) -> Vec<CachedOfficialBgm> {
+    if verify_cache_root_safe(cache_dir).is_err() {
+        return Vec::new();
+    }
+    let bgms_root = cache_dir.join("bgms");
+    if !bgms_root.exists() || is_reparse_point(&bgms_root) {
+        return Vec::new();
+    }
+    let Ok(entries) = fs::read_dir(&bgms_root) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        if !dir.is_dir() || is_reparse_point(&dir) {
+            continue;
+        }
+        let Some(safe_id) = dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| is_safe_manifest_filename(s))
+        else {
+            continue;
+        };
+        let Some((manifest, audio_file)) = read_bgm_manifest(&dir) else {
+            continue;
+        };
+        let Ok(url) = rel_to_cache_url(&format!("bgms/{safe_id}/{audio_file}"), false) else {
+            continue;
+        };
+        let bgm_id = manifest
+            .get("bgm_id")
+            .or_else(|| manifest.get("id"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && is_safe_asset_id(s))
+            .unwrap_or(safe_id)
+            .to_string();
+        let name = manifest
+            .get("name")
+            .or_else(|| manifest.get("title"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&bgm_id)
+            .to_string();
+        let category = manifest
+            .get("category")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        out.push(CachedOfficialBgm {
+            bgm_id,
+            safe_id: safe_id.to_string(),
+            name,
+            category,
+            url,
+        });
+    }
+    out.sort_by(|a, b| a.bgm_id.cmp(&b.bgm_id));
+    out
+}
+
 fn detect_client_assets_ready(exe_path: &str, exe_exists: bool) -> bool {
     if !exe_exists || exe_path.trim().is_empty() {
         return false;
@@ -2973,7 +3491,7 @@ fn build_bundled_catalog(repo_root: &Path) -> (Vec<Value>, Vec<Value>) {
     (dynchars, home_bgs)
 }
 
-const VERIFIED_CACHE_BUCKETS: [&str; 4] = ["dynchars", "chararts", "homebgs", "voices"];
+const VERIFIED_CACHE_BUCKETS: [&str; 5] = ["dynchars", "chararts", "homebgs", "voices", "bgms"];
 
 fn verify_cache_root_safe(cache_dir: &Path) -> Result<(), String> {
     if let Some(parent) = cache_dir.parent() {
@@ -3212,6 +3730,91 @@ fn run_asset_extractor(
         .or_else(|| stdout_str.lines().rev().find(|l| !l.trim().is_empty()))
         .unwrap_or("资源提取脚本未返回有效 JSON");
     Err(detail.to_string())
+}
+
+fn run_bgm_extractor_args_once(
+    ctx: &LauncherContext,
+    args: &[String],
+) -> Result<(Value, String), (String, String)> {
+    let repo_root = &ctx.repo_root;
+    let py_exe = resolve_python_exe(repo_root, true).map_err(|e| (e.clone(), e))?;
+    let script = repo_root.join("scripts").join("extract-ak-assets.py");
+    if !script.is_file() {
+        let msg = "未找到 scripts/extract-ak-assets.py 资源提取脚本".to_string();
+        return Err((msg.clone(), msg));
+    }
+
+    let child = Command::new(&py_exe)
+        .current_dir(repo_root)
+        .env("PYTHONIOENCODING", "utf-8")
+        .env("PYTHONUTF8", "1")
+        .arg(&script)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|e| {
+            let msg = format!("启动 BGM 资源提取进程失败: {e}");
+            (msg.clone(), msg)
+        })?;
+    let child_pid = child.id();
+    ctx.child_tracker.register_transient(&child);
+    let output_res = child.wait_with_output();
+    ctx.child_tracker.unregister_transient(child_pid);
+    let output = output_res.map_err(|e| {
+        let msg = format!("等待 BGM 资源提取进程失败: {e}");
+        (msg.clone(), msg)
+    })?;
+
+    let stdout_str = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr_str = String::from_utf8_lossy(&output.stderr).to_string();
+
+    if let Ok(val) = parse_json_stdout(&stdout_str) {
+        if val.get("ok").and_then(|v| v.as_bool()).unwrap_or(output.status.success()) {
+            return Ok((val, stderr_str));
+        }
+        let err_msg = val
+            .get("error")
+            .and_then(|v| v.as_str())
+            .or_else(|| val.get("message").and_then(|v| v.as_str()))
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| "BGM 资源提取器返回失败".to_string());
+        return Err((err_msg, stderr_str));
+    }
+
+    let detail = stderr_str
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .or_else(|| stdout_str.lines().rev().find(|l| !l.trim().is_empty()))
+        .unwrap_or("BGM 提取脚本未返回有效 JSON")
+        .to_string();
+    Err((detail, stderr_str))
+}
+
+fn run_bgm_extractor_with_fallbacks(
+    ctx: &LauncherContext,
+    attempts: &[Vec<String>],
+) -> Result<Value, String> {
+    let mut last_err = "BGM 资源提取调用失败".to_string();
+    for (idx, args) in attempts.iter().enumerate() {
+        match run_bgm_extractor_args_once(ctx, args) {
+            Ok((val, _)) => return Ok(val),
+            Err((err, stderr_raw)) => {
+                last_err = err;
+                let is_cli_flag_mismatch = stderr_raw.contains("unrecognized arguments")
+                    || stderr_raw.contains("arguments are required")
+                    || stderr_raw.contains("invalid choice");
+                if !is_cli_flag_mismatch || idx + 1 >= attempts.len() {
+                    break;
+                }
+            }
+        }
+    }
+    Err(last_err)
 }
 
 // ---------------------------------------------------------------------------
@@ -3712,7 +4315,8 @@ pub fn dispatch_launcher_ipc<F>(
                 }
             });
         }
-        "import_dropped_file" | "ak_import_dropped_media" => {
+        "import_dropped_file" | "ak_import_dropped_media" | "import_dropped_bgm" => {
+            let is_explicit_bgm_cmd = kind == "import_dropped_bgm";
             let path_str = msg
                 .get("path")
                 .and_then(|v| v.as_str())
@@ -3725,17 +4329,68 @@ pub fn dispatch_launcher_ipc<F>(
             let target = msg
                 .get("target")
                 .and_then(|v| v.as_str())
-                .unwrap_or("auto")
+                .unwrap_or(if is_explicit_bgm_cmd { "bgm" } else { "auto" })
                 .to_string();
             thread::spawn(move || {
-                let verified = ctx.consume_drop_token(drop_token.as_deref(), &path_str);
-                let res = verified
-                    .and_then(|verified_path| import_media_file(&ctx.repo_root, &verified_path, &target));
-                match res {
+                let verified = match ctx.consume_drop_token(drop_token.as_deref(), &path_str) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        emit(LauncherEffect::Push(json!({
+                            "type": "media_imported",
+                            "reqId": req_id,
+                            "req_id": req_id,
+                            "ok": false,
+                            "target": target,
+                            "message": err,
+                            "error": err,
+                        })));
+                        return;
+                    }
+                };
+                let ext = verified
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|s| s.to_ascii_lowercase())
+                    .unwrap_or_default();
+                if is_supported_bgm_ext(&ext) || target.eq_ignore_ascii_case("bgm") {
+                    match import_custom_bgm_file_to_dir(&custom_bgm_dir(), &verified) {
+                        Ok(track) => {
+                            emit(LauncherEffect::Push(json!({
+                                "type": "media_imported",
+                                "reqId": req_id,
+                                "req_id": req_id,
+                                "ok": true,
+                                "target": "bgm",
+                                "id": track["id"],
+                                "filename": track["filename"],
+                                "name": track["name"],
+                                "url": track["url"],
+                                "kind": "bgm",
+                                "track": track,
+                            })));
+                        }
+                        Err(err) => {
+                            emit(LauncherEffect::Push(json!({
+                                "type": "media_imported",
+                                "reqId": req_id,
+                                "req_id": req_id,
+                                "ok": false,
+                                "target": "bgm",
+                                "kind": "bgm",
+                                "message": err,
+                                "error": err,
+                            })));
+                        }
+                    }
+                    return;
+                }
+
+                match import_media_file(&ctx.repo_root, &verified, &target) {
                     Ok((filename, url, kind, eff_target)) => {
                         emit(LauncherEffect::Push(json!({
                             "type": "media_imported",
                             "reqId": req_id,
+                            "req_id": req_id,
                             "ok": true,
                             "target": eff_target,
                             "filename": filename,
@@ -3747,6 +4402,7 @@ pub fn dispatch_launcher_ipc<F>(
                         emit(LauncherEffect::Push(json!({
                             "type": "media_imported",
                             "reqId": req_id,
+                            "req_id": req_id,
                             "ok": false,
                             "target": target,
                             "message": err,
@@ -5253,6 +5909,394 @@ pub fn dispatch_launcher_ipc<F>(
                 }
             });
         }
+        "list_bgm_tracks" | "ak_list_bgm_tracks" => {
+            thread::spawn(move || {
+                let custom_tracks = scan_custom_bgm_tracks_in_dir(&custom_bgm_dir());
+                let cache_dir = asset_cache_dir();
+                let _cache_guard = ctx.asset_cache_rw.read().ok();
+                let cached_list = scan_cached_official_bgms(&cache_dir);
+
+                let mut by_bgm_id: HashMap<String, CachedOfficialBgm> = HashMap::new();
+                let mut by_safe_id: HashMap<String, CachedOfficialBgm> = HashMap::new();
+                for item in &cached_list {
+                    by_bgm_id.insert(item.bgm_id.clone(), item.clone());
+                    by_safe_id.insert(item.safe_id.clone(), item.clone());
+                }
+
+                let mut official_tracks: Vec<Value> = Vec::new();
+                let mut seen_bgm_ids: HashSet<String> = HashSet::new();
+
+                let settings = load_settings_map(&ctx);
+                let (exe_path, exe_exists) = discover_exe_path(&ctx.repo_root, &settings);
+                if exe_exists && !exe_path.trim().is_empty() {
+                    let cache_str = cache_dir.to_string_lossy().to_string();
+                    let attempts = vec![
+                        vec![
+                            "list-bgms".to_string(),
+                            "--exe".to_string(),
+                            exe_path.clone(),
+                        ],
+                        vec![
+                            "list-bgms".to_string(),
+                            "--exe".to_string(),
+                            exe_path.clone(),
+                            "--cache-dir".to_string(),
+                            cache_str.clone(),
+                        ],
+                        vec![
+                            "list-bgms".to_string(),
+                            "--game-dir".to_string(),
+                            exe_path.clone(),
+                            "--cache-dir".to_string(),
+                            cache_str,
+                        ],
+                    ];
+                    if let Ok(val) = run_bgm_extractor_with_fallbacks(&ctx, &attempts) {
+                        let arr_opt = val
+                            .get("official_tracks")
+                            .or_else(|| val.get("tracks"))
+                            .or_else(|| val.get("bgms"))
+                            .or_else(|| val.get("items"))
+                            .and_then(|v| v.as_array());
+                        if let Some(arr) = arr_opt {
+                            for entry in arr {
+                                let raw_id = entry
+                                    .get("bgm_id")
+                                    .or_else(|| entry.get("id"))
+                                    .and_then(|v| v.as_str())
+                                    .map(str::trim)
+                                    .unwrap_or("");
+                                let clean_id = raw_id.strip_prefix("ak:").unwrap_or(raw_id);
+                                if !is_safe_asset_id(clean_id) || !seen_bgm_ids.insert(clean_id.to_string()) {
+                                    continue;
+                                }
+                                let safe_id = compute_safe_id(clean_id);
+                                let cached_hit = by_bgm_id
+                                    .get(clean_id)
+                                    .or_else(|| by_safe_id.get(&safe_id));
+                                let name = entry
+                                    .get("name")
+                                    .or_else(|| entry.get("title"))
+                                    .or_else(|| entry.get("label"))
+                                    .and_then(|v| v.as_str())
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .or_else(|| cached_hit.map(|c| c.name.as_str()))
+                                    .unwrap_or(clean_id);
+                                let category = entry
+                                    .get("category")
+                                    .or_else(|| entry.get("group"))
+                                    .and_then(|v| v.as_str())
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .or_else(|| cached_hit.map(|c| c.category.as_str()))
+                                    .unwrap_or("");
+                                let (is_cached, url_val) = match cached_hit {
+                                    Some(c) => (true, json!(c.url)),
+                                    None => (false, Value::Null),
+                                };
+                                official_tracks.push(json!({
+                                    "id": format!("ak:{clean_id}"),
+                                    "bgm_id": clean_id,
+                                    "name": name,
+                                    "category": category,
+                                    "cached": is_cached,
+                                    "url": url_val,
+                                }));
+                            }
+                        }
+                    }
+                }
+
+                for cached in cached_list {
+                    if seen_bgm_ids.insert(cached.bgm_id.clone()) {
+                        official_tracks.push(json!({
+                            "id": format!("ak:{}", cached.bgm_id),
+                            "bgm_id": cached.bgm_id,
+                            "name": cached.name,
+                            "category": cached.category,
+                            "cached": true,
+                            "url": cached.url,
+                        }));
+                    }
+                }
+
+                emit(LauncherEffect::Push(json!({
+                    "type": "bgm_tracks_result",
+                    "reqId": req_id,
+                    "req_id": req_id,
+                    "ok": true,
+                    "custom_tracks": custom_tracks,
+                    "official_tracks": official_tracks,
+                })));
+                emit(LauncherEffect::Push(json!({
+                    "type": "bgm_tracks_list",
+                    "reqId": req_id,
+                    "req_id": req_id,
+                    "ok": true,
+                    "custom_tracks": custom_tracks,
+                    "official_tracks": official_tracks,
+                })));
+            });
+        }
+        "pick_bgm_file" | "ak_pick_bgm_file" => {
+            thread::spawn(move || {
+                let picked = open_native_file_dialog(
+                    "选择自定义背景音乐 (MP3/OGG/WAV/FLAC/M4A)",
+                    &[
+                        (
+                            "音频文件 (*.mp3;*.ogg;*.oga;*.wav;*.flac;*.m4a)",
+                            "*.mp3;*.ogg;*.oga;*.wav;*.flac;*.m4a",
+                        ),
+                    ],
+                    None,
+                );
+                match picked {
+                    Some(path) => match import_custom_bgm_file_to_dir(&custom_bgm_dir(), &path) {
+                        Ok(track) => {
+                            emit(LauncherEffect::Push(json!({
+                                "type": "bgm_imported",
+                                "reqId": req_id,
+                                "req_id": req_id,
+                                "ok": true,
+                                "cancelled": false,
+                                "id": track["id"],
+                                "filename": track["filename"],
+                                "name": track["name"],
+                                "url": track["url"],
+                                "track": track,
+                            })));
+                        }
+                        Err(err) => {
+                            emit(LauncherEffect::Push(json!({
+                                "type": "bgm_imported",
+                                "reqId": req_id,
+                                "req_id": req_id,
+                                "ok": false,
+                                "cancelled": false,
+                                "error": err,
+                                "message": err,
+                            })));
+                        }
+                    },
+                    None => {
+                        emit(LauncherEffect::Push(json!({
+                            "type": "bgm_imported",
+                            "reqId": req_id,
+                            "req_id": req_id,
+                            "ok": false,
+                            "cancelled": true,
+                        })));
+                    }
+                }
+            });
+        }
+        "delete_custom_bgm" | "ak_delete_custom_bgm" | "delete_bgm_file" | "delete_bgm_track" => {
+            let filename = msg
+                .get("filename")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    msg.get("id")
+                        .or_else(|| msg.get("track"))
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| s.trim().strip_prefix("custom:"))
+                        .map(|s| s.to_string())
+                })
+                .unwrap_or_default();
+            thread::spawn(move || match delete_custom_bgm_file_in_dir(&custom_bgm_dir(), &filename) {
+                Ok(()) => {
+                    emit(LauncherEffect::Push(json!({
+                        "type": "bgm_deleted",
+                        "reqId": req_id,
+                        "req_id": req_id,
+                        "ok": true,
+                        "filename": filename,
+                    })));
+                }
+                Err(err) => {
+                    emit(LauncherEffect::Push(json!({
+                        "type": "bgm_deleted",
+                        "reqId": req_id,
+                        "req_id": req_id,
+                        "ok": false,
+                        "filename": filename,
+                        "error": err,
+                        "message": err,
+                    })));
+                }
+            });
+        }
+        "extract_ak_bgm" | "ak_extract_ak_bgm" => {
+            let raw_id = msg
+                .get("bgm_id")
+                .or_else(|| msg.get("id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let bgm_id = raw_id.strip_prefix("ak:").unwrap_or(raw_id).trim().to_string();
+            let force = msg.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+            thread::spawn(move || {
+                if !is_safe_asset_id(&bgm_id) {
+                    let err = "非法的官方 BGM ID".to_string();
+                    emit(LauncherEffect::Push(json!({
+                        "type": "ak_bgm_extracted",
+                        "reqId": req_id,
+                        "req_id": req_id,
+                        "ok": false,
+                        "bgm_id": bgm_id,
+                        "name": "",
+                        "url": Value::Null,
+                        "error": err,
+                        "message": err,
+                    })));
+                    return;
+                }
+
+                let cache_dir = asset_cache_dir();
+                let _cache_guard = ctx.asset_cache_rw.read().ok();
+                let canonical_key = format!("bgm:{}", compute_safe_id(&bgm_id));
+                let key_lock = ctx.lock_for_asset_key(&canonical_key);
+                let _key_guard = key_lock.lock().ok();
+                let _proc_lock = acquire_asset_key_file_lock(&cache_dir, &canonical_key).ok();
+
+                if !force {
+                    if let Some(hit) = try_cached_bgm(&cache_dir, &bgm_id) {
+                        emit(LauncherEffect::Push(json!({
+                            "type": "ak_bgm_extracted",
+                            "reqId": req_id,
+                            "req_id": req_id,
+                            "ok": true,
+                            "id": format!("ak:{bgm_id}"),
+                            "bgm_id": bgm_id,
+                            "safe_id": hit.safe_id,
+                            "cached": true,
+                            "name": hit.name,
+                            "url": hit.url,
+                            "error": Value::Null,
+                        })));
+                        return;
+                    }
+                }
+
+                let settings = load_settings_map(&ctx);
+                let (exe_path, exe_exists) = discover_exe_path(&ctx.repo_root, &settings);
+                if !exe_exists || exe_path.trim().is_empty() {
+                    let err = "尚未配置有效的 Arknights.exe 路径".to_string();
+                    emit(LauncherEffect::Push(json!({
+                        "type": "ak_bgm_extracted",
+                        "reqId": req_id,
+                        "req_id": req_id,
+                        "ok": false,
+                        "bgm_id": bgm_id,
+                        "name": "",
+                        "url": Value::Null,
+                        "error": err,
+                        "message": err,
+                    })));
+                    return;
+                }
+
+                if let Err(err) = verify_cache_root_safe(&cache_dir) {
+                    emit(LauncherEffect::Push(json!({
+                        "type": "ak_bgm_extracted",
+                        "reqId": req_id,
+                        "req_id": req_id,
+                        "ok": false,
+                        "bgm_id": bgm_id,
+                        "name": "",
+                        "url": Value::Null,
+                        "error": err,
+                        "message": err,
+                    })));
+                    return;
+                }
+                let _ = fs::create_dir_all(&cache_dir);
+                let cache_str = cache_dir.to_string_lossy().to_string();
+
+                let mut primary = vec![
+                    "extract-bgm".to_string(),
+                    "--exe".to_string(),
+                    exe_path.clone(),
+                    "--id".to_string(),
+                    bgm_id.clone(),
+                    "--cache-dir".to_string(),
+                    cache_str.clone(),
+                ];
+                let mut fallback = vec![
+                    "extract-bgm".to_string(),
+                    "--game-dir".to_string(),
+                    exe_path,
+                    "--id".to_string(),
+                    bgm_id.clone(),
+                    "--cache-dir".to_string(),
+                    cache_str,
+                ];
+                if force {
+                    primary.push("--force".to_string());
+                    fallback.push("--force".to_string());
+                }
+
+                match run_bgm_extractor_with_fallbacks(&ctx, &[primary, fallback]) {
+                    Ok(val) => {
+                        if let Some(hit) = try_cached_bgm(&cache_dir, &bgm_id) {
+                            let name = val
+                                .get("name")
+                                .or_else(|| val.get("title"))
+                                .and_then(|v| v.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or(&hit.name)
+                                .to_string();
+                            let cached = val
+                                .get("cached")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false);
+                            emit(LauncherEffect::Push(json!({
+                                "type": "ak_bgm_extracted",
+                                "reqId": req_id,
+                                "req_id": req_id,
+                                "ok": true,
+                                "id": format!("ak:{bgm_id}"),
+                                "bgm_id": bgm_id,
+                                "safe_id": hit.safe_id,
+                                "cached": cached,
+                                "name": name,
+                                "url": hit.url,
+                                "error": Value::Null,
+                            })));
+                        } else {
+                            let err = "提取完成但未生成有效的 BGM manifest 或音频文件".to_string();
+                            emit(LauncherEffect::Push(json!({
+                                "type": "ak_bgm_extracted",
+                                "reqId": req_id,
+                                "req_id": req_id,
+                                "ok": false,
+                                "bgm_id": bgm_id,
+                                "name": "",
+                                "url": Value::Null,
+                                "error": err,
+                                "message": err,
+                            })));
+                        }
+                    }
+                    Err(err) => {
+                        emit(LauncherEffect::Push(json!({
+                            "type": "ak_bgm_extracted",
+                            "reqId": req_id,
+                            "req_id": req_id,
+                            "ok": false,
+                            "bgm_id": bgm_id,
+                            "name": "",
+                            "url": Value::Null,
+                            "error": err,
+                            "message": err,
+                        })));
+                    }
+                }
+            });
+        }
         _ => {}
     }
 }
@@ -5921,5 +6965,159 @@ mod tests {
         assert_eq!(s2["voice_volume"], json!(0.42));
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn tray_favorites_carousel_and_bgm_settings_defaults_and_clamps() {
+        // Legacy settings get all new defaults automatically
+        let mut legacy = Map::new();
+        legacy.insert("theme".into(), json!("sky_academy"));
+        let merged = merge_settings_with_defaults(Some(legacy));
+        assert_eq!(merged["close_to_tray"], json!(true));
+        assert_eq!(merged["auto_companion_on_game"], json!(true));
+        assert_eq!(merged["auto_open_rail"], json!(false));
+        assert_eq!(merged["favorite_operators"], json!([]));
+        assert_eq!(merged["random_fav_on_start"], json!(false));
+        assert_eq!(merged["carousel_interval_sec"], json!(0));
+        assert_eq!(merged["bgm_enabled"], json!(false));
+        assert_eq!(merged["bgm_volume"], json!(0.45));
+        assert_eq!(merged["bgm_track"], json!("synth_terra"));
+        assert_eq!(merged["mute_bgm_in_game"], json!(true));
+
+        // Out-of-range values clamp cleanly and favorite_operators caps at 200 unique items
+        let mut fav_input: Vec<Value> = Vec::new();
+        fav_input.push(json!("  char_1037_amiya3  "));
+        fav_input.push(json!("char_1037_amiya3")); // duplicate
+        fav_input.push(json!("")); // empty
+        for idx in 0..250 {
+            fav_input.push(json!(format!("char_{idx:04}_op")));
+        }
+
+        let mut patch = Map::new();
+        patch.insert("close_to_tray".into(), json!(false));
+        patch.insert("auto_companion_on_game".into(), json!(false));
+        patch.insert("auto_open_rail".into(), json!(true));
+        patch.insert("favorite_operators".into(), Value::Array(fav_input));
+        patch.insert("random_fav_on_start".into(), json!(true));
+        patch.insert("carousel_interval_sec".into(), json!(99999));
+        patch.insert("bgm_enabled".into(), json!(true));
+        patch.insert("bgm_volume".into(), json!(2.5));
+        patch.insert("bgm_track".into(), json!("custom:lone_trail.flac"));
+        patch.insert("mute_bgm_in_game".into(), json!(false));
+
+        let applied = apply_settings_patch(merged, &patch);
+        assert_eq!(applied["close_to_tray"], json!(false));
+        assert_eq!(applied["auto_companion_on_game"], json!(false));
+        assert_eq!(applied["auto_open_rail"], json!(true));
+        assert_eq!(applied["favorite_operators"].as_array().unwrap().len(), 200);
+        assert_eq!(applied["favorite_operators"][0], json!("char_1037_amiya3"));
+        assert_eq!(applied["random_fav_on_start"], json!(true));
+        assert_eq!(applied["carousel_interval_sec"], json!(3600));
+        assert_eq!(applied["bgm_enabled"], json!(true));
+        assert_eq!(applied["bgm_volume"], json!(1.0));
+        assert_eq!(applied["bgm_track"], json!("custom:lone_trail.flac"));
+        assert_eq!(applied["mute_bgm_in_game"], json!(false));
+
+        let mut low_patch = Map::new();
+        low_patch.insert("carousel_interval_sec".into(), json!(-30));
+        low_patch.insert("bgm_volume".into(), json!(-0.5));
+        let clamped_low = apply_settings_patch(applied, &low_patch);
+        assert_eq!(clamped_low["carousel_interval_sec"], json!(0));
+        assert_eq!(clamped_low["bgm_volume"], json!(0.0));
+    }
+
+    #[test]
+    fn custom_bgm_import_scan_delete_and_cached_bgm_manifest_validation() {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = env::temp_dir().join(format!("akcs_bgm_test_{ts}"));
+        let bgm_dir = base.join("ArknightsCS").join("custom_media").join("bgm");
+        let cache_dir = base.join("ArknightsCS").join("asset_cache");
+        fs::create_dir_all(&base).unwrap();
+
+        let src_audio = base.join("Lone Trail Theme.mp3");
+        fs::write(&src_audio, b"ID3_FAKE_AUDIO_PAYLOAD").unwrap();
+
+        // Drop token minting accepts audio files
+        let ctx = LauncherContext::new(base.clone(), None);
+        let (tok, canon_paths) = ctx.mint_drop_token(&[src_audio.clone()]).unwrap();
+        assert_eq!(canon_paths.len(), 1);
+        let consumed = ctx
+            .consume_drop_token(Some(&tok), &src_audio.to_string_lossy())
+            .unwrap();
+
+        // Import into custom_media/bgm
+        let track = import_custom_bgm_file_to_dir(&bgm_dir, &consumed).unwrap();
+        assert_eq!(track["filename"], json!("Lone_Trail_Theme.mp3"));
+        assert_eq!(track["id"], json!("custom:Lone_Trail_Theme.mp3"));
+        assert_eq!(track["name"], json!("Lone_Trail_Theme"));
+        assert_eq!(track["url"], json!("/custom-bgm/Lone_Trail_Theme.mp3"));
+
+        let listed = scan_custom_bgm_tracks_in_dir(&bgm_dir);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0]["id"], json!("custom:Lone_Trail_Theme.mp3"));
+
+        // Path traversal delete must fail; valid delete removes file
+        assert!(delete_custom_bgm_file_in_dir(&bgm_dir, "../Lone Trail Theme.mp3").is_err());
+        delete_custom_bgm_file_in_dir(&bgm_dir, "Lone_Trail_Theme.mp3").unwrap();
+        assert!(scan_custom_bgm_tracks_in_dir(&bgm_dir).is_empty());
+
+        // Cached official BGM manifest validation & cache clear
+        let bgm_cache_item = cache_dir.join("bgms").join("m_sys_void");
+        fs::create_dir_all(&bgm_cache_item).unwrap();
+        fs::write(bgm_cache_item.join("m_sys_void.ogg"), b"OggS_BGM_BYTES").unwrap();
+        fs::write(
+            bgm_cache_item.join("manifest.json"),
+            json!({
+                "schema_version": 1,
+                "kind": "bgm",
+                "bgm_id": "m_sys_void",
+                "name": "Void Theme",
+                "category": "lobby",
+                "audio_file": "m_sys_void.ogg"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let hit = try_cached_bgm(&cache_dir, "m_sys_void").unwrap();
+        assert_eq!(hit.url, "/cache/bgms/m_sys_void/m_sys_void.ogg");
+        assert_eq!(hit.name, "Void Theme");
+        assert_eq!(scan_cached_official_bgms(&cache_dir).len(), 1);
+
+        let (freed, rem) = clear_asset_cache_dir(&cache_dir).unwrap();
+        assert!(freed > 0);
+        assert_eq!(rem, 0);
+
+        ctx.shutdown_children();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn companion_allowlist_blocks_all_bgm_and_quit_privileged_commands() {
+        for forbidden in [
+            "quit_app",
+            "ak_quit_app",
+            "win_close",
+            "window_close",
+            "list_bgm_tracks",
+            "ak_list_bgm_tracks",
+            "pick_bgm_file",
+            "ak_pick_bgm_file",
+            "delete_custom_bgm",
+            "ak_delete_custom_bgm",
+            "delete_bgm_file",
+            "delete_bgm_track",
+            "import_dropped_bgm",
+            "extract_ak_bgm",
+            "ak_extract_ak_bgm",
+        ] {
+            assert!(
+                !is_companion_allowlisted_action(forbidden),
+                "{forbidden} must NOT be allowed on CompanionIpc"
+            );
+        }
     }
 }

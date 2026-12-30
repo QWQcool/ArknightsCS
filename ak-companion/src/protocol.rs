@@ -65,6 +65,21 @@ pub fn custom_backgrounds_dir(repo_root: &Path) -> PathBuf {
     repo_root.join("ak-companion").join("custom_backgrounds")
 }
 
+/// Returns `%LOCALAPPDATA%\ArknightsCS\custom_media\bgm` used for user-imported BGM tracks.
+pub fn custom_bgm_dir() -> PathBuf {
+    let base = env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(env::temp_dir);
+    base.join("ArknightsCS").join("custom_media").join("bgm")
+}
+
+pub fn is_supported_bgm_ext(ext_lower: &str) -> bool {
+    matches!(
+        ext_lower,
+        "mp3" | "ogg" | "oga" | "wav" | "flac" | "m4a"
+    )
+}
+
 /// Returns `%LOCALAPPDATA%\ArknightsCS\asset_cache` used for on-demand extracted
 /// official Arknights Spine models, static portraits, home backgrounds, and voice clips.
 pub fn asset_cache_dir() -> PathBuf {
@@ -204,6 +219,39 @@ fn is_reparse_or_symlink(path: &Path) -> bool {
     }
 }
 
+const ALLOWED_CACHE_BUCKETS: [&str; 5] = ["dynchars", "chararts", "homebgs", "voices", "bgms"];
+
+fn is_allowed_cache_bucket(bucket: &str) -> bool {
+    ALLOWED_CACHE_BUCKETS.contains(&bucket)
+}
+
+fn is_custom_bgm_ancestry_safe(bgm_dir: &Path) -> bool {
+    if is_reparse_or_symlink(bgm_dir) {
+        return false;
+    }
+    if let Some(custom_media_dir) = bgm_dir.parent() {
+        let is_cm = custom_media_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(|n| n.eq_ignore_ascii_case("custom_media"))
+            .unwrap_or(false);
+        if is_cm && is_reparse_or_symlink(custom_media_dir) {
+            return false;
+        }
+        if let Some(app_dir) = custom_media_dir.parent() {
+            let is_app = app_dir
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(|n| n.eq_ignore_ascii_case("ArknightsCS"))
+                .unwrap_or(false);
+            if is_app && is_reparse_or_symlink(app_dir) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 fn has_valid_manifest_v1(dir: &Path) -> bool {
     if is_reparse_or_symlink(dir) {
         return false;
@@ -219,6 +267,32 @@ fn has_valid_manifest_v1(dir: &Path) -> bool {
         return false;
     };
     val.get("schema_version").and_then(|v| v.as_u64()) == Some(1)
+}
+
+fn valid_bgm_manifest_audio_file(dir: &Path) -> Option<String> {
+    if is_reparse_or_symlink(dir) {
+        return None;
+    }
+    let manifest_path = dir.join("manifest.json");
+    if is_reparse_or_symlink(&manifest_path) {
+        return None;
+    }
+    let raw = fs::read_to_string(&manifest_path).ok()?;
+    let val = serde_json::from_str::<Value>(&raw).ok()?;
+    if let Some(ver) = val.get("schema").or_else(|| val.get("schema_version")) {
+        if ver.as_u64() != Some(1) {
+            return None;
+        }
+    }
+    if val.get("kind").and_then(|v| v.as_str()) != Some("bgm") {
+        return None;
+    }
+    let audio_file = val
+        .get("audio_file")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && is_safe_segment(s))?;
+    Some(audio_file.to_string())
 }
 
 fn resolve_contained_file(base_dir: &Path, rel_segments: &[&str]) -> Result<Option<PathBuf>, ()> {
@@ -515,13 +589,24 @@ pub fn handle_aklauncher_request(
     repo_root: &Path,
     req: Request<Vec<u8>>,
 ) -> Response<Cow<'static, [u8]>> {
-    handle_aklauncher_request_with_cache(repo_root, &asset_cache_dir(), req)
+    handle_aklauncher_request_with_dirs(repo_root, &asset_cache_dir(), &custom_bgm_dir(), req)
 }
 
 /// Custom protocol handler with explicit `cache_dir` (for `/cache/<rest>` routing & isolated tests).
+#[cfg(test)]
 pub fn handle_aklauncher_request_with_cache(
     repo_root: &Path,
     cache_dir: &Path,
+    req: Request<Vec<u8>>,
+) -> Response<Cow<'static, [u8]>> {
+    handle_aklauncher_request_with_dirs(repo_root, cache_dir, &custom_bgm_dir(), req)
+}
+
+/// Custom protocol handler with explicit `cache_dir` and `bgm_dir`.
+pub fn handle_aklauncher_request_with_dirs(
+    repo_root: &Path,
+    cache_dir: &Path,
+    bgm_dir: &Path,
     req: Request<Vec<u8>>,
 ) -> Response<Cow<'static, [u8]>> {
     let raw_path = req.uri().path();
@@ -550,6 +635,19 @@ pub fn handle_aklauncher_request_with_cache(
     let resolved: Result<Option<PathBuf>, ()> = match segments.as_slice() {
         ["custom", filename] => resolve_contained_file(&custom_backgrounds_dir(repo_root), &[filename]),
         ["custom", ..] => Err(()),
+        ["custom-bgm", filename] => {
+            let ext = Path::new(filename)
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            if !is_supported_bgm_ext(&ext) || !is_custom_bgm_ancestry_safe(bgm_dir) {
+                Err(())
+            } else {
+                resolve_contained_file(bgm_dir, &[filename])
+            }
+        }
+        ["custom-bgm", ..] => Err(()),
         ["illusts", filename] => {
             let mut found = Ok(None);
             for dir in custom_illusts_dirs(repo_root) {
@@ -569,15 +667,58 @@ pub fn handle_aklauncher_request_with_cache(
         }
         ["illusts", ..] => Err(()),
         ["bundled-cache", rest @ ..] => {
-            if rest.is_empty() {
+            if rest.is_empty() || !is_allowed_cache_bucket(rest[0]) {
                 Err(())
+            } else if rest[0] == "bgms" {
+                if rest.len() != 3 {
+                    Err(())
+                } else {
+                    let bdir = bundled_cache_dir(repo_root);
+                    let item_dir = bdir.join("bgms").join(rest[1]);
+                    if !item_dir.exists() {
+                        Ok(None)
+                    } else if let Some(audio_file) = valid_bgm_manifest_audio_file(&item_dir) {
+                        if rest[2] == audio_file || rest[2] == "manifest.json" {
+                            resolve_contained_file(&bdir, rest)
+                        } else {
+                            Err(())
+                        }
+                    } else {
+                        Err(())
+                    }
+                }
             } else {
                 resolve_contained_file(&bundled_cache_dir(repo_root), rest)
             }
         }
         ["cache", rest @ ..] => {
-            if rest.is_empty() {
+            if rest.is_empty() || !is_allowed_cache_bucket(rest[0]) {
                 Err(())
+            } else if rest[0] == "bgms" {
+                if rest.len() != 3 {
+                    Err(())
+                } else {
+                    let bundled_dir = bundled_cache_dir(repo_root);
+                    let user_item_dir = cache_dir.join("bgms").join(rest[1]);
+                    let bundled_item_dir = bundled_dir.join("bgms").join(rest[1]);
+                    if let Some(audio_file) = valid_bgm_manifest_audio_file(&user_item_dir) {
+                        if rest[2] == audio_file || rest[2] == "manifest.json" {
+                            resolve_contained_file(cache_dir, rest)
+                        } else {
+                            Err(())
+                        }
+                    } else if let Some(audio_file) = valid_bgm_manifest_audio_file(&bundled_item_dir) {
+                        if rest[2] == audio_file || rest[2] == "manifest.json" {
+                            resolve_contained_file(&bundled_dir, rest)
+                        } else {
+                            Err(())
+                        }
+                    } else if user_item_dir.exists() || bundled_item_dir.exists() {
+                        Err(())
+                    } else {
+                        Ok(None)
+                    }
+                }
             } else {
                 let bundled_dir = bundled_cache_dir(repo_root);
                 if rest.len() >= 3 {
@@ -1000,6 +1141,137 @@ mod tests {
             .unwrap();
         let res_u_missing = handle_aklauncher_request_with_cache(&root, &user_cache, req_u_missing);
         assert_eq!(res_u_missing.status(), StatusCode::NOT_FOUND);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn serves_custom_bgm_and_cache_bgms_with_range_and_blocks_traversal() {
+        let root = make_temp_repo();
+        let user_cache = root.join("_test_user_cache");
+        let bgm_dir = root.join("ArknightsCS").join("custom_media").join("bgm");
+        fs::create_dir_all(&user_cache).unwrap();
+        fs::create_dir_all(&bgm_dir).unwrap();
+
+        fs::write(bgm_dir.join("lone_trail.flac"), b"fLaC0123456789ABCDEF").unwrap();
+        fs::write(bgm_dir.join("theme.oga"), b"OggS_OGA_STREAM").unwrap();
+        fs::write(bgm_dir.join("evil.html"), b"<script>alert(1)</script>").unwrap();
+
+        // /custom-bgm/<filename> full GET & HTTP Range support
+        let req_flac = Request::builder()
+            .uri("aklauncher://localhost/custom-bgm/lone_trail.flac")
+            .header(header::RANGE, "bytes=4-13")
+            .body(Vec::new())
+            .unwrap();
+        let res_flac = handle_aklauncher_request_with_dirs(&root, &user_cache, &bgm_dir, req_flac);
+        assert_eq!(res_flac.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(res_flac.headers()[header::CONTENT_TYPE], "audio/flac");
+        assert_eq!(res_flac.headers()[header::CONTENT_RANGE], "bytes 4-13/20");
+        assert_eq!(&res_flac.body()[..], b"0123456789");
+
+        let req_oga = Request::builder()
+            .uri("aklauncher://localhost/custom-bgm/theme.oga")
+            .body(Vec::new())
+            .unwrap();
+        let res_oga = handle_aklauncher_request_with_dirs(&root, &user_cache, &bgm_dir, req_oga);
+        assert_eq!(res_oga.status(), StatusCode::OK);
+        assert_eq!(res_oga.headers()[header::CONTENT_TYPE], "audio/ogg");
+
+        // Disallowed extension & path traversal on /custom-bgm/ must be rejected
+        for bad_uri in [
+            "aklauncher://localhost/custom-bgm",
+            "aklauncher://localhost/custom-bgm/",
+            "aklauncher://localhost/custom-bgm/evil.html",
+            "aklauncher://localhost/custom-bgm/sub/lone_trail.flac",
+            "aklauncher://localhost/custom-bgm/..%2f..%2fCargo.toml",
+            "aklauncher://localhost/custom-bgm/%2e%2e/lone_trail.flac",
+            "aklauncher://localhost/custom-bgm/a%5cb.mp3",
+            "aklauncher://localhost/custom-bgm/lone_trail.flac%00.mp3",
+        ] {
+            let req = Request::builder().uri(bad_uri).body(Vec::new()).unwrap();
+            let res = handle_aklauncher_request_with_dirs(&root, &user_cache, &bgm_dir, req);
+            assert!(
+                res.status() == StatusCode::FORBIDDEN || res.status() == StatusCode::BAD_REQUEST,
+                "Expected 403/400 for {bad_uri}, got {}",
+                res.status()
+            );
+        }
+
+        // /cache/bgms/<safe_id>/<audio_file> requires valid manifest.json (kind == "bgm", non-empty audio_file)
+        let bgm_item = user_cache.join("bgms").join("m_sys_void");
+        fs::create_dir_all(&bgm_item).unwrap();
+        fs::write(bgm_item.join("track.ogg"), b"OggS_OFFICIAL_BGM").unwrap();
+        fs::write(bgm_item.join("unlisted.ogg"), b"OggS_UNLISTED").unwrap();
+
+        // Missing manifest.json -> Forbidden
+        let req_no_mf = Request::builder()
+            .uri("aklauncher://localhost/cache/bgms/m_sys_void/track.ogg")
+            .body(Vec::new())
+            .unwrap();
+        let res_no_mf = handle_aklauncher_request_with_dirs(&root, &user_cache, &bgm_dir, req_no_mf);
+        assert_eq!(res_no_mf.status(), StatusCode::FORBIDDEN);
+
+        // Wrong kind or empty audio_file -> Forbidden
+        fs::write(
+            bgm_item.join("manifest.json"),
+            r#"{"schema_version":1,"kind":"voice","audio_file":"track.ogg"}"#,
+        )
+        .unwrap();
+        let req_bad_kind = Request::builder()
+            .uri("aklauncher://localhost/cache/bgms/m_sys_void/track.ogg")
+            .body(Vec::new())
+            .unwrap();
+        assert_eq!(
+            handle_aklauncher_request_with_dirs(&root, &user_cache, &bgm_dir, req_bad_kind).status(),
+            StatusCode::FORBIDDEN
+        );
+
+        fs::write(
+            bgm_item.join("manifest.json"),
+            r#"{"schema_version":1,"kind":"bgm","audio_file":""}"#,
+        )
+        .unwrap();
+        let req_empty_af = Request::builder()
+            .uri("aklauncher://localhost/cache/bgms/m_sys_void/track.ogg")
+            .body(Vec::new())
+            .unwrap();
+        assert_eq!(
+            handle_aklauncher_request_with_dirs(&root, &user_cache, &bgm_dir, req_empty_af).status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // Valid manifest -> 200 OK for declared audio_file, 403 for undeclared sibling file & unknown bucket
+        fs::write(
+            bgm_item.join("manifest.json"),
+            r#"{"schema_version":1,"kind":"bgm","bgm_id":"m_sys_void","audio_file":"track.ogg"}"#,
+        )
+        .unwrap();
+        let req_ok = Request::builder()
+            .uri("aklauncher://localhost/cache/bgms/m_sys_void/track.ogg")
+            .body(Vec::new())
+            .unwrap();
+        let res_ok = handle_aklauncher_request_with_dirs(&root, &user_cache, &bgm_dir, req_ok);
+        assert_eq!(res_ok.status(), StatusCode::OK);
+        assert_eq!(res_ok.headers()[header::CONTENT_TYPE], "audio/ogg");
+        assert_eq!(&res_ok.body()[..], b"OggS_OFFICIAL_BGM");
+
+        let req_unlisted = Request::builder()
+            .uri("aklauncher://localhost/cache/bgms/m_sys_void/unlisted.ogg")
+            .body(Vec::new())
+            .unwrap();
+        assert_eq!(
+            handle_aklauncher_request_with_dirs(&root, &user_cache, &bgm_dir, req_unlisted).status(),
+            StatusCode::FORBIDDEN
+        );
+
+        let req_unknown_bucket = Request::builder()
+            .uri("aklauncher://localhost/cache/evil_bucket/m_sys_void/track.ogg")
+            .body(Vec::new())
+            .unwrap();
+        assert_eq!(
+            handle_aklauncher_request_with_dirs(&root, &user_cache, &bgm_dir, req_unknown_bucket).status(),
+            StatusCode::FORBIDDEN
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

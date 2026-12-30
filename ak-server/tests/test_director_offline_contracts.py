@@ -105,6 +105,7 @@ def isolated_director_env(tmp_path, monkeypatch):
     monkeypatch.setattr(sl_mod, "SIMULATOR_CONFIG_PATH", sim_config_path)
     monkeypatch.setattr(sb_mod, "OPERATOR_MODS_PATH", mods_path)
     monkeypatch.setattr(sd_mod, "RUN_ARCHIVES_DIR", archives_dir)
+    monkeypatch.setattr(sd_mod, "DIRECTOR_TRIGGERS_PATH", tmp_path / "director_triggers.json")
     monkeypatch.setattr(snap_mod, "SNAPSHOTS_ROOT", snaps_dir)
     monkeypatch.setattr(sb_mod, "_use_mod_sandbox", lambda: False)
 
@@ -495,3 +496,172 @@ def test_custom_char_combo_validator_and_campaign_pack(isolated_director_env):
         b.get("stage_id") == "ro5_b_1" and b.get("custom_level_id") == "camp_level_1"
         for b in bindings
     )
+
+
+def test_director_triggers_validation_templates_once_per_run_and_bundle_roundtrip(
+    isolated_director_env,
+):
+    # 1. Built-in templates listing & schema validation
+    initial = sd_mod.list_director_triggers()
+    assert initial["ok"] is True
+    assert initial["rules"] == []
+    assert [t["id"] for t in initial["templates"]] == [
+        "tpl_floor2_treasure_blessing",
+        "tpl_floor1_win_boss_express",
+        "tpl_floor2_reshape_floor3",
+    ]
+
+    with pytest.raises(ValueError):
+        sd_mod.validate_trigger_rule(
+            {"id": "../bad", "name": "x", "when": {"event": "run_start"}, "then": [{"kind": "banner_note", "text": "hi"}]}
+        )
+    with pytest.raises(ValueError):
+        sd_mod.validate_trigger_rule(
+            {"id": "ok_id", "name": "x", "when": {"event": "bad_event"}, "then": [{"kind": "banner_note", "text": "hi"}]}
+        )
+    with pytest.raises(ValueError):
+        sd_mod.validate_trigger_rule(
+            {"id": "ok_id", "name": "x", "when": {"event": "enter_zone", "zone": 12}, "then": [{"kind": "banner_note", "text": "hi"}]}
+        )
+    with pytest.raises(ValueError):
+        sd_mod.validate_trigger_rule(
+            {"id": "ok_id", "name": "x", "when": {"event": "run_start"}, "then": []}
+        )
+
+    # 2. Instantiate all 3 built-in templates + custom relic-gated rule
+    t1 = sd_mod.instantiate_trigger_template("tpl_floor2_treasure_blessing")["rule"]
+    t2 = sd_mod.instantiate_trigger_template("tpl_floor1_win_boss_express")["rule"]
+    t3 = sd_mod.instantiate_trigger_template("tpl_floor2_reshape_floor3")["rule"]
+    assert t1["id"] == "tpl_floor2_treasure_blessing"
+    assert t2["id"] == "tpl_floor1_win_boss_express"
+    assert t3["id"] == "tpl_floor2_reshape_floor3"
+
+    ss_mod.save_story(
+        {
+            "schema": "akstory/v1",
+            "id": "trig_story_1",
+            "name": "奇遇秘闻",
+            "theme": "rogue_5",
+            "entry_scene_id": "s1",
+            "scenes": [
+                {
+                    "scene_id": "s1",
+                    "title": "秘闻",
+                    "body": "偶遇信使",
+                    "choices": [{"choice_id": "c1", "label": "收下"}],
+                }
+            ],
+        }
+    )
+
+    sd_mod.save_trigger_rule(
+        {
+            "id": "custom_node_complete_rule",
+            "name": "首层奇遇完成切结局",
+            "enabled": True,
+            "theme": "rogue_5",
+            "once_per_run": True,
+            "description": "条件测试",
+            "when": {
+                "event": "node_complete",
+                "zone": 1,
+                "node_type": "INCIDENT",
+                "has_relic": "rogue_5_relic_legacy_1",
+                "min_gold": 20,
+                "min_hope": 5,
+            },
+            "then": [
+                {"kind": "set_ending", "ending_id": "ro5_ending_4"},
+                {"kind": "trigger_story", "story_pack_id": "trig_story_1"},
+                {"kind": "apply_zone_preset", "target_zone": 9, "preset_key": "official_diamond"},
+            ],
+        }
+    )
+
+    # 3. Evaluate on fake active run with zones 1000, 1001, 1002
+    pd = _make_fake_rlv2_player_data("rogue_5", seed="TRIG-SEED-1")
+    pd["rlv2"]["current"]["map"]["zones"]["1001"] = sd_mod.build_zone_from_preset(
+        "rogue_5", 1001, "official_diamond", seed="TRIG-SEED-1"
+    )
+    pd["rlv2"]["current"]["map"]["zones"]["1002"] = sd_mod.build_zone_from_preset(
+        "rogue_5", 1002, "official_diamond", seed="TRIG-SEED-1"
+    )
+
+    # Fire battle_win on Floor 1 -> splices boss shortcut!
+    fired_w = sd_mod.evaluate_director_triggers(pd, "battle_win", {"zone": 1000})
+    assert [e["rule_id"] for e in fired_w] == ["tpl_floor1_win_boss_express"]
+    z0_nodes = pd["rlv2"]["current"]["map"]["zones"]["1000"]["nodes"]
+    assert any(nd.get("_studio_spliced") and nd.get("_studio_clear_on_win") for nd in z0_nodes.values())
+
+    # Deduplication: second battle_win on Floor 1 must NOT fire again (once_per_run=True)
+    assert sd_mod.evaluate_director_triggers(pd, "battle_win", {"zone": 1000}) == []
+
+    # Fire enter_zone on Floor 2 -> grants +18 gold / +6 hope AND reshapes Floor 3 to official_boon_garden!
+    gold_before = pd["rlv2"]["current"]["player"]["property"]["gold"]
+    pop_max_before = pd["rlv2"]["current"]["player"]["property"]["population"]["max"]
+    pd["rlv2"]["current"]["player"]["cursor"]["zone"] = 1001
+    fired_z2 = sd_mod.evaluate_director_triggers(pd, "enter_zone", {"zone": 1001})
+    assert {e["rule_id"] for e in fired_z2} == {
+        "tpl_floor2_treasure_blessing",
+        "tpl_floor2_reshape_floor3",
+    }
+    assert pd["rlv2"]["current"]["player"]["property"]["gold"] == gold_before + 18
+    assert pd["rlv2"]["current"]["player"]["property"]["population"]["max"] == pop_max_before + 6
+    assert (
+        pd["rlv2"]["current"]["map"]["zones"]["1002"]["_studio_preset_id"]
+        == "official_boon_garden"
+    )
+
+    # Fire node_complete on Floor 1 INCIDENT -> switches ending, triggers story, and skips non-existent Floor 9 safely
+    pd["rlv2"]["current"]["player"]["cursor"]["zone"] = 1000
+    fired_nc = sd_mod.evaluate_director_triggers(
+        pd, "node_complete", {"zone": 1, "node_type": 32}
+    )
+    assert [e["rule_id"] for e in fired_nc] == ["custom_node_complete_rule"]
+    assert pd["rlv2"]["current"]["player"]["toEnding"] == "ro5_ending_4"
+    assert ss_mod.get_story_state()["active_story_id"] == "trig_story_1"
+    assert "1008" not in pd["rlv2"]["current"]["map"]["zones"]
+
+    # Manual fire respects force=False vs force=True and inspect_live_run surfaces log
+    no_fire = sd_mod.fire_trigger_rule_on_live_run(
+        pd, "tpl_floor2_treasure_blessing", force=False
+    )
+    assert no_fire["fired"] is False
+    yes_fire = sd_mod.fire_trigger_rule_on_live_run(
+        pd, "tpl_floor2_treasure_blessing", force=True
+    )
+    assert yes_fire["fired"] is True
+    live = sd_mod.inspect_live_run(pd, "tester")
+    assert "tpl_floor2_treasure_blessing" in live["fired_triggers"]
+    assert len(live["trigger_log"]) == 5
+
+    # 4. Campaign bundle export -> clear -> activate round-trip with director_triggers
+    sr_mod.save_pack(
+        {
+            "id": "trig_camp_pack",
+            "name": "带触发器的剧本包",
+            "theme": "rogue_5",
+            "zones": [
+                {
+                    "id": "zone_1",
+                    "index": 1000,
+                    "nodes": [{"id": "0", "x": 0, "y": 0, "type": "SHOP", "next": [], "zone_end": True}],
+                }
+            ],
+        }
+    )
+    camp_bundle = sb_mod.export_campaign_bundle("trig_camp_pack", name="Triggered Campaign")
+    assert len(camp_bundle["payload"]["director_triggers"]) == 4
+    assert "trig_story_1" in camp_bundle["campaign_meta"]["story_ids"]
+    assert sb_mod.validate_studio_bundle(camp_bundle)["ok"] is True
+
+    # Delete all saved trigger rules on disk, then re-import via activate_campaign_bundle
+    for r_id in [r["id"] for r in sd_mod.get_saved_trigger_rules()]:
+        sd_mod.delete_trigger_rule(r_id)
+    assert sd_mod.get_saved_trigger_rules() == []
+
+    act_res = sb_mod.activate_campaign_bundle(camp_bundle)
+    assert act_res["ok"] is True
+    restored_ids = {r["id"] for r in sd_mod.get_saved_trigger_rules()}
+    assert "tpl_floor2_treasure_blessing" in restored_ids
+    assert "custom_node_complete_rule" in restored_ids

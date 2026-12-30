@@ -1599,6 +1599,17 @@ class Rlv2BasicManager:
             ):
                 self.leave_node()
                 self._advanced_on_move_to = True
+            elif not has_node_story:
+                _invoke_director_triggers(
+                    self.player_data,
+                    "node_complete",
+                    {
+                        "zone": int(zone_idx),
+                        "node_id": str((cur_node or {}).get("index") or node_idx),
+                        "stage_id": str((cur_node or {}).get("stage") or ""),
+                        "node_type": (cur_node or {}).get("type", 64),
+                    },
+                )
             return
 
         node_type_int = self.get_current_node_type_int()
@@ -1862,8 +1873,30 @@ class Rlv2BasicManager:
         except Exception:
             return False
 
+    def _notify_leave_node_triggers(self, orig_zone_idx, node_obj, new_zone_idx=None):
+        try:
+            nd_plain = node_obj.copy() if hasattr(node_obj, "copy") else (node_obj or {})
+            if not isinstance(nd_plain, dict):
+                nd_plain = {}
+            if not getattr(self, "_leaving_from_battle", False):
+                _invoke_director_triggers(
+                    self.player_data,
+                    "node_complete",
+                    {
+                        "zone": int(orig_zone_idx),
+                        "node_id": str(nd_plain.get("index") or ""),
+                        "stage_id": str(nd_plain.get("stage") or ""),
+                        "node_type": nd_plain.get("type"),
+                    },
+                )
+            if new_zone_idx is not None and int(new_zone_idx) != int(orig_zone_idx):
+                _check_and_fire_enter_zone(self.player_data, int(orig_zone_idx))
+        except Exception:
+            pass
+
     def leave_node(self):
-        zone_idx = self.player_data["rlv2"]["current"]["player"]["cursor"]["zone"]
+        orig_zone_idx = self.player_data["rlv2"]["current"]["player"]["cursor"]["zone"]
+        zone_idx = orig_zone_idx
         cursor_pos = self.player_data["rlv2"]["current"]["player"]["cursor"][
             "position"
         ].copy()
@@ -1877,17 +1910,20 @@ class Rlv2BasicManager:
         if self._handle_studio_clear_run_on_win(zone_idx, node_obj):
             return
 
+        new_zone_idx = None
         if "zone_end" in node_obj:
             zone_idx += 1
             if str(zone_idx) not in self.player_data["rlv2"]["current"]["map"]["zones"]:
                 zone_idx = self.get_zone_idx(0)
             self.player_data["rlv2"]["current"]["player"]["cursor"]["zone"] = zone_idx
             self.player_data["rlv2"]["current"]["player"]["cursor"]["position"] = null
+            new_zone_idx = zone_idx
         else:
             self.player_data["rlv2"]["current"]["player"]["cursor"]["position"] = {
                 "x": 0,
                 "y": 0,
             }
+        self._notify_leave_node_triggers(orig_zone_idx, node_obj, new_zone_idx)
 
     def get_next_relic_id(self):
         relic_idx = 0
@@ -2694,6 +2730,17 @@ class Rlv2BasicManager:
             }
         ]
 
+        _invoke_director_triggers(
+            self.player_data,
+            "battle_win",
+            {
+                "zone": cur_zone,
+                "node_id": resolved_node_id,
+                "stage_id": str((node_plain or {}).get("stage") or ""),
+                "node_type": node_type_int,
+            },
+        )
+
     def rlv2_chooseBattleReward(self):
         player = self.player_data["rlv2"]["current"]["player"]
         pending_plain = player["pending"].copy()
@@ -2809,7 +2856,11 @@ class Rlv2BasicManager:
         except Exception:
             pass
 
-        self.leave_node()
+        self._leaving_from_battle = True
+        try:
+            self.leave_node()
+        finally:
+            self._leaving_from_battle = False
 
     def get_next_char_inst_id(self):
         char_inst_id = 1
@@ -3293,6 +3344,9 @@ class Rlv2GridTemplateMixin:
             # 回响钩子（rogue_2）：每层随机一条本层变体
             if hasattr(self, "_apply_zone_variation"):
                 self._apply_zone_variation(new_zone_idx)
+            self._notify_leave_node_triggers(zone_idx, node_obj, new_zone_idx)
+            return
+        self._notify_leave_node_triggers(zone_idx, node_obj, None)
 
 
 class Rlv2Theme1BasicManager(Rlv2GridTemplateMixin, Rlv2BasicManager):
@@ -4332,6 +4386,9 @@ class Rlv2Theme4BasicManager(Rlv2BasicManager):
                 zones[str(new_zone_idx)] = self.create_grid_template_zone(zone_num)
             player["cursor"]["zone"] = new_zone_idx
             player["cursor"]["position"] = self.get_zone_entrance_pos(zone_num)
+            self._notify_leave_node_triggers(zone_idx, node_obj, new_zone_idx)
+            return
+        self._notify_leave_node_triggers(zone_idx, node_obj, None)
 
     def rlv2_finishBattleReward(self):
         super().rlv2_finishBattleReward()
@@ -5218,6 +5275,9 @@ class Rlv2Theme5BasicManager(Rlv2BasicManager):
             if draw_pending is not None:
                 player["pending"] = player["pending"].copy() + [draw_pending]
                 player["state"] = "PENDING"
+            self._notify_leave_node_triggers(zone_idx, node_obj, new_zone_idx)
+            return
+        self._notify_leave_node_triggers(zone_idx, node_obj, None)
 
     def rlv2_finishBattleReward(self):
         super().rlv2_finishBattleReward()
@@ -6164,7 +6224,10 @@ class Rlv2Theme6BasicManager(Rlv2BasicManager):
                 self.player_data["rlv2"]["current"]["module"] = module
             player["cursor"]["zone"] = new_zone_idx
             player["cursor"]["position"] = self.get_zone_entrance_pos(zone_num)
+            self._notify_leave_node_triggers(orig_zone_idx, node_obj, new_zone_idx)
+            return
         # 非出口：光标原地不动
+        self._notify_leave_node_triggers(orig_zone_idx, node_obj, None)
 
     def rlv2_finishBattleReward(self):
         super().rlv2_finishBattleReward()
@@ -6345,8 +6408,62 @@ async def rlv2_finishEvent(player_data, request: Request):
 
     rlv2_manager.rlv2_finishEvent()
     _invoke_studio_hook("on_rlv2_finish_event", player_data)
+    _fire_director_run_start_if_needed(player_data)
 
     return response
+
+
+def _get_cursor_zone_safe(player_data) -> int:
+    try:
+        return int(player_data["rlv2"]["current"]["player"]["cursor"]["zone"] or 0)
+    except Exception:
+        return 0
+
+
+def _invoke_director_triggers(player_data, event: str, context: dict | None = None):
+    try:
+        from ..admin import studio_director
+
+        studio_director.evaluate_director_triggers(player_data, event, context=context)
+    except Exception:
+        pass
+
+
+def _fire_director_run_start_if_needed(player_data):
+    try:
+        cur = player_data["rlv2"]["current"]
+        cur_game = cur["game"]
+        if cur_game is None:
+            return
+        if "_studio_run_started" in cur_game and cur_game["_studio_run_started"]:
+            return
+        cur_zone = _get_cursor_zone_safe(player_data)
+        cur_game["_studio_run_started"] = true
+        cur_game["_studio_last_entered_zone"] = cur_zone
+        _invoke_director_triggers(player_data, "run_start", {"zone": cur_zone})
+    except Exception:
+        pass
+
+
+def _check_and_fire_enter_zone(player_data, prev_zone: int):
+    try:
+        cur_zone = _get_cursor_zone_safe(player_data)
+        if cur_zone <= 0 or cur_zone == prev_zone:
+            return
+        cur_game = player_data["rlv2"]["current"]["game"]
+        if cur_game is not None:
+            last_entered = (
+                int(cur_game["_studio_last_entered_zone"])
+                if "_studio_last_entered_zone" in cur_game
+                and cur_game["_studio_last_entered_zone"] is not None
+                else 0
+            )
+            if last_entered == cur_zone:
+                return
+            cur_game["_studio_last_entered_zone"] = cur_zone
+        _invoke_director_triggers(player_data, "enter_zone", {"zone": cur_zone})
+    except Exception:
+        pass
 
 
 def _maybe_auto_sl(player_data, reason: str):
@@ -6606,6 +6723,7 @@ async def rlv2_activeRecruitTicket(player_data, request: Request):
 async def rlv2_copperConfirmDraw(player_data, request: Request):
     request_json = await request.json()
     response = {}
+    prev_zone = _get_cursor_zone_safe(player_data)
     rlv2_manager = get_rlv2_manager(player_data, request_json, response)
     if hasattr(rlv2_manager, "rlv2_copperConfirmDraw"):
         rlv2_manager.rlv2_copperConfirmDraw()
@@ -6615,6 +6733,7 @@ async def rlv2_copperConfirmDraw(player_data, request: Request):
             _invoke_studio_hook("on_rlv2_finish_battle_reward", player_data, rlv2_manager)
     except Exception:
         pass
+    _check_and_fire_enter_zone(player_data, prev_zone)
     return response
 
 
@@ -7076,11 +7195,13 @@ async def rlv2_finishBattleReward(player_data, request: Request):
     request_json = await request.json()
     response = {}
 
+    prev_zone = _get_cursor_zone_safe(player_data)
     rlv2_manager = get_rlv2_manager(player_data, request_json, response)
 
     rlv2_manager.rlv2_finishBattleReward()
     if getattr(rlv2_manager, "_reward_finished", False):
         _invoke_studio_hook("on_rlv2_finish_battle_reward", player_data, rlv2_manager)
+    _check_and_fire_enter_zone(player_data, prev_zone)
 
     return response
 

@@ -58,18 +58,21 @@ const state = {
   theme: localStorage.getItem("ak_ui_theme") || "rhodes",
   adminOnline: false,
   adminUrl: buildLoopbackOrigin(8444),
-  // History
+  // History & Replay
   historyList: [],
   historySearch: "",
   selectedHistId: null,
   loadedHistId: null,
   selectedHistDoc: null,
   selectedHistLoading: false,
+  histCategory: "damage",
+  stageBoardSort: "dps", // dps | speed
   // Companion native window controls
   hudOpacity: Number(localStorage.getItem("ak_hud_opacity") || "88"),
   hudLocked: false,
   railSide: localStorage.getItem("ak_rail_side") || "right",
-  hoverChartIdx: null,
+  hoverChartByKind: { live: null, hist: null, rail: null },
+  chartSeries: { dps5: true, dps: true, hps5: true, enemies: true },
   lastToast: "",
 };
 
@@ -106,6 +109,14 @@ function fmtTime(sec) {
     return `${m}:${r}`;
   }
   return `${s.toFixed(1)}s`;
+}
+
+function fmtTPlus(sec) {
+  const s = Math.max(0, Number(sec) || 0);
+  const whole = Math.floor(s + 1e-6);
+  const mm = String(Math.floor(whole / 60)).padStart(2, "0");
+  const ss = String(whole % 60).padStart(2, "0");
+  return `T+${mm}:${ss}`;
 }
 
 function fmtDate(ts) {
@@ -176,52 +187,96 @@ function toast(msg) {
 }
 
 // ==================== DEMO DATA (for instant preview before entering battle) ====================
-function buildDemoSnapshot() {
+function buildDemoSnapshot(variant = "live") {
+  const dur = variant === "fast" ? 39 : variant === "tank" ? 54 : 45;
+  const mult = variant === "fast" ? 1.14 : variant === "tank" ? 0.88 : 1.0;
+  const skillWindows = [
+    {
+      char_id: "char_102_texas", source_id: "char_102_texas", name: "德克萨斯",
+      is_token: false, start_sec: 8.0, end_sec: 11.0, dmg: Math.round(5400 * mult), active: false,
+    },
+    {
+      char_id: "char_1046_sbell2", source_id: "char_1046_sbell2", name: "圣聆初雪",
+      is_token: false, start_sec: 16.0, end_sec: 35.5, dmg: Math.round(118500 * mult), active: false,
+    },
+    {
+      char_id: "char_1045_svash2", source_id: "char_1045_svash2", name: "凛御银灰",
+      is_token: false, start_sec: 18.0, end_sec: 34.0, dmg: Math.round(54200 * mult), active: false,
+    },
+    {
+      char_id: "char_1045_svash2", source_id: "token_10057_svash2_eagle1", name: "风雪之眼",
+      is_token: true, start_sec: 19.5, end_sec: 29.5, dmg: Math.round(9600 * mult), active: false,
+    },
+    {
+      char_id: "char_179_cgbird", source_id: "char_179_cgbird", name: "夜莺",
+      is_token: false, start_sec: 21.0, end_sec: 36.0, dmg: 0, active: false,
+    },
+  ];
+  if (variant === "live") {
+    skillWindows.push({
+      char_id: "char_102_texas", source_id: "char_102_texas", name: "德克萨斯",
+      is_token: false, start_sec: 42.0, end_sec: 45.0, dmg: 2600, active: true,
+    });
+  }
+
   const timeline = [];
-  for (let i = 0; i <= 45; i++) {
-    const burst = i >= 18 && i <= 32 ? 2600 * Math.sin(((i - 18) / 14) * Math.PI) : 0;
-    const base = 1150 + Math.sin(i * 0.45) * 320 + burst;
+  for (let i = 0; i <= dur; i++) {
+    const burst = i >= 16 && i <= 35 ? 5200 * mult * Math.sin(((i - 16) / 19) * Math.PI) : 0;
+    const base = (1350 + Math.sin(i * 0.45) * 340) * mult + burst;
+    const enemies = i < 5 ? 2 : i < 16 ? 5 + (i % 3) : i < 33 ? Math.max(2, 9 - Math.floor((i - 16) * 0.4)) : Math.max(variant === "live" ? 3 : 0, 5 - Math.floor((i - 33) * 0.5));
+    let activeSkills = 0;
+    for (const w of skillWindows) {
+      if (!w.is_token && i >= w.start_sec && i <= w.end_sec) activeSkills++;
+    }
     timeline.push({
       t: i,
       dps5: Math.round(Math.max(120, base)),
-      dps: Math.round(1480 + (i / 45) * 420),
-      hps5: Math.round(310 + Math.cos(i * 0.3) * 90),
-      dtps5: Math.round(140 + (i % 7 === 0 ? 180 : 0)),
+      dps: Math.round((2200 + (i / dur) * 4150) * mult),
+      hps5: Math.round(280 + (i >= 21 && i <= 36 ? 420 : 0) + Math.cos(i * 0.3) * 75),
+      dtps5: Math.round(140 + (i % 6 === 0 ? 210 : 0)),
+      enemies,
+      active_skills: activeSkills,
     });
   }
+
+  const totDmg = Math.round(286400 * mult);
+  const effDmg = Math.round(264100 * mult);
+  const ovkDmg = totDmg - effDmg;
   return {
     schema: 1,
     mode: "standalone",
     admin_url: buildLoopbackOrigin(8444),
-    in_battle: true,
+    in_battle: variant === "live",
     is_paused: false,
     last_victory: true,
+    victory: true,
     stage_id: "DEMO // 演习预览",
-    duration_sec: 45.0,
-    raw_game_time: 45.0,
+    duration_sec: dur,
+    raw_game_time: dur,
     recent_div: 5.0,
     hud_visible: true,
     team: {
-      total_dmg: 286400,
-      total_eff_dmg: 264100,
-      total_overkill: 22300,
+      total_dmg: totDmg,
+      total_eff_dmg: effDmg,
+      total_overkill: ovkDmg,
       total_heal: 18420,
       total_taken: 6420,
-      dps_full: 6364.4,
+      dps_full: Number((totDmg / dur).toFixed(1)),
       dps_5s: 3420.0,
-      hps_full: 409.3,
+      hps_full: Number((18420 / dur).toFixed(1)),
       hps_5s: 340.0,
-      dtps_full: 142.7,
+      dtps_full: Number((6420 / dur).toFixed(1)),
       dtps_5s: 165.0,
     },
     timeline,
+    skill_windows: skillWindows,
     sources: [
       {
         source_key: "char_1046_sbell2\x1fchar_1046_sbell2",
         owner_id: "char_1046_sbell2", source_id: "char_1046_sbell2",
         owner_name: "圣聆初雪", source_name: "圣聆初雪", is_token: false,
-        phys: 0, arts: 148200, true_dmg: 0, elem: 19400, total_dmg: 167600,
-        eff_dmg: 155400, overkill: 12200, skill_dmg: 118500, skill_sec: 19.5,
+        phys: 0, arts: Math.round(148200 * mult), true_dmg: 0, elem: Math.round(19400 * mult), total_dmg: Math.round(167600 * mult),
+        eff_dmg: Math.round(155400 * mult), overkill: Math.round(12200 * mult), skill_dmg: Math.round(118500 * mult), skill_sec: 19.5,
         heal: 0, taken: 420, hits: 86, skill_hits: 52, active_sec: 39.0, owner_active_sec: 39.0,
         recent_dmg_5s: 9800, recent_heal_5s: 0, recent_taken_5s: 0,
       },
@@ -229,26 +284,26 @@ function buildDemoSnapshot() {
         source_key: "char_1045_svash2\x1fchar_1045_svash2",
         owner_id: "char_1045_svash2", source_id: "char_1045_svash2",
         owner_name: "凛御银灰", source_name: "凛御银灰", is_token: false,
-        phys: 84600, arts: 0, true_dmg: 4200, elem: 0, total_dmg: 88800,
-        eff_dmg: 81200, overkill: 7600, skill_dmg: 54200, skill_sec: 16.0,
-        heal: 0, taken: 3820, hits: 64, skill_hits: 31, active_sec: 44.0, owner_active_sec: 44.0,
+        phys: Math.round(84600 * mult), arts: 0, true_dmg: Math.round(4200 * mult), elem: 0, total_dmg: Math.round(88800 * mult),
+        eff_dmg: Math.round(81200 * mult), overkill: Math.round(7600 * mult), skill_dmg: Math.round(54200 * mult), skill_sec: 16.0,
+        heal: 0, taken: 3820, hits: 64, skill_hits: 31, active_sec: Math.min(dur, 44.0), owner_active_sec: Math.min(dur, 44.0),
         recent_dmg_5s: 5200, recent_heal_5s: 0, recent_taken_5s: 450,
       },
       {
         source_key: "char_1045_svash2\x1ftoken_10057_svash2_eagle1",
         owner_id: "char_1045_svash2", source_id: "token_10057_svash2_eagle1",
         owner_name: "凛御银灰", source_name: "风雪之眼", is_token: true,
-        phys: 18200, arts: 0, true_dmg: 0, elem: 0, total_dmg: 18200,
-        eff_dmg: 16800, overkill: 1400, skill_dmg: 9600, skill_sec: 10.0,
-        heal: 0, taken: 0, hits: 22, skill_hits: 11, active_sec: 28.0, owner_active_sec: 44.0,
+        phys: Math.round(18200 * mult), arts: 0, true_dmg: 0, elem: 0, total_dmg: Math.round(18200 * mult),
+        eff_dmg: Math.round(16800 * mult), overkill: Math.round(1400 * mult), skill_dmg: Math.round(9600 * mult), skill_sec: 10.0,
+        heal: 0, taken: 0, hits: 22, skill_hits: 11, active_sec: 28.0, owner_active_sec: Math.min(dur, 44.0),
         recent_dmg_5s: 1450, recent_heal_5s: 0, recent_taken_5s: 0,
       },
       {
         source_key: "char_102_texas\x1fchar_102_texas",
         owner_id: "char_102_texas", source_id: "char_102_texas",
         owner_name: "德克萨斯", source_name: "德克萨斯", is_token: false,
-        phys: 6400, arts: 5400, true_dmg: 0, elem: 0, total_dmg: 11800,
-        eff_dmg: 10700, overkill: 1100, skill_dmg: 5400, skill_sec: 3.0,
+        phys: Math.round(6400 * mult), arts: Math.round(5400 * mult), true_dmg: 0, elem: 0, total_dmg: Math.round(11800 * mult),
+        eff_dmg: Math.round(10700 * mult), overkill: Math.round(1100 * mult), skill_dmg: Math.round(5400 * mult), skill_sec: 3.0,
         heal: 0, taken: 2180, hits: 19, skill_hits: 8, active_sec: 32.0, owner_active_sec: 32.0,
         recent_dmg_5s: 650, recent_heal_5s: 0, recent_taken_5s: 375,
       },
@@ -276,6 +331,35 @@ function buildDemoSnapshot() {
       anti_air: false, true_aoe: false, no_ban_card: false, allow_dup_char: false, auto_skill: false,
     },
   };
+}
+
+function getDemoHistoryBundle() {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const d1 = Object.assign(buildDemoSnapshot("hist"), { id: "demo_hist_1", saved_at: nowSec - 180 });
+  const d2 = Object.assign(buildDemoSnapshot("fast"), { id: "demo_hist_2", saved_at: nowSec - 1400 });
+  const d3 = Object.assign(buildDemoSnapshot("tank"), { id: "demo_hist_3", saved_at: nowSec - 4200 });
+  const docs = { demo_hist_1: d1, demo_hist_2: d2, demo_hist_3: d3 };
+  const records = [
+    {
+      id: "demo_hist_1", saved_at: d1.saved_at, stage_id: d1.stage_id, duration_sec: d1.duration_sec,
+      victory: true, mode: "standalone", total_dmg: d1.team.total_dmg, total_heal: d1.team.total_heal,
+      dps_full: d1.team.dps_full, op_count: 4, top_op: "圣聆初雪", mvp_name: "圣聆初雪",
+      op_names: ["圣聆初雪", "凛御银灰", "德克萨斯", "夜莺"],
+    },
+    {
+      id: "demo_hist_2", saved_at: d2.saved_at, stage_id: d2.stage_id, duration_sec: d2.duration_sec,
+      victory: true, mode: "standalone", total_dmg: d2.team.total_dmg, total_heal: d2.team.total_heal,
+      dps_full: d2.team.dps_full, op_count: 4, top_op: "圣聆初雪", mvp_name: "圣聆初雪",
+      op_names: ["圣聆初雪", "凛御银灰", "伊内丝", "夜莺"],
+    },
+    {
+      id: "demo_hist_3", saved_at: d3.saved_at, stage_id: d3.stage_id, duration_sec: d3.duration_sec,
+      victory: true, mode: "standalone", total_dmg: d3.team.total_dmg, total_heal: d3.team.total_heal,
+      dps_full: d3.team.dps_full, op_count: 4, top_op: "凛御银灰", mvp_name: "凛御银灰",
+      op_names: ["凛御银灰", "圣聆初雪", "塞雷娅", "夜莺"],
+    },
+  ];
+  return { records, docs };
 }
 
 // ==================== DUAL-LAYER AGGREGATION ====================
@@ -366,59 +450,668 @@ function computeRows(snap, category, rateMode, mergeSummons) {
   return { rows, teamPrimary, teamRecentRate: teamRecent / recentDiv };
 }
 
-// ==================== SVG CHARTS ====================
-function renderTimelineChart(timeline, category, compact = false) {
-  const pts = Array.isArray(timeline) ? timeline : [];
+// ==================== HTML5 CANVAS TIMELINE REPLAY & SKILL AXIS GANTT ====================
+const GANTT_PAD_L = 112;
+const GANTT_PAD_R = 52;
+
+function getTimelineBounds(snap) {
+  const pts = Array.isArray(snap && snap.timeline) ? snap.timeline : [];
+  const wins = Array.isArray(snap && snap.skill_windows) ? snap.skill_windows : [];
+  let t0 = pts.length ? Math.max(0, Number(pts[0].t) || 0) : 0;
+  if (t0 < 1.5) t0 = 0;
+  let t1 = Number(snap && snap.duration_sec) || 0;
+  for (const p of pts) {
+    const pt = Number(p.t) || 0;
+    if (pt > t1) t1 = pt;
+  }
+  for (const w of wins) {
+    const we = Number(w.end_sec) || 0;
+    if (we > t1) t1 = we;
+  }
+  if (t1 <= t0 + 0.5) t1 = t0 + 1;
+  return { pts, wins, t0, t1 };
+}
+
+function getActiveSkillsAtTime(snap, tSec, mergeSummons) {
+  const wins = Array.isArray(snap && snap.skill_windows) ? snap.skill_windows : [];
+  const srcNameMap = new Map();
+  if (snap && Array.isArray(snap.sources)) {
+    for (const s of snap.sources) {
+      if (s.owner_id && s.owner_name) srcNameMap.set(s.owner_id, s.owner_name);
+      if (s.source_id && s.source_name) srcNameMap.set(s.source_id, s.source_name);
+    }
+  }
+  const names = [];
+  const seen = new Set();
+  for (const w of wins) {
+    const ws = Number(w.start_sec) || 0;
+    const we = Math.max(ws, Number(w.end_sec) || 0);
+    if (tSec >= ws - 0.3 && tSec <= we + 0.3) {
+      if (mergeSummons) {
+        const key = w.char_id || w.source_id || w.name || "";
+        if (!key || seen.has(key)) continue;
+        seen.add(key);
+        names.push(srcNameMap.get(w.char_id) || (!w.is_token && w.name) || srcNameMap.get(key) || w.name || key);
+      } else {
+        const key = `${w.char_id || ""}\x1f${w.source_id || w.name || ""}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const nm = w.name || srcNameMap.get(w.source_id) || w.source_id || w.char_id || "?";
+        names.push(w.is_token ? `[召]${nm}` : nm);
+      }
+    }
+  }
+  return names;
+}
+
+function buildSkillGanttLanes(snap, mergeSummons) {
+  const wins = Array.isArray(snap && snap.skill_windows) ? snap.skill_windows : [];
+  if (!wins.length) return [];
+  const ownerNames = new Map();
+  const sourceNames = new Map();
+  if (snap && Array.isArray(snap.sources)) {
+    for (const s of snap.sources) {
+      if (s.owner_id && s.owner_name) ownerNames.set(s.owner_id, s.owner_name);
+      if (s.source_id && s.source_name) sourceNames.set(s.source_id, s.source_name);
+    }
+  }
+
+  const laneMap = new Map();
+  for (const raw of wins) {
+    const ws = Math.max(0, Number(raw.start_sec) || 0);
+    const we = Math.max(ws, Number(raw.end_sec) || 0);
+    if (we - ws < 0.1 && !raw.active) continue;
+    const isTok = Boolean(raw.is_token);
+    const laneKey = mergeSummons
+      ? (raw.char_id || raw.source_id || raw.name || "op")
+      : `${raw.char_id || ""}\x1f${raw.source_id || raw.char_id || raw.name || "op"}`;
+    let lane = laneMap.get(laneKey);
+    if (!lane) {
+      const dispName = mergeSummons
+        ? (ownerNames.get(raw.char_id) || (!isTok && raw.name) || sourceNames.get(laneKey) || raw.name || laneKey)
+        : (raw.name || sourceNames.get(raw.source_id) || raw.source_id || raw.char_id || "干员");
+      lane = {
+        key: laneKey,
+        colorSeed: raw.char_id || raw.source_id || dispName,
+        name: dispName,
+        is_token: mergeSummons ? false : isTok,
+        rawWindows: [],
+        windows: [],
+        totalDmg: 0,
+        firstStart: ws,
+      };
+      laneMap.set(laneKey, lane);
+    }
+    if (ws < lane.firstStart) lane.firstStart = ws;
+    lane.rawWindows.push({
+      start_sec: ws,
+      end_sec: we,
+      dmg: Math.max(0, Number(raw.dmg) || 0),
+      active: Boolean(raw.active),
+      is_token: isTok,
+    });
+  }
+
+  const lanes = [];
+  for (const lane of laneMap.values()) {
+    lane.rawWindows.sort((a, b) => a.start_sec - b.start_sec);
+    for (const w of lane.rawWindows) {
+      const last = lane.windows[lane.windows.length - 1];
+      if (mergeSummons && last && w.start_sec <= last.end_sec + 0.35) {
+        last.end_sec = Math.max(last.end_sec, w.end_sec);
+        last.dmg += w.dmg;
+        last.active = last.active || w.active;
+      } else {
+        lane.windows.push(Object.assign({}, w));
+      }
+    }
+    lane.totalDmg = lane.windows.reduce((acc, w) => acc + w.dmg, 0);
+    lanes.push(lane);
+  }
+
+  lanes.sort((a, b) => {
+    if (Math.abs(b.totalDmg - a.totalDmg) > 1) return b.totalDmg - a.totalDmg;
+    return a.firstStart - b.firstStart;
+  });
+  return lanes;
+}
+
+function renderSkillGanttTrack(snap, kind) {
+  const { t0, t1 } = getTimelineBounds(snap);
+  const span = Math.max(1, t1 - t0);
+  const lanes = buildSkillGanttLanes(snap, state.mergeSummons);
+  if (lanes.length === 0) {
+    return `
+      <div class="skill-gantt" data-skill-gantt="${kind}">
+        <div class="gantt-empty mono">技能开启轴 // 暂无技能开启区间记录</div>
+      </div>`;
+  }
+
+  return `
+    <div class="skill-gantt" data-skill-gantt="${kind}">
+      <div class="gantt-head">
+        <div class="gantt-head-lbl">技能开启轴 (${lanes.length})</div>
+        <div class="gantt-ticks mono">
+          <span>${fmtTime(t0)}</span>
+          <span>${fmtTime(t0 + span * 0.25)}</span>
+          <span>${fmtTime(t0 + span * 0.5)}</span>
+          <span>${fmtTime(t0 + span * 0.75)}</span>
+          <span>${fmtTime(t1)}</span>
+        </div>
+        <div class="gantt-sum mono">技伤</div>
+      </div>
+      ${lanes.map((lane) => {
+        const [c1, c2] = hashColors(lane.colorSeed);
+        const bars = lane.windows.map((w) => {
+          const dur = Math.max(0.1, w.end_sec - w.start_sec);
+          const leftPct = Math.max(0, Math.min(99, ((w.start_sec - t0) / span) * 100));
+          const widthPct = Math.max(1.4, Math.min(100 - leftPct, ((w.end_sec - w.start_sec) / span) * 100));
+          const lbl = `${dur.toFixed(1)}s${w.dmg > 0 ? ` · ${fmtCompact(w.dmg)}` : ""}`;
+          const tip = `${lane.name} | ${fmtTPlus(w.start_sec)} ~ ${fmtTPlus(w.end_sec)} (${dur.toFixed(1)}s) | 技能伤害 ${fmtCompact(w.dmg)}${w.active ? " [生效中]" : ""}`;
+          return `<div class="gantt-bar mono ${w.active ? "is-active" : ""}" style="--gb-c1:${c1};--gb-c2:${c2};left:${leftPct.toFixed(2)}%;width:${widthPct.toFixed(2)}%" title="${esc(tip)}">${esc(lbl)}</div>`;
+        }).join("");
+        return `
+          <div class="gantt-lane">
+            <div class="gantt-op" title="${esc(lane.name)}">
+              <span class="gantt-op-dot" style="background:${c2}"></span>
+              ${lane.is_token ? `<span class="tok-tag">召</span>` : ""}
+              <span>${esc(lane.name)}</span>
+            </div>
+            <div class="gantt-track">
+              <span class="gantt-grid-line" style="left:25%"></span>
+              <span class="gantt-grid-line" style="left:50%"></span>
+              <span class="gantt-grid-line" style="left:75%"></span>
+              <div class="gantt-cursor" data-gantt-cursor="${kind}" style="display:none"></div>
+              ${bars}
+            </div>
+            <div class="gantt-sum mono">${lane.totalDmg > 0 ? fmtCompact(lane.totalDmg) : `${lane.windows.length}次`}</div>
+          </div>`;
+      }).join("")}
+    </div>`;
+}
+
+function renderTimelineStaticReadout(snap) {
+  const pts = Array.isArray(snap && snap.timeline) ? snap.timeline : [];
+  if (!pts.length) return "";
+  const last = pts[pts.length - 1];
+  return `${fmtTPlus(last.t)} · 5s <b>${fmtCompact(last.dps5 || 0)}/s</b> · 均 <b>${fmtCompact(last.dps || 0)}/s</b> · HPS <b>${fmtCompact(last.hps5 || 0)}/s</b> · 敌 <b>${safeInt(last.enemies, 0)}</b>`;
+}
+
+function renderTimelineReplayBlock(snap, kind = "live", compact = false) {
+  const pts = Array.isArray(snap && snap.timeline) ? snap.timeline : [];
   if (pts.length < 2) {
     return `<div class="empty-state" style="padding:${compact ? 14 : 36}px 8px">等待 1Hz 战斗时间轴采样...</div>`;
   }
-  const W = compact ? 290 : 620;
-  const H = compact ? 76 : 134;
-  const padL = 6, padR = 6, padT = 10, padB = compact ? 6 : 18;
-  const plotW = W - padL - padR;
-  const plotH = H - padT - padB;
-
-  const valKey = category === "healing" ? "hps5" : category === "taken" ? "dtps5" : "dps5";
-  const maxVal = Math.max(10, ...pts.map((p) => Math.max(Number(p[valKey]) || 0, category === "damage" ? (Number(p.dps) || 0) : 0))) * 1.12;
-  const t0 = Number(pts[0].t) || 0;
-  const t1 = Math.max(t0 + 1, Number(pts[pts.length - 1].t) || 1);
-
-  const px = (t) => padL + ((t - t0) / (t1 - t0)) * plotW;
-  const py = (v) => padT + plotH - (Math.max(0, v) / maxVal) * plotH;
-
-  const line5 = pts.map((p, i) => `${i === 0 ? "M" : "L"}${px(p.t).toFixed(1)},${py(p[valKey] || 0).toFixed(1)}`).join(" ");
-  const area5 = `${line5} L${px(pts[pts.length - 1].t).toFixed(1)},${(padT + plotH).toFixed(1)} L${px(t0).toFixed(1)},${(padT + plotH).toFixed(1)} Z`;
-  const lineAvg = category === "damage"
-    ? pts.map((p, i) => `${i === 0 ? "M" : "L"}${px(p.t).toFixed(1)},${py(p.dps || 0).toFixed(1)}`).join(" ")
-    : "";
-
-  const strokeCol = category === "healing" ? "var(--heal)" : category === "taken" ? "var(--taken)" : "var(--accent)";
-  const last = pts[pts.length - 1];
-  const hoverPt = state.hoverChartIdx != null && pts[state.hoverChartIdx] ? pts[state.hoverChartIdx] : null;
-  const dispPt = hoverPt || last;
+  const H = compact ? 84 : kind === "hist" ? 176 : 156;
+  const s = state.chartSeries;
 
   return `
-    <div class="chart-wrap" style="height:${H}px" data-chart-pts="${pts.length}">
-      <svg class="chart-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
-        <defs>
-          <linearGradient id="akAreaGrad" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stop-color="${strokeCol}" stop-opacity="0.34"/>
-            <stop offset="100%" stop-color="${strokeCol}" stop-opacity="0.02"/>
-          </linearGradient>
-        </defs>
-        <line x1="${padL}" y1="${padT + plotH * 0.5}" x2="${W - padR}" y2="${padT + plotH * 0.5}" stroke="rgba(148,163,184,0.12)" stroke-dasharray="3 4"/>
-        <line x1="${padL}" y1="${padT + plotH}" x2="${W - padR}" y2="${padT + plotH}" stroke="rgba(148,163,184,0.2)"/>
-        <path d="${area5}" fill="url(#akAreaGrad)"/>
-        ${lineAvg ? `<path d="${lineAvg}" fill="none" stroke="rgba(148,163,184,0.55)" stroke-width="1.3" stroke-dasharray="4 3"/>` : ""}
-        <path d="${line5}" fill="none" stroke="${strokeCol}" stroke-width="2" stroke-linejoin="round"/>
-        ${hoverPt ? `<line x1="${px(hoverPt.t).toFixed(1)}" y1="${padT}" x2="${px(hoverPt.t).toFixed(1)}" y2="${padT + plotH}" stroke="rgba(255,255,255,0.4)" stroke-dasharray="2 2"/>
-                     <circle cx="${px(hoverPt.t).toFixed(1)}" cy="${py(hoverPt[valKey] || 0).toFixed(1)}" r="3.5" fill="${strokeCol}" stroke="#fff" stroke-width="1.2"/>` : ""}
-        ${!compact ? `<text x="${padL + 2}" y="${H - 3}" fill="var(--text-dim)" font-size="10">${fmtTime(t0)}</text>
-                      <text x="${W - padR}" y="${H - 3}" fill="var(--text-dim)" font-size="10" text-anchor="end">${fmtTime(t1)}</text>` : ""}
-      </svg>
-      <div class="chart-tooltip mono">
-        ${fmtTime(dispPt.t)} · 近5s <b>${fmtCompact(dispPt[valKey] || 0)}/s</b>${category === "damage" ? ` · 均 ${fmtCompact(dispPt.dps || 0)}/s` : ""}
+    <div class="timeline-replay-wrap" data-timeline-wrap="${kind}">
+      ${!compact ? `
+        <div class="timeline-toolbar">
+          <div class="series-toggles">
+            <button type="button" class="series-pill ${s.dps5 ? "on" : ""}" data-toggle-series="dps5">
+              <span class="s-dot" style="background:var(--accent);color:var(--accent)"></span>5s 瞬时 DPS
+            </button>
+            <button type="button" class="series-pill ${s.dps ? "on" : ""}" data-toggle-series="dps">
+              <span class="s-dot" style="background:var(--accent-2);color:var(--accent-2)"></span>全场均伤 DPS
+            </button>
+            <button type="button" class="series-pill ${s.hps5 ? "on" : ""}" data-toggle-series="hps5">
+              <span class="s-dot" style="background:var(--heal);color:var(--heal)"></span>5s HPS
+            </button>
+            <button type="button" class="series-pill ${s.enemies ? "on" : ""}" data-toggle-series="enemies">
+              <span class="s-dot" style="background:var(--warn);color:var(--warn)"></span>在场敌数
+            </button>
+          </div>
+          <div class="timeline-static-readout mono" data-timeline-static="${kind}">${renderTimelineStaticReadout(snap)}</div>
+        </div>
+      ` : ""}
+      <div class="timeline-stage" style="height:${H}px">
+        <canvas class="timeline-canvas" data-timeline-canvas="${kind}" data-compact="${compact ? "1" : "0"}"></canvas>
+        <div class="timeline-hud-float mono" data-timeline-hud="${kind}" style="display:none"></div>
       </div>
+      ${!compact ? renderSkillGanttTrack(snap, kind) : ""}
+    </div>`;
+}
+
+function getSnapForChartKind(kind) {
+  if (kind === "hist") return state.selectedHistDoc;
+  return getActiveSnap();
+}
+
+function drawTimelineCanvas(canvas, snap, kind) {
+  if (!canvas || !snap) return;
+  const pts = Array.isArray(snap.timeline) ? snap.timeline : [];
+  if (pts.length < 2) return;
+
+  const compact = canvas.dataset.compact === "1";
+  const rect = canvas.getBoundingClientRect();
+  const W = Math.max(120, Math.round(rect.width || (compact ? 290 : 640)));
+  const H = Math.max(60, Math.round(rect.height || (compact ? 84 : 164)));
+  const dpr = Math.min(2.5, window.devicePixelRatio || 1);
+  const bw = Math.round(W * dpr);
+  const bh = Math.round(H * dpr);
+  if (canvas.width !== bw || canvas.height !== bh) {
+    canvas.width = bw;
+    canvas.height = bh;
+  }
+
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+  ctx.save();
+  ctx.scale(dpr, dpr);
+  ctx.clearRect(0, 0, W, H);
+
+  const cs = getComputedStyle(document.documentElement);
+  const colAccent = cs.getPropertyValue("--accent").trim() || "#38bdf8";
+  const colAccent2 = cs.getPropertyValue("--accent-2").trim() || "#818cf8";
+  const colHeal = cs.getPropertyValue("--heal").trim() || "#34d399";
+  const colWarn = cs.getPropertyValue("--warn").trim() || "#fbbf24";
+  const colTaken = cs.getPropertyValue("--taken").trim() || "#ef4444";
+  const colSub = cs.getPropertyValue("--text-sub").trim() || "#94a3b8";
+  const colDim = cs.getPropertyValue("--text-dim").trim() || "#64748b";
+
+  const padL = compact ? 8 : GANTT_PAD_L;
+  const padR = compact ? 8 : GANTT_PAD_R;
+  const padT = compact ? 10 : 14;
+  const padB = compact ? 10 : 20;
+  const plotW = Math.max(20, W - padL - padR);
+  const plotH = Math.max(20, H - padT - padB);
+
+  const { t0, t1, wins } = getTimelineBounds(snap);
+  const span = Math.max(1, t1 - t0);
+  const s = state.chartSeries;
+  const showTaken = kind !== "hist" && state.category === "taken";
+
+  let maxRate = 10;
+  let maxEnemies = 1;
+  for (const p of pts) {
+    if (compact) {
+      const k = state.category === "healing" ? "hps5" : state.category === "taken" ? "dtps5" : "dps5";
+      maxRate = Math.max(maxRate, Number(p[k]) || 0, state.category === "damage" ? (Number(p.dps) || 0) : 0);
+    } else {
+      if (s.dps5) maxRate = Math.max(maxRate, Number(p.dps5) || 0);
+      if (s.dps) maxRate = Math.max(maxRate, Number(p.dps) || 0);
+      if (s.hps5) maxRate = Math.max(maxRate, Number(p.hps5) || 0);
+      if (showTaken) maxRate = Math.max(maxRate, Number(p.dtps5) || 0);
+    }
+    maxEnemies = Math.max(maxEnemies, safeInt(p.enemies, 0));
+  }
+  maxRate *= 1.14;
+  maxEnemies = Math.max(2, Math.ceil(maxEnemies * 1.15));
+
+  const px = (t) => padL + Math.max(0, Math.min(1, ((Number(t) || 0) - t0) / span)) * plotW;
+  const pyRate = (v) => padT + plotH - (Math.max(0, Math.min(maxRate, Number(v) || 0)) / maxRate) * plotH;
+  const pyEnemy = (v) => padT + plotH - (Math.max(0, Math.min(maxEnemies, Number(v) || 0)) / maxEnemies) * plotH;
+
+  // 1. Subtle background skill-window glow bands
+  if (!compact) {
+    if (wins.length > 0) {
+      ctx.fillStyle = "rgba(56, 189, 248, 0.045)";
+      for (const w of wins) {
+        if (w.is_token && state.mergeSummons) continue;
+        const x1 = px(w.start_sec);
+        const x2 = Math.max(x1 + 1.5, px(w.end_sec));
+        ctx.fillRect(x1, padT, x2 - x1, plotH);
+      }
+    } else {
+      ctx.fillStyle = "rgba(56, 189, 248, 0.05)";
+      for (let i = 0; i < pts.length; i++) {
+        if (safeInt(pts[i].active_skills, 0) > 0) {
+          const x1 = px(pts[i].t);
+          const x2 = i + 1 < pts.length ? px(pts[i + 1].t) : x1 + plotW / pts.length;
+          ctx.fillRect(x1, padT, Math.max(1.5, x2 - x1), plotH);
+        }
+      }
+    }
+  }
+
+  // 2. Grid lines & Left/Right Y-axis labels
+  ctx.strokeStyle = "rgba(148, 163, 184, 0.14)";
+  ctx.lineWidth = 1;
+  const ySteps = compact ? [0.5, 1.0] : [0, 0.5, 1.0];
+  for (const r of ySteps) {
+    const gy = padT + plotH * r;
+    ctx.beginPath();
+    if (r > 0 && r < 1) ctx.setLineDash([3, 4]);
+    else ctx.setLineDash([]);
+    ctx.moveTo(padL, gy);
+    ctx.lineTo(padL + plotW, gy);
+    ctx.stroke();
+  }
+  ctx.setLineDash([]);
+
+  if (!compact) {
+    // Plot left/right boundary lines aligned with Skill Gantt
+    ctx.strokeStyle = "rgba(148, 163, 184, 0.22)";
+    ctx.beginPath();
+    ctx.moveTo(padL, padT);
+    ctx.lineTo(padL, padT + plotH);
+    ctx.moveTo(padL + plotW, padT);
+    ctx.lineTo(padL + plotW, padT + plotH);
+    ctx.stroke();
+
+    ctx.font = "10px Consolas, monospace";
+    ctx.fillStyle = colSub;
+    ctx.textAlign = "right";
+    ctx.fillText(`${fmtCompact(maxRate / 1.14)}/s`, padL - 6, padT + 8);
+    ctx.fillStyle = colDim;
+    ctx.fillText(`${fmtCompact((maxRate / 1.14) * 0.5)}/s`, padL - 6, padT + plotH * 0.5 + 3);
+    ctx.fillText("0/s", padL - 6, padT + plotH);
+
+    if (s.enemies) {
+      ctx.textAlign = "left";
+      ctx.fillStyle = colWarn;
+      ctx.fillText(`${maxEnemies}敌`, padL + plotW + 6, padT + 8);
+      ctx.fillStyle = colDim;
+      ctx.fillText(`${Math.round(maxEnemies * 0.5)}`, padL + plotW + 6, padT + plotH * 0.5 + 3);
+      ctx.fillText("0", padL + plotW + 6, padT + plotH);
+    }
+
+    // Time X-axis labels
+    ctx.fillStyle = colDim;
+    ctx.textAlign = "left";
+    ctx.fillText(fmtTPlus(t0), padL, H - 5);
+    ctx.textAlign = "center";
+    ctx.fillText(fmtTPlus(t0 + span * 0.5), padL + plotW * 0.5, H - 5);
+    ctx.textAlign = "right";
+    ctx.fillText(fmtTPlus(t1), padL + plotW, H - 5);
+  }
+
+  // Helper to stroke smooth polyline + optional gradient fill
+  const drawSeries = (key, stroke, width, dash, fillAlpha, yFn) => {
+    if (pts.length < 2) return;
+    if (fillAlpha > 0) {
+      const grad = ctx.createLinearGradient(0, padT, 0, padT + plotH);
+      grad.addColorStop(0, stroke);
+      grad.addColorStop(1, "rgba(0,0,0,0)");
+      ctx.save();
+      ctx.globalAlpha = fillAlpha;
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.moveTo(px(pts[0].t), padT + plotH);
+      for (let i = 0; i < pts.length; i++) {
+        ctx.lineTo(px(pts[i].t), yFn(pts[i][key]));
+      }
+      ctx.lineTo(px(pts[pts.length - 1].t), padT + plotH);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+    }
+    ctx.save();
+    ctx.strokeStyle = stroke;
+    ctx.lineWidth = width;
+    ctx.lineJoin = "round";
+    ctx.setLineDash(dash || []);
+    ctx.beginPath();
+    for (let i = 0; i < pts.length; i++) {
+      const x = px(pts[i].t);
+      const y = yFn(pts[i][key]);
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+    ctx.restore();
+  };
+
+  if (compact) {
+    const k = state.category === "healing" ? "hps5" : state.category === "taken" ? "dtps5" : "dps5";
+    const col = state.category === "healing" ? colHeal : state.category === "taken" ? colTaken : colAccent;
+    if (state.category === "damage") drawSeries("dps", colAccent2, 1.2, [4, 3], 0, pyRate);
+    drawSeries(k, col, 1.9, [], 0.24, pyRate);
+  } else {
+    // Live Enemy Count step-curve (Right Y-axis)
+    if (s.enemies) {
+      ctx.save();
+      ctx.strokeStyle = colWarn;
+      ctx.globalAlpha = 0.72;
+      ctx.lineWidth = 1.35;
+      ctx.beginPath();
+      for (let i = 0; i < pts.length; i++) {
+        const x = px(pts[i].t);
+        const y = pyEnemy(pts[i].enemies);
+        if (i === 0) ctx.moveTo(x, y);
+        else {
+          ctx.lineTo(x, pyEnemy(pts[i - 1].enemies));
+          ctx.lineTo(x, y);
+        }
+      }
+      ctx.stroke();
+      ctx.restore();
+    }
+    if (s.hps5) drawSeries("hps5", colHeal, 1.5, [], 0.08, pyRate);
+    if (showTaken) drawSeries("dtps5", colTaken, 1.5, [2, 2], 0, pyRate);
+    if (s.dps) drawSeries("dps", colAccent2, 1.6, [5, 3], 0, pyRate);
+    if (s.dps5) drawSeries("dps5", colAccent, 2.1, [], 0.25, pyRate);
+  }
+
+  // 4. Hover crosshair + active point markers
+  const hoverIdx = state.hoverChartByKind[kind];
+  if (hoverIdx != null && pts[hoverIdx]) {
+    const hp = pts[hoverIdx];
+    const hx = px(hp.t);
+    ctx.save();
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.55)";
+    ctx.lineWidth = 1.1;
+    ctx.setLineDash([3, 3]);
+    ctx.beginPath();
+    ctx.moveTo(hx, padT);
+    ctx.lineTo(hx, padT + plotH);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    const dot = (y, col) => {
+      ctx.fillStyle = col;
+      ctx.strokeStyle = "#ffffff";
+      ctx.lineWidth = 1.3;
+      ctx.beginPath();
+      ctx.arc(hx, y, 3.3, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    };
+    if (compact) {
+      const k = state.category === "healing" ? "hps5" : state.category === "taken" ? "dtps5" : "dps5";
+      const col = state.category === "healing" ? colHeal : state.category === "taken" ? colTaken : colAccent;
+      dot(pyRate(hp[k]), col);
+    } else {
+      if (s.enemies) dot(pyEnemy(hp.enemies), colWarn);
+      if (s.hps5) dot(pyRate(hp.hps5), colHeal);
+      if (s.dps) dot(pyRate(hp.dps), colAccent2);
+      if (s.dps5) dot(pyRate(hp.dps5), colAccent);
+    }
+    ctx.restore();
+  }
+
+  ctx.restore();
+}
+
+function updateTimelineHoverDom(kind) {
+  const wrap = document.querySelector(`[data-timeline-wrap="${kind}"]`);
+  if (!wrap) return;
+  const snap = getSnapForChartKind(kind);
+  const canvas = wrap.querySelector(`[data-timeline-canvas="${kind}"]`);
+  if (canvas && snap) drawTimelineCanvas(canvas, snap, kind);
+
+  const staticEl = wrap.querySelector(`[data-timeline-static="${kind}"]`);
+  if (staticEl && snap) staticEl.innerHTML = renderTimelineStaticReadout(snap);
+
+  const hudEl = wrap.querySelector(`[data-timeline-hud="${kind}"]`);
+  const cursors = wrap.querySelectorAll(`[data-gantt-cursor="${kind}"]`);
+  const pts = Array.isArray(snap && snap.timeline) ? snap.timeline : [];
+  const idx = state.hoverChartByKind[kind];
+
+  if (idx == null || !pts[idx]) {
+    if (hudEl) hudEl.style.display = "none";
+    cursors.forEach((c) => { c.style.display = "none"; });
+    return;
+  }
+
+  const pt = pts[idx];
+  const { t0, t1 } = getTimelineBounds(snap);
+  const span = Math.max(1, t1 - t0);
+  const ratio = Math.max(0, Math.min(1, ((Number(pt.t) || 0) - t0) / span));
+
+  cursors.forEach((c) => {
+    c.style.display = "block";
+    c.style.left = `${(ratio * 100).toFixed(2)}%`;
+  });
+
+  if (hudEl) {
+    const compact = canvas && canvas.dataset.compact === "1";
+    const activeOps = getActiveSkillsAtTime(snap, Number(pt.t) || 0, state.mergeSummons);
+    const skillCountFallback = safeInt(pt.active_skills, 0);
+    const skillLine = activeOps.length > 0
+      ? `技能开启: ${esc(activeOps.join(" · "))}`
+      : skillCountFallback > 0
+        ? `技能开启: ${skillCountFallback} 名干员生效中`
+        : "技能开启: 无";
+
+    if (compact) {
+      hudEl.innerHTML = `${fmtTPlus(pt.t)} · 5s <b>${fmtCompact(pt.dps5 || 0)}/s</b> · 敌 <b>${safeInt(pt.enemies, 0)}</b>`;
+      hudEl.style.left = "8px";
+      hudEl.style.minWidth = "auto";
+    } else {
+      hudEl.innerHTML = `
+        <div class="timeline-hud-head">
+          <span class="timeline-hud-t">${fmtTPlus(pt.t)}</span>
+          <span style="color:var(--text-sub)">在场敌数 <b style="color:var(--warn)">${safeInt(pt.enemies, 0)}</b></span>
+        </div>
+        <div class="timeline-hud-grid">
+          <span>5s DPS <b style="color:var(--accent)">${fmtCompact(pt.dps5 || 0)}/s</b></span>
+          <span>全场均伤 <b style="color:var(--accent-2)">${fmtCompact(pt.dps || 0)}/s</b></span>
+          <span>HPS <b style="color:var(--heal)">${fmtCompact(pt.hps5 || 0)}/s</b></span>
+          <span>承伤 <b style="color:var(--taken)">${fmtCompact(pt.dtps5 || 0)}/s</b></span>
+        </div>
+        <div class="timeline-hud-skills">${skillLine}</div>`;
+      const stageW = wrap.clientWidth || 640;
+      const plotW = Math.max(60, stageW - GANTT_PAD_L - GANTT_PAD_R);
+      const hx = GANTT_PAD_L + ratio * plotW;
+      const boxW = 248;
+      const leftPx = hx + 14 + boxW > stageW - 10 ? Math.max(8, hx - boxW - 14) : hx + 14;
+      hudEl.style.left = `${Math.round(leftPx)}px`;
+    }
+    hudEl.style.display = "block";
+  }
+}
+
+function syncAllTimelineCanvases() {
+  for (const kind of ["live", "hist", "rail"]) {
+    if (document.querySelector(`[data-timeline-wrap="${kind}"]`)) {
+      updateTimelineHoverDom(kind);
+    }
+  }
+}
+
+// ==================== 4-TYPE DAMAGE COMPOSITION & EFFECTIVE/OVERKILL ====================
+function computeDamageComposition(snap) {
+  const srcs = Array.isArray(snap && snap.sources) ? snap.sources : [];
+  let phys = 0, arts = 0, trueDmg = 0, elem = 0, eff = 0, ovk = 0, skillDmg = 0;
+  for (const s of srcs) {
+    phys += Number(s.phys) || 0;
+    arts += Number(s.arts) || 0;
+    trueDmg += Number(s.true_dmg) || 0;
+    elem += Number(s.elem) || 0;
+    eff += Number(s.eff_dmg) || 0;
+    ovk += Number(s.overkill) || 0;
+    skillDmg += Number(s.skill_dmg) || 0;
+  }
+  const team = (snap && snap.team) || {};
+  const total = Math.max(0, phys + arts + trueDmg + elem) || Number(team.total_dmg) || 0;
+  if (eff <= 0 && Number(team.total_eff_dmg) > 0) eff = Number(team.total_eff_dmg);
+  if (ovk <= 0 && Number(team.total_overkill) > 0) ovk = Number(team.total_overkill);
+  if (eff <= 0 && total > 0 && ovk === 0) eff = total;
+  return { phys, arts, trueDmg, elem, total, eff, ovk, skillDmg };
+}
+
+function renderDamageCompositionPanel(snap) {
+  const c = computeDamageComposition(snap);
+  const denom = Math.max(0.001, c.total);
+  const pPhys = (c.phys / denom) * 100;
+  const pArts = (c.arts / denom) * 100;
+  const pTrue = (c.trueDmg / denom) * 100;
+  const pElem = (c.elem / denom) * 100;
+
+  const eoDenom = Math.max(0.001, c.eff + c.ovk || c.total);
+  const pEff = Math.min(100, Math.max(0, (c.eff / eoDenom) * 100));
+  const pOvk = Math.min(100 - pEff, Math.max(0, (c.ovk / eoDenom) * 100));
+  const pSkill = c.total > 0 ? Math.min(100, (c.skillDmg / c.total) * 100) : 0;
+
+  return `
+    <div class="comp-panel">
+      <div>
+        <div class="comp-block-title">
+          <span>团队四类伤害构成</span>
+          <span class="mono">总伤害 ${fmtCompact(c.total)}</span>
+        </div>
+        <div class="comp-bar-lg">
+          ${pPhys > 0.1 ? `<div class="bar-seg phys" style="width:${pPhys.toFixed(2)}%" title="物理 ${fmtCompact(c.phys)} (${pPhys.toFixed(1)}%)"></div>` : ""}
+          ${pArts > 0.1 ? `<div class="bar-seg arts" style="width:${pArts.toFixed(2)}%" title="法术 ${fmtCompact(c.arts)} (${pArts.toFixed(1)}%)"></div>` : ""}
+          ${pTrue > 0.1 ? `<div class="bar-seg true" style="width:${pTrue.toFixed(2)}%" title="真伤 ${fmtCompact(c.trueDmg)} (${pTrue.toFixed(1)}%)"></div>` : ""}
+          ${pElem > 0.1 ? `<div class="bar-seg elem" style="width:${pElem.toFixed(2)}%" title="元素 ${fmtCompact(c.elem)} (${pElem.toFixed(1)}%)"></div>` : ""}
+        </div>
+        <div class="comp-chips mono">
+          <div class="comp-chip">
+            <div class="comp-chip-head"><i class="swatch" style="background:var(--phys)"></i>物理</div>
+            <div class="comp-chip-val">${fmtCompact(c.phys)} <span style="color:var(--text-dim)">${pPhys.toFixed(0)}%</span></div>
+          </div>
+          <div class="comp-chip">
+            <div class="comp-chip-head"><i class="swatch" style="background:var(--arts)"></i>法术</div>
+            <div class="comp-chip-val">${fmtCompact(c.arts)} <span style="color:var(--text-dim)">${pArts.toFixed(0)}%</span></div>
+          </div>
+          <div class="comp-chip">
+            <div class="comp-chip-head"><i class="swatch" style="background:var(--true)"></i>真伤</div>
+            <div class="comp-chip-val">${fmtCompact(c.trueDmg)} <span style="color:var(--text-dim)">${pTrue.toFixed(0)}%</span></div>
+          </div>
+          <div class="comp-chip">
+            <div class="comp-chip-head"><i class="swatch" style="background:var(--elem)"></i>元素</div>
+            <div class="comp-chip-val">${fmtCompact(c.elem)} <span style="color:var(--text-dim)">${pElem.toFixed(0)}%</span></div>
+          </div>
+        </div>
+      </div>
+
+      <div>
+        <div class="comp-block-title">
+          <span>有效伤害 vs 斩杀溢出比</span>
+          <span class="mono" style="color:var(--accent)">技能期占比 ${pSkill.toFixed(1)}%</span>
+        </div>
+        <div class="comp-bar-lg">
+          <div class="eff-bar-seg" style="width:${pEff.toFixed(2)}%" title="有效伤害 ${fmtCompact(c.eff)} (${pEff.toFixed(1)}%)"></div>
+          <div class="ovk-bar-seg" style="width:${pOvk.toFixed(2)}%" title="溢出伤害 ${fmtCompact(c.ovk)} (${pOvk.toFixed(1)}%)"></div>
+        </div>
+        <div class="eff-metrics-row mono">
+          <span><i class="swatch" style="background:var(--ok);margin-right:4px"></i>有效 <b>${fmtCompact(c.eff)}</b> (${pEff.toFixed(1)}%)</span>
+          <span><i class="swatch" style="background:var(--bad);margin-right:4px"></i>溢出 <b>${fmtCompact(c.ovk)}</b> (${pOvk.toFixed(1)}%)</span>
+        </div>
+        <div class="mono" style="font-size:10px;color:var(--text-dim);margin-top:6px">
+          技能期总伤 ${fmtCompact(c.skillDmg)} · 平A/被动 ${fmtCompact(Math.max(0, c.total - c.skillDmg))}
+        </div>
+      </div>
+    </div>`;
+}
+
+function renderOpCompositionLine(op) {
+  if (op.total_dmg <= 0.01) {
+    return `<div class="op-comp-line mono"><span>治疗 ${fmtCompact(op.heal)} · 承伤 ${fmtCompact(op.taken)}</span><span>命中 ${safeInt(op.hits, 0)}</span></div>`;
+  }
+  const td = op.total_dmg;
+  const parts = [
+    ["物", op.phys, "var(--phys)"],
+    ["法", op.arts, "var(--arts)"],
+    ["真", op.true_dmg, "var(--true)"],
+    ["元", op.elem, "var(--elem)"],
+  ].filter((p) => p[1] / td >= 0.005);
+  const eoSum = Math.max(0.01, op.eff_dmg + op.overkill || td);
+  const effPct = Math.min(100, (op.eff_dmg / eoSum) * 100);
+  const ovkPct = Math.max(0, (op.overkill / eoSum) * 100);
+  const skPct = Math.min(100, (op.skill_dmg / td) * 100);
+
+  return `
+    <div class="op-comp-line mono">
+      <span class="op-type-pills">
+        ${parts.map(([lbl, val, col]) => `<span style="color:${col}">${lbl} ${Math.round((val / td) * 100)}%</span>`).join("")}
+        ${skPct > 0.5 ? `<span style="color:var(--text-sub)">· 技 ${Math.round(skPct)}%</span>` : ""}
+      </span>
+      <span class="op-eff-pill">有效 ${effPct.toFixed(0)}%${ovkPct >= 0.5 ? ` · 溢 ${ovkPct.toFixed(0)}%` : ""}</span>
     </div>`;
 }
 
@@ -748,7 +1441,7 @@ function renderLiveTab(snap, team) {
             </div>
           </div>
           <div class="card-body" style="padding:10px 12px" data-slot="live-chart">
-            ${renderTimelineChart(snap ? snap.timeline : [], state.category, false)}
+            ${renderTimelineReplayBlock(snap, "live", false)}
           </div>
         </section>
 
@@ -759,6 +1452,7 @@ function renderLiveTab(snap, team) {
           </div>
           <div class="card-body">
             ${rows.length === 0 ? `<div class="empty-state">进入战斗后将自动开始采集（支持官服 Standalone 与私服）。也可点击右上角「模拟预览」查看效果。</div>` : `
+              ${renderDamageCompositionPanel(snap)}
               <div class="op-list">
                 ${rows.map((op, i) => {
                   const [c1, c2] = hashColors(op.owner_id);
@@ -779,7 +1473,10 @@ function renderLiveTab(snap, team) {
                         在场 ${op.active_sec.toFixed(0)}s${op.total_dmg > 0 ? ` · 技 ${skPct}%` : ""}${op.summons.length ? ` · +${op.summons.length}召` : ""}
                       </div>
                     </div>
-                    ${renderStackedBar(op, barVal / maxBar, state.category)}
+                    <div class="op-bar-col">
+                      ${renderStackedBar(op, barVal / maxBar, state.category)}
+                      ${renderOpCompositionLine(op)}
+                    </div>
                     <div class="op-metrics mono">
                       <span class="op-rate">${fmtCompact(op.primary_rate)}/s</span>
                       <span class="op-total">${fmtCompact(op.primary_total)}</span>
@@ -1015,19 +1712,31 @@ function patchTrainerTab(container, snap) {
 }
 
 // ==================== HISTORY TAB ====================
+function getEffectiveHistoryList() {
+  if (state.historyList.length > 0) return state.historyList;
+  if (state.demoMode) return getDemoHistoryBundle().records;
+  return [];
+}
+
 function getFilteredHistory() {
   const kw = state.historySearch.trim().toLowerCase();
-  return state.historyList.filter((r) => {
+  const base = getEffectiveHistoryList();
+  return base.filter((r) => {
     if (!kw) return true;
-    return (r.stage_id || "").toLowerCase().includes(kw) || (r.top_op || "").toLowerCase().includes(kw);
+    const ops = Array.isArray(r.op_names) ? r.op_names.join(" ").toLowerCase() : "";
+    const mvp = String(r.mvp_name || r.top_op || "").toLowerCase();
+    return (r.stage_id || "").toLowerCase().includes(kw) || mvp.includes(kw) || ops.includes(kw);
   });
 }
 
 function renderHistoryListItems(list) {
   if (list.length === 0) {
-    return `<div class="empty-state">暂无本地记录（每次战斗结束自动落盘至 %LOCALAPPDATA%\\ArknightsCS\\battle_history）</div>`;
+    return `<div class="empty-state">暂无本地记录（每次战斗结束自动落盘至 %LOCALAPPDATA%\\ArknightsCS\\battle_history，或开启右上角「模拟预览」体验复盘功能）</div>`;
   }
-  return list.map((r) => `
+  return list.map((r) => {
+    const mvp = r.mvp_name || r.top_op || "";
+    const opNames = Array.isArray(r.op_names) && r.op_names.length ? r.op_names : (mvp ? [mvp] : []);
+    return `
     <div class="hist-item ${state.selectedHistId === r.id ? "selected" : ""}" data-select-hist="${esc(r.id)}">
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:3px">
         <strong class="mono">${esc(r.stage_id)}</strong>
@@ -1037,21 +1746,142 @@ function renderHistoryListItems(list) {
         <span>${fmtDate(r.saved_at)} · ${fmtTime(r.duration_sec)}</span>
         <span>${fmtCompact(r.total_dmg)} · ${fmtCompact(r.dps_full)}/s</span>
       </div>
-      ${r.top_op ? `<div style="font-size:11px;color:var(--text-dim);margin-top:2px">MVP: ${esc(r.top_op)} (${safeInt(r.op_count, 0)}名干员)</div>` : ""}
-    </div>`).join("");
+      ${opNames.length ? `<div style="font-size:11px;color:var(--text-dim);margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">MVP: ${esc(mvp || opNames[0])} · ${esc(opNames.slice(0, 4).join(" / "))}${opNames.length > 4 ? ` +${opNames.length - 4}` : ""}</div>` : ""}
+    </div>`;
+  }).join("");
+}
+
+function deriveSquadNamesFromDoc(doc) {
+  const agg = computeRows(doc, "damage", "full", true);
+  if (agg.rows.length > 0) return agg.rows.map((r) => r.display_name);
+  const healAgg = computeRows(doc, "healing", "full", true);
+  return healAgg.rows.map((r) => r.display_name);
+}
+
+function renderStageLeaderboard(doc, loadedId) {
+  if (!doc) return "";
+  const stageId = doc.stage_id || "unknown_stage";
+  const all = getEffectiveHistoryList();
+  const runs = all.filter((r) => (r.stage_id || "unknown_stage") === stageId).map((r) => Object.assign({}, r));
+
+  if (!runs.some((r) => r.id === loadedId)) {
+    const t = doc.team || {};
+    const names = deriveSquadNamesFromDoc(doc);
+    runs.push({
+      id: loadedId,
+      saved_at: doc.saved_at || 0,
+      stage_id: stageId,
+      duration_sec: Number(doc.duration_sec) || 0,
+      victory: doc.victory !== false,
+      total_dmg: Number(t.total_dmg) || 0,
+      dps_full: Number(t.dps_full) || 0,
+      op_count: names.length,
+      mvp_name: names[0] || "",
+      op_names: names,
+    });
+  }
+
+  for (const r of runs) {
+    if (r.id === loadedId && (!Array.isArray(r.op_names) || r.op_names.length === 0)) {
+      const names = deriveSquadNamesFromDoc(doc);
+      r.op_names = names;
+      if (!r.mvp_name) r.mvp_name = names[0] || "";
+    }
+  }
+
+  if (state.stageBoardSort === "speed") {
+    runs.sort((a, b) => {
+      const va = a.victory !== false ? 1 : 0;
+      const vb = b.victory !== false ? 1 : 0;
+      if (va !== vb) return vb - va;
+      const da = Math.max(0.1, Number(a.duration_sec) || 999999);
+      const db = Math.max(0.1, Number(b.duration_sec) || 999999);
+      if (Math.abs(da - db) > 0.05) return da - db;
+      return (Number(b.dps_full) || 0) - (Number(a.dps_full) || 0);
+    });
+  } else {
+    runs.sort((a, b) => {
+      const diff = (Number(b.dps_full) || 0) - (Number(a.dps_full) || 0);
+      if (Math.abs(diff) > 0.05) return diff;
+      return (Number(a.duration_sec) || 0) - (Number(b.duration_sec) || 0);
+    });
+  }
+
+  const maxDps = Math.max(1, ...runs.map((r) => Number(r.dps_full) || 0));
+
+  return `
+    <div class="stage-board">
+      <div class="stage-board-head">
+        <div class="stage-board-title">
+          <span>同关卡阵容榜</span>
+          <span class="badge accent mono">${esc(stageId)} · ${runs.length} 场</span>
+        </div>
+        <div class="pill-group">
+          <button type="button" data-stage-sort="dps" class="${state.stageBoardSort === "dps" ? "active" : ""}">按全场 DPS</button>
+          <button type="button" data-stage-sort="speed" class="${state.stageBoardSort === "speed" ? "active" : ""}">按通关速度</button>
+        </div>
+      </div>
+      <div class="stage-board-list">
+        ${runs.map((r, idx) => {
+          const isCur = r.id === loadedId;
+          const mvp = r.mvp_name || r.top_op || "";
+          const ops = Array.isArray(r.op_names) && r.op_names.length ? r.op_names : (mvp ? [mvp] : []);
+          const barPct = Math.max(3, Math.min(100, ((Number(r.dps_full) || 0) / maxDps) * 100));
+          return `
+            <div class="stage-board-row ${isCur ? "is-current" : ""}" data-select-hist="${esc(r.id)}">
+              <div class="sb-rank mono">#${idx + 1}</div>
+              <div style="min-width:0">
+                <div style="display:flex;align-items:center;gap:6px;margin-bottom:4px;flex-wrap:wrap">
+                  <span class="badge ${r.victory !== false ? "ok" : "bad"}" style="padding:0 5px">${r.victory !== false ? "胜利" : "结束"}</span>
+                  ${isCur ? `<span class="badge accent" style="padding:0 6px">当前战报</span>` : ""}
+                  <span class="mono" style="font-size:10px;color:var(--text-dim)">${fmtDate(r.saved_at)}</span>
+                </div>
+                <div class="squad-chips">
+                  ${ops.length === 0 ? `<span class="squad-chip">${safeInt(r.op_count, 0)}名干员</span>` : ops.slice(0, 5).map((nm, k) => `
+                    <span class="squad-chip ${k === 0 ? "mvp" : ""}">${k === 0 ? "★ " : ""}${esc(nm)}</span>
+                  `).join("")}
+                  ${ops.length > 5 ? `<span class="squad-chip mono">+${ops.length - 5}</span>` : ""}
+                </div>
+              </div>
+              <div class="sb-bar-wrap">
+                <div class="sb-bar-track"><div class="sb-bar-fill" style="width:${barPct.toFixed(1)}%"></div></div>
+                <div class="mono" style="font-size:10px;color:var(--text-dim);display:flex;justify-content:space-between">
+                  <span>总伤 ${fmtCompact(r.total_dmg)}</span>
+                  <span>${safeInt(r.op_count || ops.length, 0)}人编队</span>
+                </div>
+              </div>
+              <div class="sb-metrics mono">
+                <strong style="color:var(--accent);font-size:13px">${fmtCompact(r.dps_full)}/s</strong>
+                <span style="color:var(--text-sub)">耗时 ${fmtTime(r.duration_sec)}</span>
+              </div>
+            </div>`;
+        }).join("")}
+      </div>
+    </div>`;
 }
 
 function renderHistoryDetailInner() {
   const doc = state.selectedHistDoc;
   const loadedId = state.loadedHistId;
   const ready = Boolean(doc && loadedId && !state.selectedHistLoading);
-  const agg = ready ? computeRows(doc, state.category, "full", state.mergeSummons) : null;
+  const cat = state.histCategory || "damage";
+  const agg = ready ? computeRows(doc, cat, "full", state.mergeSummons) : null;
+  const team = (doc && doc.team) || {};
 
   return `
         <div class="card-header">
-          <div class="card-title">${state.selectedHistLoading ? "正在加载战报详情..." : ready ? `战报详情 // ${esc(doc.stage_id)}` : "战报复盘"}</div>
+          <div class="card-title">
+            ${state.selectedHistLoading ? "正在加载战报详情..." : ready ? `战报复盘 // ${esc(doc.stage_id)}` : "战报复盘"}
+            ${ready ? `<span class="badge ${doc.victory !== false ? "ok" : "bad"}" style="margin-left:4px">${doc.victory !== false ? "胜利" : "结束"} · ${fmtTime(doc.duration_sec)} · ${fmtCompact(team.dps_full)}/s</span>` : ""}
+          </div>
           ${ready ? `
-            <div style="display:flex;gap:6px">
+            <div style="display:flex;gap:6px;flex-wrap:wrap">
+              <div class="pill-group">
+                <button type="button" data-set-hist-cat="damage" class="${cat === "damage" ? "active" : ""}">伤害</button>
+                <button type="button" data-set-hist-cat="healing" class="${cat === "healing" ? "active" : ""}">治疗</button>
+                <button type="button" data-set-hist-cat="taken" class="${cat === "taken" ? "active" : ""}">承伤</button>
+              </div>
+              <button class="btn xs ${state.mergeSummons ? "active" : ""}" data-toggle-summons="1">${state.mergeSummons ? "合召唤" : "拆召唤"}</button>
               <button class="btn xs primary" data-action="export-hist-png" data-hist-id="${esc(loadedId)}">导出长图 PNG</button>
               <button class="btn xs" data-action="export-hist-json" data-hist-id="${esc(loadedId)}">导出 JSON</button>
               <button class="btn xs danger" data-action="delete-hist" data-hist-id="${esc(loadedId)}">删除</button>
@@ -1059,21 +1889,28 @@ function renderHistoryDetailInner() {
         </div>
         <div class="card-body">
           ${state.selectedHistLoading ? `<div class="empty-state">正在读取战报详情...</div>` : !ready ? `<div class="empty-state">请从左侧选择一场历史战绩进行复盘</div>` : `
-            <div style="margin-bottom:10px">${renderTimelineChart(doc.timeline || [], "damage", false)}</div>
+            <div style="margin-bottom:12px">${renderTimelineReplayBlock(doc, "hist", false)}</div>
+            ${renderDamageCompositionPanel(doc)}
             <div class="op-list">
-              ${agg.rows.map((op, i) => {
+              ${agg.rows.length === 0 ? `<div class="empty-state" style="padding:14px">该分类下暂无干员记录</div>` : agg.rows.map((op, i) => {
                 const [c1, c2] = hashColors(op.owner_id);
                 const maxTot = Math.max(1, agg.rows[0].primary_total);
                 const share = agg.teamPrimary > 0 ? (op.primary_total / agg.teamPrimary) * 100 : 0;
+                const dur = Math.max(1, Number(doc.duration_sec) || 1);
+                const act = op.active_sec >= 0.5 ? op.active_sec : dur;
+                const skCov = act > 0 ? Math.min(100, (op.skill_sec / act) * 100) : 0;
                 return `
-                <div class="op-row">
+                <div class="op-row" style="cursor:default">
                   <div class="op-rank mono">#${i + 1}</div>
                   <div class="op-avatar" style="--av-c1:${c1};--av-c2:${c2}">${esc(op.display_name.slice(0, 1))}</div>
                   <div class="op-name-cell">
-                    <div class="op-name">${esc(op.display_name)}</div>
-                    <div class="op-sub mono">有效 ${fmtCompact(op.eff_dmg)} · 溢出 ${fmtCompact(op.overkill)}</div>
+                    <div class="op-name">${op.is_token ? `<span class="tok-tag">召</span>` : ""}<span>${esc(op.display_name)}</span></div>
+                    <div class="op-sub mono">在场 ${op.active_sec.toFixed(0)}s · 技覆 ${skCov.toFixed(0)}% (${op.skill_sec.toFixed(1)}s)</div>
                   </div>
-                  ${renderStackedBar(op, op.primary_total / maxTot, "damage")}
+                  <div class="op-bar-col">
+                    ${renderStackedBar(op, op.primary_total / maxTot, cat)}
+                    ${renderOpCompositionLine(op)}
+                  </div>
                   <div class="op-metrics mono">
                     <span class="op-rate">${fmtCompact(op.primary_rate)}/s</span>
                     <span class="op-total">${fmtCompact(op.primary_total)}</span>
@@ -1081,7 +1918,8 @@ function renderHistoryDetailInner() {
                   </div>
                 </div>`;
               }).join("")}
-            </div>`}
+            </div>
+            ${renderStageLeaderboard(doc, loadedId)}`}
         </div>`;
 }
 
@@ -1127,6 +1965,7 @@ function patchHistoryDetail(container) {
   const detailEl = container.querySelector('[data-slot="hist-detail"]');
   if (detailEl) {
     detailEl.innerHTML = renderHistoryDetailInner();
+    updateTimelineHoverDom("hist");
   }
 }
 
@@ -1260,7 +2099,7 @@ function renderSideRailBody(snap, st) {
     return `
         ${offlineBanner}
         <div style="margin-bottom:8px">${renderFilterPills(true)}</div>
-        <div style="margin-bottom:8px" data-slot="rail-chart">${renderTimelineChart(snap ? snap.timeline : [], state.category, true)}</div>
+        <div style="margin-bottom:8px" data-slot="rail-chart">${renderTimelineReplayBlock(snap, "rail", true)}</div>
         ${rows.length === 0 ? `<div class="empty-state">${st.offline ? "等待桥接重连..." : "等待战斗伤害..."}</div>` : rows.slice(0, 12).map((op, i) => {
           const barVal = state.rateMode === "recent5s" ? op.primary_rate : op.primary_total;
           const share = Math.min(100, (barVal / shareDenom) * 100);
@@ -1408,10 +2247,7 @@ function render(opts = {}) {
     const tabs = root.querySelector('[data-slot="rail-tabs"]');
     const body = root.querySelector('[data-slot="rail-body"]');
     if (source === "chart" && state.railTab === "dps") {
-      const chartSlot = root.querySelector('[data-slot="rail-chart"]');
-      if (chartSlot) {
-        chartSlot.innerHTML = renderTimelineChart(snap ? snap.timeline : [], state.category, true);
-      }
+      updateTimelineHoverDom("rail");
       return;
     }
     if (hdr) hdr.innerHTML = renderSideRailHeader(snap, team, st);
@@ -1432,6 +2268,7 @@ function render(opts = {}) {
         body.innerHTML = renderSideRailBody(snap, st);
         body.scrollTop = prevScroll;
         mountedRailTab = state.railTab;
+        if (state.railTab === "dps") updateTimelineHoverDom("rail");
       }
     }
     return;
@@ -1462,11 +2299,8 @@ function render(opts = {}) {
   const navbar = root.querySelector('[data-slot="navbar"]');
   const mainEl = root.querySelector('[data-slot="main"]');
 
-  if (source === "chart" && state.tab === "live" && mountedConsoleTab === "live") {
-    const chartSlot = root.querySelector('[data-slot="live-chart"]');
-    if (chartSlot) {
-      chartSlot.innerHTML = renderTimelineChart(snap ? snap.timeline : [], state.category, false);
-    }
+  if (source === "chart") {
+    syncAllTimelineCanvases();
     return;
   }
 
@@ -1499,6 +2333,7 @@ function render(opts = {}) {
     if (nextOpList && opScroll) nextOpList.scrollTop = opScroll;
     const nextEnemyList = mainEl.querySelector(".enemy-list");
     if (nextEnemyList && enemyScroll) nextEnemyList.scrollTop = enemyScroll;
+    updateTimelineHoverDom("live");
   } else if (state.tab === "trainer") {
     if (mountedConsoleTab !== "trainer" || !mainEl.querySelector("[data-trainer-root]")) {
       mainEl.innerHTML = renderTrainerTab(snap);
@@ -1512,6 +2347,7 @@ function render(opts = {}) {
       mainEl.innerHTML = renderHistoryTab();
       mainEl.scrollTop = 0;
       mountedConsoleTab = "history";
+      updateTimelineHoverDom("hist");
     } else if (source !== "snapshot") {
       patchHistoryList(mainEl);
       patchHistoryDetail(mainEl);
@@ -1530,28 +2366,44 @@ function render(opts = {}) {
 let historyLoadGen = 0;
 
 async function refreshHistory() {
+  if (state.demoMode && state.historyList.length === 0 && !state.selectedHistId) {
+    const demoFirst = getDemoHistoryBundle().records[0];
+    if (demoFirst) await selectHistory(demoFirst.id);
+  }
   try {
     const res = await apiFetch("/api/live/history");
     state.historyList = Array.isArray(res.records) ? res.records : [];
-    if (state.selectedHistId && !state.historyList.some((r) => r.id === state.selectedHistId)) {
-      historyLoadGen += 1;
-      state.selectedHistId = null;
-      state.loadedHistId = null;
-      state.selectedHistDoc = null;
-      state.selectedHistLoading = false;
-    }
-    if (state.historyList.length && !state.selectedHistId) {
-      await selectHistory(state.historyList[0].id);
-      return;
-    }
-    render({ source: "history-filter" });
-    render({ source: "history-detail" });
   } catch (_) {}
+
+  const effList = getEffectiveHistoryList();
+  if (state.selectedHistId && !effList.some((r) => r.id === state.selectedHistId)) {
+    historyLoadGen += 1;
+    state.selectedHistId = null;
+    state.loadedHistId = null;
+    state.selectedHistDoc = null;
+    state.selectedHistLoading = false;
+  }
+  if (effList.length && !state.selectedHistId) {
+    render({ source: "history-filter" });
+    await selectHistory(effList[0].id);
+    return;
+  }
+  render({ source: "history-filter" });
+  render({ source: "history-detail" });
 }
 
 async function selectHistory(id) {
   const reqGen = ++historyLoadGen;
   state.selectedHistId = id;
+  state.hoverChartByKind.hist = null;
+  if (String(id || "").startsWith("demo_hist_")) {
+    const demoBundle = getDemoHistoryBundle();
+    state.selectedHistDoc = demoBundle.docs[id] || null;
+    state.loadedHistId = state.selectedHistDoc ? id : null;
+    state.selectedHistLoading = false;
+    render({ source: "history-detail" });
+    return;
+  }
   state.loadedHistId = null;
   state.selectedHistDoc = null;
   state.selectedHistLoading = true;
@@ -1614,9 +2466,28 @@ if (companionChannel) {
 }
 
 document.addEventListener("click", async (e) => {
-  const el = e.target.closest("[data-tab],[data-rail-tab],[data-set-cat],[data-set-rate],[data-toggle-summons],[data-select-row],[data-set-theme],[data-action],[data-trainer-toggle],[data-trainer-cmd],[data-select-hist],[data-native],[data-rail-side]");
+  const el = e.target.closest("[data-tab],[data-rail-tab],[data-set-cat],[data-set-hist-cat],[data-set-rate],[data-toggle-summons],[data-toggle-series],[data-stage-sort],[data-select-row],[data-set-theme],[data-action],[data-trainer-toggle],[data-trainer-cmd],[data-select-hist],[data-native],[data-rail-side]");
   if (!el) return;
 
+  if (el.dataset.toggleSeries) {
+    const k = el.dataset.toggleSeries;
+    if (Object.prototype.hasOwnProperty.call(state.chartSeries, k)) {
+      state.chartSeries[k] = !state.chartSeries[k];
+      el.classList.toggle("on", state.chartSeries[k]);
+      syncAllTimelineCanvases();
+    }
+    return;
+  }
+  if (el.dataset.stageSort) {
+    state.stageBoardSort = el.dataset.stageSort;
+    render({ source: "history-detail" });
+    return;
+  }
+  if (el.dataset.setHistCat) {
+    state.histCategory = el.dataset.setHistCat;
+    render({ source: "history-detail" });
+    return;
+  }
   if (el.dataset.tab) {
     state.tab = el.dataset.tab;
     if (state.tab === "history") refreshHistory();
@@ -1729,6 +2600,12 @@ document.addEventListener("click", async (e) => {
     const act = el.dataset.action;
     if (act === "toggle-demo") {
       state.demoMode = !state.demoMode;
+      if (!state.demoMode && String(state.selectedHistId || "").startsWith("demo_hist_")) {
+        state.selectedHistId = null;
+        state.loadedHistId = null;
+        state.selectedHistDoc = null;
+      }
+      if (state.tab === "history") refreshHistory();
       render();
     } else if (act === "cycle-rate") {
       const order = ["full", "active", "recent5s"];
@@ -1793,6 +2670,10 @@ document.addEventListener("click", async (e) => {
     } else if (act === "delete-hist") {
       const targetId = el.dataset.histId || state.loadedHistId;
       if (state.selectedHistLoading || !targetId || targetId !== state.loadedHistId) {
+        return;
+      }
+      if (String(targetId).startsWith("demo_hist_")) {
+        toast("预览模式下不删除演示战报");
         return;
       }
       historyLoadGen += 1;
@@ -1887,25 +2768,68 @@ document.addEventListener("change", async (e) => {
   }
 });
 
-// Chart hover crosshair (updates only chart slot so inputs/scroll stay mounted)
+// HTML5 Canvas Timeline hover crosshair (updates only canvas + floating HUD + Gantt cursor; zero DOM teardown)
 document.addEventListener("mousemove", (e) => {
-  const wrap = e.target.closest("[data-chart-pts]");
-  if (!wrap) {
-    if (state.hoverChartIdx !== null) {
-      state.hoverChartIdx = null;
-      render({ source: "chart" });
+  const wrap = e.target.closest("[data-timeline-wrap]");
+  for (const k of ["live", "hist", "rail"]) {
+    if ((!wrap || wrap.dataset.timelineWrap !== k) && state.hoverChartByKind[k] !== null) {
+      state.hoverChartByKind[k] = null;
+      updateTimelineHoverDom(k);
+    }
+  }
+  if (!wrap) return;
+  if (e.target.closest(".timeline-toolbar")) return;
+
+  const kind = wrap.dataset.timelineWrap;
+  const snap = getSnapForChartKind(kind);
+  const pts = Array.isArray(snap && snap.timeline) ? snap.timeline : [];
+  if (pts.length < 2) return;
+
+  const canvas = wrap.querySelector(`[data-timeline-canvas="${kind}"]`);
+  const compact = canvas && canvas.dataset.compact === "1";
+  const rect = (canvas || wrap).getBoundingClientRect();
+  const padL = compact ? 8 : GANTT_PAD_L;
+  const padR = compact ? 8 : GANTT_PAD_R;
+  const plotW = Math.max(1, rect.width - padL - padR);
+  const relX = e.clientX - rect.left - padL;
+  if (relX < -6 || relX > plotW + 6) {
+    if (state.hoverChartByKind[kind] !== null) {
+      state.hoverChartByKind[kind] = null;
+      updateTimelineHoverDom(kind);
     }
     return;
   }
-  const n = Number(wrap.dataset.chartPts) || 0;
-  if (n < 2) return;
-  const rect = wrap.getBoundingClientRect();
-  const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
-  const idx = Math.round(ratio * (n - 1));
-  if (idx !== state.hoverChartIdx) {
-    state.hoverChartIdx = idx;
-    render({ source: "chart" });
+
+  const ratio = Math.max(0, Math.min(1, relX / plotW));
+  const { t0, t1 } = getTimelineBounds(snap);
+  const targetT = t0 + ratio * (t1 - t0);
+
+  let bestIdx = 0;
+  let bestDist = Infinity;
+  for (let i = 0; i < pts.length; i++) {
+    const d = Math.abs((Number(pts[i].t) || 0) - targetT);
+    if (d < bestDist) {
+      bestDist = d;
+      bestIdx = i;
+    }
   }
+  if (state.hoverChartByKind[kind] !== bestIdx) {
+    state.hoverChartByKind[kind] = bestIdx;
+    updateTimelineHoverDom(kind);
+  }
+});
+
+document.addEventListener("mouseleave", () => {
+  for (const k of ["live", "hist", "rail"]) {
+    if (state.hoverChartByKind[k] !== null) {
+      state.hoverChartByKind[k] = null;
+      updateTimelineHoverDom(k);
+    }
+  }
+});
+
+window.addEventListener("resize", () => {
+  syncAllTimelineCanvases();
 });
 
 // Native window drag for frameless transparent HUD

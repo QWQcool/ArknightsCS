@@ -69,6 +69,8 @@ def isolated_s3_s4(tmp_path, monkeypatch):
     monkeypatch.setattr(sr_mod, "STUDIO_RULES_PATH", rules_path)
     monkeypatch.setattr(ss_mod, "STUDIO_STORIES_DIR", stories_dir)
     monkeypatch.setattr(ss_mod, "STORY_STATE_PATH", story_state_path)
+    monkeypatch.setattr(ss_mod, "_TRANSIENT_STORY_OVERRIDES", {})
+    monkeypatch.setattr(ss_mod, "_TRANSIENT_STORY_REVISION", 0)
     monkeypatch.setattr(sc_mod, "STUDIO_CHARS_DIR", chars_dir)
     monkeypatch.setattr(ms_mod, "OPERATOR_MODS_PATH", mods_path)
     monkeypatch.setattr(sb_mod, "OPERATOR_MODS_PATH", mods_path)
