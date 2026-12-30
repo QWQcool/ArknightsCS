@@ -950,6 +950,11 @@ fn create_rail(
     }
 }
 
+const HUD_LOGICAL_WIDTH: f64 = 430.0;
+const HUD_INITIAL_HEIGHT: f64 = 96.0;
+const HUD_MIN_HEIGHT: f64 = 72.0;
+const HUD_MAX_HEIGHT: f64 = 440.0;
+
 fn create_hud(
     elwt: &EventLoopWindowTarget<UserEvent>,
     web_ctx: &mut WebContext,
@@ -964,14 +969,19 @@ fn create_hud(
         .with_window_icon(load_window_icon())
         .with_decorations(false)
         .with_transparent(true)
+        .with_undecorated_shadow(false)
+        .with_resizable(false)
+        .with_skip_taskbar(true)
         .with_always_on_top(true)
-        .with_inner_size(LogicalSize::new(430.0, 340.0))
+        .with_inner_size(LogicalSize::new(HUD_LOGICAL_WIDTH, HUD_INITIAL_HEIGHT))
         .with_position(LogicalPosition::new(36.0, 120.0))
         .with_visible(true)
         .build(elwt)
         .expect("Failed to create transparent HUD window");
     apply_ex_style(&window, WS_EX_TOOLWINDOW as isize);
-    let _ = window.set_ignore_cursor_events(hud_locked);
+    if hud_locked {
+        let _ = window.set_ignore_cursor_events(true);
+    }
     let url = format!("{base_url}/?view=hud");
     let webview = make_companion_webview(
         &window,
@@ -1182,8 +1192,12 @@ fn apply_companion_window_action(
                     }
                     let msg = json!({ "type": "hud_lock_state", "locked": *hud_locked });
                     broadcast_companion_js(&[Some(hud)], &msg);
+                    let vis_msg = json!({ "type": "hud_visibility", "visible": true });
+                    broadcast_companion_js(&[Some(hud)], &vis_msg);
                 } else {
                     auto_link_state.auto_opened_hud = false;
+                    let vis_msg = json!({ "type": "hud_visibility", "visible": false });
+                    broadcast_companion_js(&[Some(hud)], &vis_msg);
                 }
             } else {
                 *hud_pane = Some(create_hud(
@@ -1248,6 +1262,17 @@ fn apply_companion_window_action(
             if !*hud_locked {
                 if let Some(hud) = hud_pane.as_ref() {
                     let _ = hud.window.drag_window();
+                }
+            }
+        }
+        "resize_hud" => {
+            if let Some(h_raw) = v.get("height").and_then(|x| x.as_f64()) {
+                if h_raw.is_finite() {
+                    let h = h_raw.clamp(HUD_MIN_HEIGHT, HUD_MAX_HEIGHT).ceil();
+                    if let Some(hud) = hud_pane.as_ref() {
+                        hud.window
+                            .set_inner_size(LogicalSize::new(HUD_LOGICAL_WIDTH, h));
+                    }
                 }
             }
         }
@@ -1693,6 +1718,8 @@ fn main() {
                                 }
                                 let msg = json!({ "type": "hud_lock_state", "locked": hud_locked });
                                 broadcast_companion_js(&[Some(&*h)], &msg);
+                                let vis_msg = json!({ "type": "hud_visibility", "visible": true });
+                                broadcast_companion_js(&[Some(&*h)], &vis_msg);
                                 companion_changed = true;
                             }
                         } else {
@@ -1738,6 +1765,8 @@ fn main() {
                             if h.visible {
                                 h.visible = false;
                                 h.window.set_visible(false);
+                                let vis_msg = json!({ "type": "hud_visibility", "visible": false });
+                                broadcast_companion_js(&[Some(&*h)], &vis_msg);
                                 companion_changed = true;
                             }
                         }
@@ -1778,7 +1807,11 @@ fn main() {
                     p.needs_reload = !trusted_loaded;
                     if trusted_loaded {
                         if matches!(pane, CompanionPaneKind::Hud) {
-                            let _ = p.window.set_ignore_cursor_events(hud_locked);
+                            if hud_locked {
+                                let _ = p.window.set_ignore_cursor_events(true);
+                            }
+                            let vis_msg = json!({ "type": "hud_visibility", "visible": p.visible });
+                            broadcast_companion_js(&[Some(&*p)], &vis_msg);
                         }
                         let msg = json!({ "type": "hud_lock_state", "locked": hud_locked });
                         broadcast_companion_js(&[Some(&*p)], &msg);
@@ -1858,6 +1891,8 @@ fn main() {
                                     let _ = h.webview.load_url(&format!("{base_url}/?view=hud"));
                                     h.needs_reload = false;
                                 }
+                                let vis_msg = json!({ "type": "hud_visibility", "visible": true });
+                                broadcast_companion_js(&[Some(&*h)], &vis_msg);
                                 auto_link_state.auto_opened_hud = true;
                                 changed = true;
                             }
@@ -2257,6 +2292,8 @@ fn main() {
                     if let Some(hud) = hud_pane.as_mut() {
                         hud.visible = false;
                         hud.window.set_visible(false);
+                        let vis_msg = json!({ "type": "hud_visibility", "visible": false });
+                        broadcast_companion_js(&[Some(&*hud)], &vis_msg);
                     }
                     auto_link_state.auto_opened_hud = false;
                     let snap = make_companion_snapshot(

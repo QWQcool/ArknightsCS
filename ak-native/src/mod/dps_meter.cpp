@@ -229,7 +229,7 @@ MetricCategory g_category     = MetricCategory::Damage;
 RateMode       g_rateMode     = RateMode::FullBattle;
 bool           g_mergeSummons = true;
 
-std::atomic<bool> g_visible{true};
+std::atomic<bool> g_visible{false};
 std::atomic<bool> g_autoUpload{true};
 std::atomic<bool> g_offlineMode{false};
 std::atomic<bool> g_inBattleAtomic{false};

@@ -705,6 +705,7 @@ pub fn is_companion_allowlisted_action(kind: &str) -> bool {
             | "set_hud_lock"
             | "drag_hud"
             | "start_drag"
+            | "resize_hud"
             | "set_rail_side"
             | "snap_rail"
             | "show_console"
@@ -6859,6 +6860,7 @@ mod tests {
             );
         }
         assert!(is_companion_allowlisted_action("toggle_hud"));
+        assert!(is_companion_allowlisted_action("resize_hud"));
         assert!(is_companion_allowlisted_action("open_launcher"));
     }
 

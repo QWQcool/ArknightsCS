@@ -2180,6 +2180,7 @@ function renderHudInner(snap, st) {
           <button class="btn xs" data-toggle-summons="1">${state.mergeSummons ? "合召" : "拆召"}</button>
           <button class="btn xs" data-action="reset-dps">清</button>
           ${IS_COMPANION ? `<button class="btn xs" data-native="toggle_hud_lock" title="锁定穿透 (Ctrl+Shift+L)">${state.hudLocked ? "锁" : "移"}</button>` : ""}
+          ${IS_COMPANION ? `<button class="btn xs" data-native="toggle_hud" title="隐藏悬浮 HUD (Ctrl+Shift+H)">×</button>` : ""}
         </div>
       </div>
 
@@ -2227,6 +2228,7 @@ function render(opts = {}) {
       card.classList.toggle("is-offline", Boolean(st.offline));
       if (source !== "opacity") {
         card.innerHTML = renderHudInner(snap, st);
+        scheduleHudWindowResize();
       }
     }
     return;
@@ -2839,12 +2841,57 @@ document.addEventListener("mousedown", (e) => {
   }
 });
 
-// Receive native Companion shell broadcasts (theme sync / lock sync / opacity)
+// Companion HUD auto-height fit & ImGui HUD mutual exclusion
+let hudWindowVisible = VIEW_MODE === "hud";
+let hudNeedsMutexSync = VIEW_MODE === "hud";
+let lastReportedHudHeight = 0;
+let hudResizeRaf = 0;
+
+function scheduleHudWindowResize(force = false) {
+  if (VIEW_MODE !== "hud" || !IS_COMPANION) return;
+  if (hudResizeRaf) return;
+  hudResizeRaf = requestAnimationFrame(() => {
+    hudResizeRaf = 0;
+    const rootEl = document.querySelector(".hud-root");
+    if (!rootEl) return;
+    const rect = rootEl.getBoundingClientRect();
+    const h = Math.max(72, Math.min(440, Math.ceil(rect.height + 2)));
+    if (force || Math.abs(h - lastReportedHudHeight) >= 2) {
+      lastReportedHudHeight = h;
+      postNative({ type: "resize_hud", height: h });
+    }
+  });
+}
+
+function syncHudMutualExclusion(snap) {
+  if (VIEW_MODE !== "hud" || !hudWindowVisible || !hudNeedsMutexSync) return;
+  if (!state.connected || state.demoMode || !snap) return;
+  hudNeedsMutexSync = false;
+  if (snap.hud_visible === true) {
+    apiFetch("/api/live/dps/hud", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ visible: false }),
+    }).catch(() => {});
+  }
+}
+
+// Receive native Companion shell broadcasts (theme sync / lock sync / opacity / visibility)
 function handleNativeBroadcast(msg) {
   if (!msg || typeof msg !== "object") return;
   if (msg.type === "hud_lock_state") {
     state.hudLocked = Boolean(msg.locked);
     render();
+  } else if (msg.type === "hud_visibility") {
+    const vis = Boolean(msg.visible);
+    hudWindowVisible = vis;
+    if (vis) {
+      hudNeedsMutexSync = true;
+      syncHudMutualExclusion(state.snapshot);
+      scheduleHudWindowResize(true);
+    } else {
+      hudNeedsMutexSync = false;
+    }
   } else if (msg.type === "companion_state") {
     const comp = msg.companion && typeof msg.companion === "object" ? msg.companion : msg;
     if (typeof comp.hud_locked === "boolean") {
@@ -2934,7 +2981,11 @@ function connectStream() {
         if (wasOffline) {
           probedAdmin = false;
           state.adminOnline = false;
+          if (VIEW_MODE === "hud" && hudWindowVisible) {
+            hudNeedsMutexSync = true;
+          }
         }
+        syncHudMutualExclusion(snap);
         if (!probedAdmin && snap.mode === "full" && snap.admin_url) {
           const safeAdmin = sanitizeLoopbackOrigin(snap.admin_url);
           probedAdmin = true;

@@ -1718,7 +1718,7 @@ void DrawTrainerSyncSubTab()
     ImGui::Separator();
     ImGui::TextColored(ui::kAccent, offline ? "实时 DPS 浮窗 (本地)" : "实时 DPS 浮窗 & 干员魔改注入");
     bool dpsVis = ak::dps_meter::IsVisible();
-    if (ImGui::Checkbox("显示实时 DPS 浮窗 (F6)", &dpsVis))
+    if (ImGui::Checkbox("显示游戏内 ImGui DPS 浮窗 (F6，默认隐藏，与伴侣 HUD 互斥)", &dpsVis))
         ak::dps_meter::SetVisible(dpsVis);
     if (!offline)
     {
