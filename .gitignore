@@ -45,6 +45,7 @@ tools/
 # Web GM frontend dependencies
 ak-web-ui/node_modules/
 
-# Native WebView2 companion build intermediates (prebuilt ak-companion.exe + x64 WebView2Loader.dll are tracked)
+# Native WebView2 companion build intermediates (prebuilt ArknightsCS.exe / ak-companion.exe + x64 WebView2Loader.dll are tracked)
 ak-companion/target/
+!WebView2Loader.dll
 !ak-companion/build/WebView2Loader.dll
