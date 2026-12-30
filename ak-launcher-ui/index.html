@@ -256,9 +256,8 @@
       <!-- TIER 1: Bottom-Right Minimal Launch Cluster (Inline Mode Mini-Pill + Flagship CTA) -->
       <section id="stage-launch-cluster" class="stage-launch-cluster" aria-label="快速启动">
         <div class="mini-mode-pill" role="tablist" aria-label="快速切换私服/官服">
-          <button id="btn-mini-mode-native" type="button" class="mini-mode-btn is-active" data-mode="Native" role="tab" aria-selected="true" title="私服完整模式 (Native / Both)">
+          <button id="btn-mini-mode-native" type="button" class="mini-mode-btn is-active" data-mode="Native" role="tab" aria-selected="true" title="私服完整模式 (Native)">
             <span>私服</span>
-            <span id="mini-both-badge" class="mini-both-badge is-hidden" title="已启用 Frida 双通道兼容">+F</span>
           </button>
           <button id="btn-mini-mode-standalone" type="button" class="mini-mode-btn" data-mode="Standalone" role="tab" aria-selected="false" title="官服独立模式 (Standalone)">
             <span>官服</span>
@@ -305,7 +304,7 @@
         <div class="panel-header dock-header">
           <div>
             <h2 class="panel-title">控制台</h2>
-            <p class="panel-subtitle">运行模式 · 环境自检 · 存档槽位与工具</p>
+            <p class="panel-subtitle">运行模式 · 环境自检 · 版本符号 · 存档槽位与工具</p>
           </div>
           <button id="btn-close-dock" type="button" class="panel-close-btn" aria-label="收起控制台">
             <svg class="ui-icon-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
@@ -330,10 +329,6 @@
             </div>
             <div class="mode-subrow">
               <span id="mode-desc" class="mode-desc">本地私服 + Web GM + 肉鸽导演 + 修改器</span>
-              <label id="frida-compat-wrap" class="mini-check-pill" title="启用 Both 模式（Native + Frida 双通道兼容）">
-                <input id="chk-both-mode" type="checkbox" />
-                <span>Frida 兼容</span>
-              </label>
             </div>
           </div>
 
@@ -368,6 +363,69 @@
                 <span id="dot-bridge" class="env-dot is-idle"></span>
                 <span class="env-key">伴侣桥接</span>
                 <span id="env-bridge-val" class="env-val">待机</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- Card 2.5: Version Tracking & Symbol Sentinel -->
+          <div id="sentinel-card" class="deck-card sentinel-card">
+            <div class="card-head-row sentinel-head-row">
+              <div class="card-head-left">
+                <span class="card-title">版本跟版 &amp; 符号体检</span>
+              </div>
+              <span id="sentinel-status-pill" class="sentinel-status-pill is-idle">未检测</span>
+            </div>
+
+            <div class="sentinel-telemetry">
+              <div class="sentinel-row">
+                <span id="sentinel-ver-dot" class="env-dot is-idle" aria-hidden="true"></span>
+                <div class="sentinel-row-body">
+                  <div class="sentinel-row-top">
+                    <span class="sentinel-row-label">数据表 &amp; 官服版本</span>
+                    <span id="sentinel-ver-badge" class="sentinel-mini-badge is-idle">未检测</span>
+                  </div>
+                  <div id="sentinel-ver-main" class="sentinel-row-main">点击「检测版本」对比本地与官服状态</div>
+                  <div id="sentinel-ver-sub" class="sentinel-row-sub is-hidden"></div>
+                </div>
+              </div>
+
+              <div class="sentinel-row">
+                <span id="sentinel-sym-dot" class="env-dot is-idle" aria-hidden="true"></span>
+                <div class="sentinel-row-body">
+                  <div class="sentinel-row-top">
+                    <span class="sentinel-row-label">客户端符号体检</span>
+                    <span id="sentinel-sym-badge" class="sentinel-mini-badge is-idle">未体检</span>
+                  </div>
+                  <div id="sentinel-sym-main" class="sentinel-row-main">点击「符号体检」校验导出与 IL2CPP 符号</div>
+                  <div id="sentinel-sym-sub" class="sentinel-row-sub is-hidden"></div>
+                </div>
+              </div>
+            </div>
+
+            <div id="sentinel-alert-box" class="sentinel-alert-box is-hidden" role="status">
+              <span id="sentinel-alert-text" class="sentinel-alert-text"></span>
+            </div>
+
+            <div id="sentinel-details-wrap" class="sentinel-details-wrap is-hidden">
+              <button id="btn-toggle-sentinel-details" type="button" class="sentinel-details-toggle" aria-expanded="false">
+                <span id="sentinel-details-chevron" class="sentinel-details-chevron" aria-hidden="true">▸</span>
+                <span id="sentinel-details-summary">查看符号分组与缺失明细</span>
+              </button>
+              <div id="sentinel-details-body" class="sentinel-details-body is-hidden"></div>
+            </div>
+
+            <div class="sentinel-actions">
+              <button id="btn-check-version" type="button" class="sentinel-btn" title="检测本地数据表与官服最新版本差异">
+                <span class="sentinel-btn-spinner" aria-hidden="true"></span>
+                <span class="sentinel-btn-label">检测版本</span>
+              </button>
+              <button id="btn-sync-gamedata" type="button" class="sentinel-btn is-accent" title="拉取最新社区数据表、更新版本号并分析差异">
+                <span class="sentinel-btn-spinner" aria-hidden="true"></span>
+                <span class="sentinel-btn-label">同步数据表</span>
+              </button>
+              <button id="btn-verify-symbols" type="button" class="sentinel-btn" title="扫描客户端 DLL 导出与 global-metadata.dat IL2CPP 符号">
+                <span class="sentinel-btn-spinner" aria-hidden="true"></span>
+                <span class="sentinel-btn-label">符号体检</span>
               </button>
             </div>
           </div>

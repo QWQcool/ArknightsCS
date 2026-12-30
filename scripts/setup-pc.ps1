@@ -1,7 +1,7 @@
 param(
     [string]$ExePath = "",
-    [ValidateSet("Both", "Frida", "Native", "Standalone")]
-    [string]$Mode = "Both",
+    [ValidateSet("Native", "Standalone")]
+    [string]$Mode = "Native",
     [switch]$DisableImgui,
     [switch]$NoBattleTrainer,
     [string]$ServerUrl = "http://127.0.0.1:8443",
@@ -11,15 +11,12 @@ param(
 
 # Patches the Windows PC Arknights client (Official or Bilibili) by modifying
 # hgdownloadsdk.dll's PE import table from a preserved hgdownloadsdk.dll.bak backup.
-# Modes:
-#   Both       (default): imports florida-17.9.1.dll (proxy) + ak_bootstrap.dll (native ImGui GM + illust fallback + IL2CPP toolbox)
-#   Frida               : imports florida-17.9.1.dll only
-#   Native              : imports ak_bootstrap.dll only (zero Frida, private server)
-#   Standalone          : imports ak_bootstrap.dll only (official/Bilibili server, no net redirect / no :8444 sync)
+# Pure native zero-Frida modes:
+#   Native     (default): imports ak_bootstrap.dll (native net redirect + ImGui GM + illust fallback + IL2CPP toolbox)
+#   Standalone          : imports ak_bootstrap.dll (official/Bilibili server, no net redirect / no :8444 sync)
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
 $ServerPy = Join-Path $Root "ak-server\.venv\Scripts\python.exe"
-$ClientDir = Join-Path $Root "client"
 $NativeBuildDir = Join-Path $Root "ak-native\build"
 $CustomIllustDir = Join-Path $Root "assets\custom_illusts"
 
@@ -28,19 +25,17 @@ if (-not (Test-Path $ServerPy)) {
 }
 
 $CanonicalModeMap = @{
-    "both"       = "Both"
-    "frida"      = "Frida"
     "native"     = "Native"
     "standalone" = "Standalone"
 }
 $modeKey = if ($null -ne $Mode) { $Mode.Trim().ToLowerInvariant() } else { "" }
+if ($modeKey -in @("both", "frida")) {
+    throw "Legacy Frida mode '$Mode' has been removed. Migrate to -Mode Native (private server) or -Mode Standalone (official/Bilibili server)."
+}
 if (-not $CanonicalModeMap.ContainsKey($modeKey)) {
-    throw "Invalid -Mode '$Mode'. Expected one of: Both, Frida, Native, Standalone."
+    throw "Invalid -Mode '$Mode'. Expected one of: Native, Standalone."
 }
 $Mode = $CanonicalModeMap[$modeKey]
-
-$NeedFrida = ($Mode -ceq "Both" -or $Mode -ceq "Frida")
-$NeedNative = ($Mode -ceq "Both" -or $Mode -ceq "Native" -or $Mode -ceq "Standalone")
 
 function Test-ValidLocalArknightsExe([string]$PathValue) {
     if ([string]::IsNullOrWhiteSpace($PathValue)) { return $false }
@@ -150,7 +145,7 @@ function Test-ValidPe64Dll([string]$FilePath) {
     }
 }
 
-if ($NeedNative -and (-not $SyncIniOnly)) {
+if (-not $SyncIniOnly) {
     $BootDll = Join-Path $NativeBuildDir "ak_bootstrap.dll"
     $ModDll = Join-Path $NativeBuildDir "ak_mod.dll"
     if (-not (Test-Path $BootDll) -or -not (Test-Path $ModDll)) {
@@ -228,7 +223,6 @@ $DisableBattleTrainerInt = if ($NoBattleTrainer) { 1 } else { 0 }
 $PatchScript = @'
 import hashlib
 import json
-import lzma
 import os
 import shutil
 import struct
@@ -245,7 +239,11 @@ server_url = sys.argv[5] if len(sys.argv) > 5 and sys.argv[5] else "http://127.0
 admin_url = sys.argv[6] if len(sys.argv) > 6 and sys.argv[6] else "http://127.0.0.1:8444"
 disable_battle_trainer = int(sys.argv[7]) if len(sys.argv) > 7 else 0
 
-VALID_MODES = ("Both", "Frida", "Native", "Standalone")
+VALID_MODES = ("Native", "Standalone")
+if mode.strip().lower() in ("both", "frida"):
+    raise SystemExit(
+        f"err: legacy Frida mode {mode!r} has been removed; use -Mode Native (private server) or -Mode Standalone (official/Bilibili server)"
+    )
 if mode not in VALID_MODES:
     raise SystemExit(f"err: invalid mode {mode!r}; expected exact one of {VALID_MODES}")
 if ak_exe.name.lower() != "arknights.exe":
@@ -256,8 +254,8 @@ victim = game_dir / "hgdownloadsdk.dll"
 bak = game_dir / "hgdownloadsdk.dll.bak"
 bak_prev = game_dir / "hgdownloadsdk.dll.bak.prev"
 manifest_path = game_dir / ".ak_patch_manifest.json"
-frida_dll_name = "florida-17.9.1.dll"
-INJECTED_DLL_NAMES = {frida_dll_name.lower(), "ak_bootstrap.dll"}
+LEGACY_FRIDA_DLL_NAME = "florida-17.9.1.dll"
+INJECTED_DLL_NAMES = {LEGACY_FRIDA_DLL_NAME.lower(), "ak_bootstrap.dll"}
 
 
 def sha256_file(path: Path) -> str:
@@ -410,14 +408,11 @@ if manifest_path.is_file():
         prev_manifest_valid = False
         prev_manifest_entries = {}
 
-need_frida = mode in ("Both", "Frida")
-need_native = mode in ("Both", "Native", "Standalone")
-
 installed_files: list[dict[str, str]] = []
 staged_replacements: list[tuple[Path, Path]] = []  # (tmp_path, live_dst)
 rollback_backups: list[tuple[Path, Path | None]] = []  # (live_dst, backup_tmp_or_None_if_new)
 
-frida_dst = game_dir / frida_dll_name
+legacy_frida_dst = game_dir / LEGACY_FRIDA_DLL_NAME
 boot_dst = game_dir / "ak_bootstrap.dll"
 ini_dst = game_dir / "ak_native.ini"
 victim_tmp = game_dir / f".{victim.name}.patch.{os.getpid()}.tmp"
@@ -427,74 +422,54 @@ def _stage_tmp(dst: Path, tag: str) -> Path:
 
 try:
     # Phase 1: Stage and validate EVERY replacement dependency BEFORE touching any live files.
-    if need_frida:
-        frida_xz = root / "client" / "frida-gadget" / "frida-gadget-17.9.1-windows-x86_64.dll.xz"
-        if not frida_xz.is_file():
-            raise SystemExit(f"err: missing {frida_xz}")
-        frida_tmp = _stage_tmp(frida_dst, "stage")
-        with lzma.open(frida_xz) as f:
-            frida_tmp.write_bytes(f.read())
-        if parse_valid_pe64(frida_tmp) is None:
-            frida_tmp.unlink(missing_ok=True)
-            raise SystemExit(f"err: extracted {frida_dll_name} failed x64 PE validation")
-        staged_replacements.append((frida_tmp, frida_dst))
-        imp = pe.add_import(frida_dll_name)
-        imp.add_entry("_frida_application_query_options_deserialize")
-        installed_files.append({
-            "name": frida_dll_name,
-            "sha256": sha256_file(frida_tmp),
-            "kind": "dll",
-        })
+    boot_src = root / "ak-native" / "build" / "ak_bootstrap.dll"
+    mod_src = root / "ak-native" / "build" / "ak_mod.dll"
+    illust_dir = root / "assets" / "custom_illusts"
+    if not boot_src.is_file() or not mod_src.is_file():
+        raise SystemExit("err: ak_bootstrap.dll or ak_mod.dll missing in ak-native/build")
+    boot_tmp = _stage_tmp(boot_dst, "stage")
+    shutil.copy2(boot_src, boot_tmp)
+    if parse_valid_pe64(boot_tmp) is None:
+        boot_tmp.unlink(missing_ok=True)
+        raise SystemExit("err: staged ak_bootstrap.dll failed x64 PE validation")
+    staged_replacements.append((boot_tmp, boot_dst))
 
-    if need_native:
-        boot_src = root / "ak-native" / "build" / "ak_bootstrap.dll"
-        mod_src = root / "ak-native" / "build" / "ak_mod.dll"
-        illust_dir = root / "assets" / "custom_illusts"
-        if not boot_src.is_file() or not mod_src.is_file():
-            raise SystemExit("err: ak_bootstrap.dll or ak_mod.dll missing in ak-native/build")
-        boot_tmp = _stage_tmp(boot_dst, "stage")
-        shutil.copy2(boot_src, boot_tmp)
-        if parse_valid_pe64(boot_tmp) is None:
-            boot_tmp.unlink(missing_ok=True)
-            raise SystemExit("err: staged ak_bootstrap.dll failed x64 PE validation")
-        staged_replacements.append((boot_tmp, boot_dst))
-
-        imp = pe.add_import("ak_bootstrap.dll")
-        imp.add_entry("_ak_bootstrap_init")
-        standalone_mode = 1 if mode == "Standalone" else 0
-        enable_admin_sync = 0 if mode == "Standalone" else 1
-        enable_net_redirect = 1 if mode == "Native" else 0
-        enable_battle_trainer = 0 if disable_battle_trainer else 1
-        ini_text = (
-            "[native]\n"
-            f"server_url={server_url}\n"
-            f"admin_url={admin_url}\n"
-            f"standalone_mode={standalone_mode}\n"
-            f"enable_admin_sync={enable_admin_sync}\n"
-            f"enable_imgui={enable_imgui}\n"
-            f"enable_net_redirect={enable_net_redirect}\n"
-            "redirect_asset=0\n"
-            "net_bypass_hosts=\n"
-            "enable_illust_fallback=1\n"
-            f"enable_battle_trainer={enable_battle_trainer}\n"
-            f"mod_dll_path={mod_src.resolve()}\n"
-            f"custom_illust_dir={illust_dir.resolve()}\n"
-            "native_delay_ms=1500\n"
-            "toggle_key=45\n"
-        )
-        ini_tmp = _stage_tmp(ini_dst, "stage")
-        ini_tmp.write_bytes(ini_text.encode("utf-8"))
-        staged_replacements.append((ini_tmp, ini_dst))
-        installed_files.append({
-            "name": "ak_bootstrap.dll",
-            "sha256": sha256_file(boot_tmp),
-            "kind": "dll",
-        })
-        installed_files.append({
-            "name": "ak_native.ini",
-            "sha256": sha256_file(ini_tmp),
-            "kind": "config",
-        })
+    imp = pe.add_import("ak_bootstrap.dll")
+    imp.add_entry("_ak_bootstrap_init")
+    standalone_mode = 1 if mode == "Standalone" else 0
+    enable_admin_sync = 0 if mode == "Standalone" else 1
+    enable_net_redirect = 1 if mode == "Native" else 0
+    enable_battle_trainer = 0 if disable_battle_trainer else 1
+    ini_text = (
+        "[native]\n"
+        f"server_url={server_url}\n"
+        f"admin_url={admin_url}\n"
+        f"standalone_mode={standalone_mode}\n"
+        f"enable_admin_sync={enable_admin_sync}\n"
+        f"enable_imgui={enable_imgui}\n"
+        f"enable_net_redirect={enable_net_redirect}\n"
+        "redirect_asset=0\n"
+        "net_bypass_hosts=\n"
+        "enable_illust_fallback=1\n"
+        f"enable_battle_trainer={enable_battle_trainer}\n"
+        f"mod_dll_path={mod_src.resolve()}\n"
+        f"custom_illust_dir={illust_dir.resolve()}\n"
+        "native_delay_ms=1500\n"
+        "toggle_key=45\n"
+    )
+    ini_tmp = _stage_tmp(ini_dst, "stage")
+    ini_tmp.write_bytes(ini_text.encode("utf-8"))
+    staged_replacements.append((ini_tmp, ini_dst))
+    installed_files.append({
+        "name": "ak_bootstrap.dll",
+        "sha256": sha256_file(boot_tmp),
+        "kind": "dll",
+    })
+    installed_files.append({
+        "name": "ak_native.ini",
+        "sha256": sha256_file(ini_tmp),
+        "kind": "config",
+    })
 
     # Phase 2: Build and verify the replacement victim DLL before committing anything.
     cfg = lief.PE.Builder.config_t()
@@ -505,14 +480,11 @@ try:
     if check is None:
         raise SystemExit(f"err: patched PE verification failed for {victim_tmp}")
     imps = [i.name.lower() for i in check.imports]
-    if need_frida and frida_dll_name.lower() not in imps:
-        raise SystemExit(f"err: patched PE missing expected import {frida_dll_name}")
-    if need_native and "ak_bootstrap.dll" not in imps:
+    if "ak_bootstrap.dll" not in imps:
         raise SystemExit("err: patched PE missing expected import ak_bootstrap.dll")
-    if (not need_frida) and frida_dll_name.lower() in imps:
-        raise SystemExit(f"err: patched PE unexpectedly imports {frida_dll_name}")
-    if (not need_native) and "ak_bootstrap.dll" in imps:
-        raise SystemExit("err: patched PE unexpectedly imports ak_bootstrap.dll")
+    legacy_imps = [n for n in imps if n.startswith("florida-") or n.startswith("frida-")]
+    if legacy_imps:
+        raise SystemExit(f"err: patched PE unexpectedly imports legacy Frida DLL(s): {legacy_imps}")
 
     # Phase 3: Commit dependencies first, then commit victim DLL, with full rollback on error.
     commit_plan = list(staged_replacements) + [(victim_tmp, victim)]
@@ -556,17 +528,18 @@ manifest = {
     "server_url": server_url,
     "admin_url": admin_url,
     "installed_files": installed_files,
-    "runtime_logs": ["ak_native.log"] if need_native else [],
+    "runtime_logs": ["ak_native.log"],
 }
 atomic_write_text(manifest_path, json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")
 
-# Phase 4: ONLY after victim DLL & new manifest are committed, remove obsolete dependencies
+# Phase 4: ONLY after victim DLL & new manifest are committed, remove obsolete legacy Frida DLLs
 # that were strictly owned by the previous valid manifest with matching SHA-256 hashes.
-obsolete_candidates: list[Path] = []
-if not need_frida:
-    obsolete_candidates.append(frida_dst)
-if not need_native:
-    obsolete_candidates.extend([boot_dst, ini_dst])
+obsolete_candidates: list[Path] = [legacy_frida_dst]
+for prev_key, prev_entry in prev_manifest_entries.items():
+    if (prev_key.startswith("florida-") or prev_key.startswith("frida-")) and prev_key != LEGACY_FRIDA_DLL_NAME.lower():
+        fname = prev_entry.get("name", "")
+        if fname and "\\" not in fname and "/" not in fname and ".." not in fname:
+            obsolete_candidates.append(game_dir / fname)
 
 for obs in obsolete_candidates:
     if not obs.is_file():
@@ -587,19 +560,15 @@ for obs in obsolete_candidates:
         print(f"[WARN] Skipping removal of {obs.name}: SHA-256 mismatch (preserving modified/unrelated file)")
         continue
     obs.unlink()
-    print(f"[OK] Removed obsolete dependency: {obs.name}")
+    print(f"[OK] Removed obsolete legacy dependency: {obs.name}")
 
-# Record target exe path for both root scripts and OpenBachelorC
+# Record target exe path at repository root
 (root / "ak_exe_filepath.txt").write_text(str(ak_exe), encoding="utf-8")
-client_txt = root / "client" / "ak_exe_filepath.txt"
-if client_txt.parent.is_dir():
-    client_txt.write_text(str(ak_exe), encoding="utf-8")
 
 print(f"[OK] Patched {victim} (backup preserved: {bak.name}, sha256={original_dll_sha256[:12]})")
-print(f"[OK] Imported DLLs: {[n for n in (frida_dll_name, 'ak_bootstrap.dll') if n in imps]}")
+print(f"[OK] Imported DLLs: {[n for n in ('ak_bootstrap.dll',) if n in imps]}")
 print(f"[OK] Wrote manifest: {manifest_path.name} ({len(installed_files)} installed files)")
-if need_native:
-    print(f"[OK] Wrote {ini_dst} (server={server_url}, admin={admin_url}, enable_imgui={enable_imgui})")
+print(f"[OK] Wrote {ini_dst} (server={server_url}, admin={admin_url}, enable_imgui={enable_imgui})")
 '@
 
 $PatchScript | & $ServerPy - $ResolvedExe $Mode $Root $EnableImguiInt $ServerUrl $AdminUrl $DisableBattleTrainerInt

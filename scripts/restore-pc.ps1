@@ -7,14 +7,9 @@ $Root = Split-Path -Parent $PSScriptRoot
 
 $ResolvedExe = $ExePath
 if (-not $ResolvedExe) {
-    foreach ($candidate in @(
-        (Join-Path $Root "ak_exe_filepath.txt"),
-        (Join-Path $Root "client\ak_exe_filepath.txt")
-    )) {
-        if (Test-Path -LiteralPath $candidate) {
-            $ResolvedExe = (Get-Content -LiteralPath $candidate -Raw).Trim()
-            if ($ResolvedExe) { break }
-        }
+    $savedExeFile = Join-Path $Root "ak_exe_filepath.txt"
+    if (Test-Path -LiteralPath $savedExeFile) {
+        $ResolvedExe = (Get-Content -LiteralPath $savedExeFile -Raw).Trim()
     }
 }
 
@@ -178,13 +173,9 @@ if (-not $manifestUsed) {
     }
 }
 
-foreach ($txt in @(
-    (Join-Path $Root "ak_exe_filepath.txt"),
-    (Join-Path $Root "client\ak_exe_filepath.txt")
-)) {
-    if (Test-Path -LiteralPath $txt) {
-        Remove-Item -LiteralPath $txt -Force
-    }
+$savedExeTxt = Join-Path $Root "ak_exe_filepath.txt"
+if (Test-Path -LiteralPath $savedExeTxt) {
+    Remove-Item -LiteralPath $savedExeTxt -Force
 }
 
 Write-Host "==> Official/Bilibili Windows PC client cleanly restored!" -ForegroundColor Green

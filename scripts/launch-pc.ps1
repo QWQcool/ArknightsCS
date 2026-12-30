@@ -1,8 +1,8 @@
 ﻿[CmdletBinding()]
 param(
     [string]$ExePath = "",
-    [ValidateSet("Both", "Frida", "Native", "Standalone")]
-    [string]$Mode = "Both",
+    [ValidateSet("Native", "Standalone")]
+    [string]$Mode = "Native",
     [string]$HostAddr = "",
     [int]$Port = 0,
     [int]$AdminPort = 0,
@@ -10,11 +10,6 @@ param(
     [switch]$DisableImgui,
     [switch]$NoBattleTrainer,
     [switch]$Reload,
-    [switch]$NoProxy,
-    [switch]$DumpJson,
-    [switch]$NoCli,
-    [switch]$NoIllustFallback,
-    [switch]$SelfTestIllust,
     [switch]$KeepServer,
     [switch]$CheckOnly,
     [switch]$CheckSymbols,
@@ -25,40 +20,32 @@ $ErrorActionPreference = "Stop"
 
 $Root = Split-Path -Parent $PSScriptRoot
 $ServerDir = Join-Path $Root "ak-server"
-$ClientDir = Join-Path $Root "client"
 $NativeBuildDir = Join-Path $Root "ak-native\build"
 $ServerPy = Join-Path $ServerDir ".venv\Scripts\python.exe"
-$ClientPy = Join-Path $ClientDir ".venv\Scripts\python.exe"
 $SetupScript = Join-Path $Root "scripts\setup.ps1"
 $SetupPcScript = Join-Path $Root "scripts\setup-pc.ps1"
 $StartServerScript = Join-Path $Root "scripts\start-server.ps1"
-$StartClientScript = Join-Path $Root "scripts\start-client-pc.ps1"
 $SyncGamedataScript = Join-Path $Root "scripts\sync-gamedata.py"
 $BuildNativeScript = Join-Path $Root "scripts\build-native.ps1"
 $RootSavedExeFile = Join-Path $Root "ak_exe_filepath.txt"
-$ClientSavedExeFile = Join-Path $ClientDir "ak_exe_filepath.txt"
 $ServerConfigFile = Join-Path $ServerDir "conf\config.json"
-$ClientConfigFile = Join-Path $ClientDir "conf\config.json"
-$SetupPcPy = Join-Path $ClientDir "src\launcher\openbachelorc\setup_pc.py"
-$PcConstPy = Join-Path $ClientDir "src\launcher\openbachelorc\pc_const.py"
 $NativeBootDll = Join-Path $NativeBuildDir "ak_bootstrap.dll"
 $NativeModDll = Join-Path $NativeBuildDir "ak_mod.dll"
 
 $CanonicalModeMap = @{
-    "both"       = "Both"
-    "frida"      = "Frida"
     "native"     = "Native"
     "standalone" = "Standalone"
 }
 $modeKey = if ($null -ne $Mode) { $Mode.Trim().ToLowerInvariant() } else { "" }
+if ($modeKey -in @("both", "frida")) {
+    throw "旧版 Frida 模式 '$Mode' 已移除，请改用 -Mode Native（纯原生私服）或 -Mode Standalone（官服/B服独立模式）。"
+}
 if (-not $CanonicalModeMap.ContainsKey($modeKey)) {
-    throw "无效的 -Mode '$Mode'，仅支持: Both, Frida, Native, Standalone。"
+    throw "无效的 -Mode '$Mode'，仅支持: Native, Standalone。"
 }
 $Mode = $CanonicalModeMap[$modeKey]
 
 $IsStandalone = ($Mode -ceq "Standalone")
-$NeedFrida = ($Mode -ceq "Both" -or $Mode -ceq "Frida")
-$NeedNative = ($Mode -ceq "Both" -or $Mode -ceq "Native" -or $IsStandalone)
 $CustomIllustDir = Join-Path $Root "assets\custom_illusts"
 $RuntimePortsDir = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)) "ArknightsCS"
 $RuntimePortsFile = Join-Path $RuntimePortsDir "runtime_ports.json"
@@ -101,11 +88,9 @@ function Read-SavedExePath([string]$FilePath) {
 }
 
 function Read-AnySavedExePath {
-    foreach ($candidate in @($RootSavedExeFile, $ClientSavedExeFile)) {
-        $val = Read-SavedExePath -FilePath $candidate
-        if (-not [string]::IsNullOrWhiteSpace($val)) {
-            return @{ Path = $val; Source = (Split-Path -Leaf $candidate) }
-        }
+    $val = Read-SavedExePath -FilePath $RootSavedExeFile
+    if (-not [string]::IsNullOrWhiteSpace($val)) {
+        return @{ Path = $val; Source = (Split-Path -Leaf $RootSavedExeFile) }
     }
     return @{ Path = ""; Source = "" }
 }
@@ -146,16 +131,11 @@ function Find-ArknightsExe([string]$ExplicitPath) {
         return @{ Path = $resolved; Source = "参数 -ExePath" }
     }
 
-    # 2. Saved path in ak_exe_filepath.txt or client/ak_exe_filepath.txt
-    foreach ($entry in @(
-        @{ File = $RootSavedExeFile; Label = "ak_exe_filepath.txt" },
-        @{ File = $ClientSavedExeFile; Label = "client/ak_exe_filepath.txt" }
-    )) {
-        $saved = Read-SavedExePath -FilePath $entry.File
-        if (Test-ValidLocalArknightsExe $saved) {
-            $resolved = (Resolve-Path -LiteralPath $saved).Path
-            return @{ Path = $resolved; Source = $entry.Label }
-        }
+    # 2. Saved path in ak_exe_filepath.txt
+    $saved = Read-SavedExePath -FilePath $RootSavedExeFile
+    if (Test-ValidLocalArknightsExe $saved) {
+        $resolved = (Resolve-Path -LiteralPath $saved).Path
+        return @{ Path = $resolved; Source = "ak_exe_filepath.txt" }
     }
 
     # 3. Windows Uninstall Registry
@@ -215,34 +195,7 @@ function Find-ArknightsExe([string]$ExplicitPath) {
     return $null
 }
 
-function Get-FridaAndVictimNames {
-    $fridaVersion = "17.9.1"
-    $victimDll = "hgdownloadsdk.dll"
-
-    if (Test-Path -LiteralPath $SetupPcPy -PathType Leaf) {
-        $setupContent = Get-Content -LiteralPath $SetupPcPy -Raw -Encoding UTF8 -ErrorAction SilentlyContinue
-        $m = [regex]::Match($setupContent, 'FRIDA_VERSION\s*=\s*"([^"]+)"')
-        if ($m.Success) {
-            $fridaVersion = $m.Groups[1].Value
-        }
-    }
-
-    if (Test-Path -LiteralPath $PcConstPy -PathType Leaf) {
-        $constContent = Get-Content -LiteralPath $PcConstPy -Raw -Encoding UTF8 -ErrorAction SilentlyContinue
-        $m2 = [regex]::Match($constContent, 'VICTIM_DLL_FILENAME\s*=\s*"([^"]+)"')
-        if ($m2.Success) {
-            $victimDll = $m2.Groups[1].Value
-        }
-    }
-
-    return @{
-        FridaVersion = $fridaVersion
-        FridaDllName = "florida-$fridaVersion.dll"
-        VictimDllName = $victimDll
-    }
-}
-
-function Inspect-PcPatchDlls([string]$VictimPath, [string]$BackupPath, [string]$FridaName) {
+function Inspect-PcPatchDlls([string]$VictimPath, [string]$BackupPath) {
     $inspectPy = @'
 import json
 import struct
@@ -252,16 +205,15 @@ import lief
 
 victim_path = Path(sys.argv[1])
 bak_path = Path(sys.argv[2])
-frida_name = sys.argv[3].lower()
-injected_names = {frida_name, "ak_bootstrap.dll"}
 
 def inspect_pe64(path: Path):
     res = {
         "exists": path.is_file(),
         "valid_pe64": False,
         "imports": [],
-        "has_frida": False,
         "has_native": False,
+        "has_legacy_frida": False,
+        "legacy_frida_imports": [],
         "has_injected": False,
     }
     if not path.is_file():
@@ -287,17 +239,16 @@ def inspect_pe64(path: Path):
         if pe_obj is None or not str(pe_obj.header.machine).endswith("AMD64"):
             return res
         imps = sorted({(imp.name or "").lower() for imp in pe_obj.imports if imp.name})
-        has_frida = frida_name in imps
         has_native = "ak_bootstrap.dll" in imps
-        has_injected = any(
-            n in injected_names or n.startswith("florida-") or n.startswith("frida-")
-            for n in imps
-        )
+        legacy_frida = [n for n in imps if n.startswith("florida-") or n.startswith("frida-")]
+        has_legacy_frida = len(legacy_frida) > 0
+        has_injected = has_native or has_legacy_frida
         res.update({
             "valid_pe64": True,
             "imports": imps,
-            "has_frida": has_frida,
             "has_native": has_native,
+            "has_legacy_frida": has_legacy_frida,
+            "legacy_frida_imports": legacy_frida,
             "has_injected": has_injected,
         })
     except Exception:
@@ -309,7 +260,7 @@ print(json.dumps({
     "backup": inspect_pe64(bak_path),
 }))
 '@
-    $jsonOut = $inspectPy | & $ServerPy - $VictimPath $BackupPath $FridaName
+    $jsonOut = $inspectPy | & $ServerPy - $VictimPath $BackupPath
     if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace(($jsonOut | Out-String))) {
         throw "PE 导入表校验脚本执行失败，无法验证 $VictimPath / $BackupPath。"
     }
@@ -625,10 +576,9 @@ function Resolve-ServerEndpoint {
     $resolvedAdminPort = $AdminPort
     $resolvedAdminHost = ""
 
-    foreach ($cfgFile in @($ServerConfigFile, $ClientConfigFile)) {
-        if (-not (Test-Path -LiteralPath $cfgFile -PathType Leaf)) { continue }
+    if (Test-Path -LiteralPath $ServerConfigFile -PathType Leaf) {
         try {
-            $cfg = Get-Content -LiteralPath $cfgFile -Raw -Encoding UTF8 | ConvertFrom-Json
+            $cfg = Get-Content -LiteralPath $ServerConfigFile -Raw -Encoding UTF8 | ConvertFrom-Json
             if ([string]::IsNullOrWhiteSpace($resolvedHost) -and -not [string]::IsNullOrWhiteSpace([string]$cfg.host)) {
                 $resolvedHost = [string]$cfg.host
             }
@@ -642,7 +592,7 @@ function Resolve-ServerEndpoint {
                 $resolvedAdminHost = [string]$cfg.admin_host
             }
         } catch {
-            Write-Warning "读取 $cfgFile 失败，将回退默认端口。"
+            Write-Warning "读取 $ServerConfigFile 失败，将回退默认端口。"
         }
     }
 
@@ -727,22 +677,20 @@ function Sync-NativeIniEndpoints([string]$IniPath, [string]$GameUrl, [string]$Ad
 
 Write-Host "=== ArknightsCS PC 智能启动器 (Mode=$Mode) ===" -ForegroundColor Cyan
 
-# Step 1: Check virtual environments
+# Step 1: Check virtual environment
 $hasServerPy = Test-Path -LiteralPath $ServerPy -PathType Leaf
-$hasClientPy = (-not $NeedFrida) -or (Test-Path -LiteralPath $ClientPy -PathType Leaf)
-if (-not $hasServerPy -or -not $hasClientPy) {
+if (-not $hasServerPy) {
     if ($CheckOnly) {
-        Write-Host "[MISSING] 虚拟环境不完整: ak-server/.venv=$hasServerPy, client/.venv=$(Test-Path -LiteralPath $ClientPy -PathType Leaf)" -ForegroundColor Red
+        Write-Host "[MISSING] 虚拟环境不完整: ak-server/.venv=$hasServerPy" -ForegroundColor Red
         exit 1
     }
-    Write-Host "==> 未检测到完整虚拟环境，正在运行 setup.ps1..." -ForegroundColor Yellow
+    Write-Host "==> 未检测到 ak-server/.venv，正在运行 setup.ps1..." -ForegroundColor Yellow
     & $SetupScript
     if ($LASTEXITCODE -ne 0) {
         throw "setup.ps1 执行失败 (exit=$LASTEXITCODE)"
     }
 } else {
-    $venvMsg = if ($NeedFrida) { "ak-server/.venv & client/.venv 就绪" } else { "ak-server/.venv 就绪 (Native 模式)" }
-    Write-Host "[OK] 虚拟环境: $venvMsg" -ForegroundColor Green
+    Write-Host "[OK] 虚拟环境: ak-server/.venv 就绪" -ForegroundColor Green
 }
 
 # Step 2: Check gamedata & ak-native binaries
@@ -768,22 +716,20 @@ if (-not $SkipSetupCheck) {
         Write-Host "[SKIP] Standalone 官服独立模式无需本地游戏数据表" -ForegroundColor DarkGray
     }
 
-    if ($NeedNative) {
-        $hasBoot = Test-Path -LiteralPath $NativeBootDll -PathType Leaf
-        $hasMod = Test-Path -LiteralPath $NativeModDll -PathType Leaf
-        if (-not $hasBoot -or -not $hasMod) {
-            if ($CheckOnly) {
-                Write-Host "[MISSING] 原生双 DLL 未编译: ak_bootstrap.dll=$hasBoot, ak_mod.dll=$hasMod" -ForegroundColor Red
-                exit 1
-            }
-            Write-Host "==> 检测到 ak-native 产物缺失，正在运行 scripts/build-native.ps1..." -ForegroundColor Yellow
-            & $BuildNativeScript
-            if ($LASTEXITCODE -ne 0) {
-                throw "build-native.ps1 编译失败 (exit=$LASTEXITCODE)"
-            }
-        } else {
-            Write-Host "[OK] 原生 C++ 双 DLL: ak_bootstrap.dll & ak_mod.dll 就绪" -ForegroundColor Green
+    $hasBoot = Test-Path -LiteralPath $NativeBootDll -PathType Leaf
+    $hasMod = Test-Path -LiteralPath $NativeModDll -PathType Leaf
+    if (-not $hasBoot -or -not $hasMod) {
+        if ($CheckOnly) {
+            Write-Host "[MISSING] 原生双 DLL 未编译: ak_bootstrap.dll=$hasBoot, ak_mod.dll=$hasMod" -ForegroundColor Red
+            exit 1
         }
+        Write-Host "==> 检测到 ak-native 产物缺失，正在运行 scripts/build-native.ps1..." -ForegroundColor Yellow
+        & $BuildNativeScript
+        if ($LASTEXITCODE -ne 0) {
+            throw "build-native.ps1 编译失败 (exit=$LASTEXITCODE)"
+        }
+    } else {
+        Write-Host "[OK] 原生 C++ 双 DLL: ak_bootstrap.dll & ak_mod.dll 就绪" -ForegroundColor Green
     }
 } else {
     Write-Host "[SKIP] 已跳过数据表与原生构建检查 (-SkipSetupCheck)" -ForegroundColor DarkGray
@@ -866,13 +812,10 @@ if ($CheckSymbols) {
     }
 }
 
-# Step 4: Check PC DLL patch status according to Mode
-$dllNames = Get-FridaAndVictimNames
-$FridaDllName = $dllNames.FridaDllName
-$VictimDllName = $dllNames.VictimDllName
+# Step 4: Check PC DLL patch status according to Mode (pure native, zero Frida)
+$VictimDllName = "hgdownloadsdk.dll"
 $VictimDllPath = Join-Path $GameDir $VictimDllName
 $VictimBakPath = Join-Path $GameDir ($VictimDllName + ".bak")
-$FridaDllPath = Join-Path $GameDir $FridaDllName
 $GameBootDllPath = Join-Path $GameDir "ak_bootstrap.dll"
 $GameIniPath = Join-Path $GameDir "ak_native.ini"
 
@@ -882,11 +825,12 @@ if ((-not (Test-Path -LiteralPath $VictimDllPath -PathType Leaf)) -and (-not (Te
 
 function Test-PcPatchStatus {
     $issues = @()
-    $insp = Inspect-PcPatchDlls -VictimPath $VictimDllPath -BackupPath $VictimBakPath -FridaName $FridaDllName
+    $insp = Inspect-PcPatchDlls -VictimPath $VictimDllPath -BackupPath $VictimBakPath
     $victimPresent = [bool]$insp.victim.exists
     $victimValidPe = [bool]$insp.victim.valid_pe64
-    $hasFridaImport = [bool]$insp.victim.has_frida
     $hasNativeImport = [bool]$insp.victim.has_native
+    $hasLegacyFridaImport = [bool]$insp.victim.has_legacy_frida
+    $legacyFridaImports = @($insp.victim.legacy_frida_imports)
     $victimAnyInjected = [bool]$insp.victim.has_injected
 
     $bakPresent = [bool]$insp.backup.exists
@@ -912,77 +856,66 @@ function Test-PcPatchStatus {
         $issues += "备份 $VictimDllName.bak 已被注入修改（非干净原版备份）"
     }
 
-    if ($NeedFrida) {
-        if (-not $hasFridaImport) { $issues += "$VictimDllName 未导入 $FridaDllName" }
-        if (-not (Test-Path -LiteralPath $FridaDllPath -PathType Leaf)) { $issues += "缺少 $FridaDllName" }
-        $clientSaved = Read-SavedExePath -FilePath $ClientSavedExeFile
-        if ((Normalize-PathString $clientSaved) -ine (Normalize-PathString $DetectedExe)) {
-            $issues += "client/ak_exe_filepath.txt 未指向当前路径"
-        }
-    } elseif ($hasFridaImport) {
-        $issues += "Mode=$Mode 但 $VictimDllName 仍残留 $FridaDllName 导入"
+    if ($hasLegacyFridaImport) {
+        $issues += "$VictimDllName 仍残留旧版 Frida 导入 ($($legacyFridaImports -join ', '))，需要修复为纯原生补丁"
     }
 
-    if ($NeedNative) {
-        if (-not $hasNativeImport) { $issues += "$VictimDllName 未导入 ak_bootstrap.dll" }
-        if (-not (Test-Path -LiteralPath $GameBootDllPath -PathType Leaf)) {
-            $issues += "缺少 ak_bootstrap.dll"
-        } elseif (Test-Path -LiteralPath $NativeBootDll -PathType Leaf) {
-            $gameBootHash = (Get-FileHash -LiteralPath $GameBootDllPath -Algorithm SHA256).Hash
-            $buildBootHash = (Get-FileHash -LiteralPath $NativeBootDll -Algorithm SHA256).Hash
-            if ($gameBootHash -ne $buildBootHash) {
-                $issues += "游戏目录 ak_bootstrap.dll 与最新编译产物不一致（SHA256 过期）"
-            }
+    if (-not $hasNativeImport) { $issues += "$VictimDllName 未导入 ak_bootstrap.dll" }
+    if (-not (Test-Path -LiteralPath $GameBootDllPath -PathType Leaf)) {
+        $issues += "缺少 ak_bootstrap.dll"
+    } elseif (Test-Path -LiteralPath $NativeBootDll -PathType Leaf) {
+        $gameBootHash = (Get-FileHash -LiteralPath $GameBootDllPath -Algorithm SHA256).Hash
+        $buildBootHash = (Get-FileHash -LiteralPath $NativeBootDll -Algorithm SHA256).Hash
+        if ($gameBootHash -ne $buildBootHash) {
+            $issues += "游戏目录 ak_bootstrap.dll 与最新编译产物不一致（SHA256 过期）"
         }
-        if (-not (Test-Path -LiteralPath $GameIniPath -PathType Leaf)) {
-            $issues += "缺少 ak_native.ini"
+    }
+    if (-not (Test-Path -LiteralPath $GameIniPath -PathType Leaf)) {
+        $issues += "缺少 ak_native.ini"
+    } else {
+        $iniRaw = Get-Content -LiteralPath $GameIniPath -Raw -Encoding UTF8 -ErrorAction SilentlyContinue
+        $expectedNetRedirect = if ($Mode -ceq "Native") { "1" } else { "0" }
+        $expectedStandalone = if ($IsStandalone) { "1" } else { "0" }
+        $expectedAdminSync = if ($IsStandalone) { "0" } else { "1" }
+        $expectedTrainer = if ($NoBattleTrainer) { "0" } else { "1" }
+        $expectedImgui = if ($DisableImgui) { "0" } else { "1" }
+        if ($iniRaw -notmatch "(?m)^enable_net_redirect=$expectedNetRedirect\r?$") {
+            $issues += "ak_native.ini 的 enable_net_redirect 与 Mode=$Mode 不一致（期望 $expectedNetRedirect）"
+        }
+        if ($iniRaw -notmatch "(?m)^standalone_mode=$expectedStandalone\r?$") {
+            $issues += "ak_native.ini 的 standalone_mode 与 Mode=$Mode 不一致（期望 $expectedStandalone）"
+        }
+        if ($iniRaw -notmatch "(?m)^enable_admin_sync=$expectedAdminSync\r?$") {
+            $issues += "ak_native.ini 的 enable_admin_sync 与 Mode=$Mode 不一致（期望 $expectedAdminSync）"
+        }
+        if ($iniRaw -notmatch "(?m)^enable_battle_trainer=$expectedTrainer\r?$") {
+            $issues += "ak_native.ini 的 enable_battle_trainer 与当前开关不一致（期望 $expectedTrainer）"
+        }
+        if ($iniRaw -notmatch "(?m)^enable_imgui=$expectedImgui\r?$") {
+            $issues += "ak_native.ini 的 enable_imgui 与当前开关不一致（期望 $expectedImgui）"
+        }
+        $modMatch = [regex]::Match($iniRaw, '(?m)^mod_dll_path=([^\r\n]*)$')
+        $expectedModPath = Normalize-PathString $NativeModDll
+        if (-not $modMatch.Success) {
+            $issues += "ak_native.ini 缺少 mod_dll_path 配置"
         } else {
-            $iniRaw = Get-Content -LiteralPath $GameIniPath -Raw -Encoding UTF8 -ErrorAction SilentlyContinue
-            $expectedNetRedirect = if ($Mode -ceq "Native") { "1" } else { "0" }
-            $expectedStandalone = if ($IsStandalone) { "1" } else { "0" }
-            $expectedAdminSync = if ($IsStandalone) { "0" } else { "1" }
-            $expectedTrainer = if ($NoBattleTrainer) { "0" } else { "1" }
-            $expectedImgui = if ($DisableImgui) { "0" } else { "1" }
-            if ($iniRaw -notmatch "(?m)^enable_net_redirect=$expectedNetRedirect\r?$") {
-                $issues += "ak_native.ini 的 enable_net_redirect 与 Mode=$Mode 不一致（期望 $expectedNetRedirect）"
-            }
-            if ($iniRaw -notmatch "(?m)^standalone_mode=$expectedStandalone\r?$") {
-                $issues += "ak_native.ini 的 standalone_mode 与 Mode=$Mode 不一致（期望 $expectedStandalone）"
-            }
-            if ($iniRaw -notmatch "(?m)^enable_admin_sync=$expectedAdminSync\r?$") {
-                $issues += "ak_native.ini 的 enable_admin_sync 与 Mode=$Mode 不一致（期望 $expectedAdminSync）"
-            }
-            if ($iniRaw -notmatch "(?m)^enable_battle_trainer=$expectedTrainer\r?$") {
-                $issues += "ak_native.ini 的 enable_battle_trainer 与当前开关不一致（期望 $expectedTrainer）"
-            }
-            if ($iniRaw -notmatch "(?m)^enable_imgui=$expectedImgui\r?$") {
-                $issues += "ak_native.ini 的 enable_imgui 与当前开关不一致（期望 $expectedImgui）"
-            }
-            $modMatch = [regex]::Match($iniRaw, '(?m)^mod_dll_path=([^\r\n]*)$')
-            $expectedModPath = Normalize-PathString $NativeModDll
-            if (-not $modMatch.Success) {
-                $issues += "ak_native.ini 缺少 mod_dll_path 配置"
-            } else {
-                $configuredModPath = Normalize-PathString $modMatch.Groups[1].Value
-                if (($configuredModPath -ine $expectedModPath) -or (-not (Test-Path -LiteralPath $configuredModPath -PathType Leaf))) {
-                    $issues += "ak_native.ini 的 mod_dll_path 未指向当前仓库有效 ak_mod.dll（当前=$configuredModPath, 期望=$expectedModPath）"
-                }
-            }
-            $illustMatch = [regex]::Match($iniRaw, '(?m)^custom_illust_dir=([^\r\n]*)$')
-            $expectedIllustPath = Normalize-PathString $CustomIllustDir
-            if ($illustMatch.Success) {
-                $configuredIllust = Normalize-PathString $illustMatch.Groups[1].Value
-                if ($configuredIllust -ine $expectedIllustPath) {
-                    $issues += "ak_native.ini 的 custom_illust_dir 与当前仓库路径不一致"
-                }
+            $configuredModPath = Normalize-PathString $modMatch.Groups[1].Value
+            if (($configuredModPath -ine $expectedModPath) -or (-not (Test-Path -LiteralPath $configuredModPath -PathType Leaf))) {
+                $issues += "ak_native.ini 的 mod_dll_path 未指向当前仓库有效 ak_mod.dll（当前=$configuredModPath, 期望=$expectedModPath）"
             }
         }
-        $rootSaved = Read-SavedExePath -FilePath $RootSavedExeFile
-        if ((Normalize-PathString $rootSaved) -ine (Normalize-PathString $DetectedExe)) {
-            $issues += "ak_exe_filepath.txt 未指向当前路径"
+        $illustMatch = [regex]::Match($iniRaw, '(?m)^custom_illust_dir=([^\r\n]*)$')
+        $expectedIllustPath = Normalize-PathString $CustomIllustDir
+        if ($illustMatch.Success) {
+            $configuredIllust = Normalize-PathString $illustMatch.Groups[1].Value
+            if ($configuredIllust -ine $expectedIllustPath) {
+                $issues += "ak_native.ini 的 custom_illust_dir 与当前仓库路径不一致"
+            }
         }
-    } elseif ($hasNativeImport) {
-        $issues += "Mode=$Mode 但 $VictimDllName 仍残留 ak_bootstrap.dll 导入"
+    }
+    $rootSaved = Read-SavedExePath -FilePath $RootSavedExeFile
+    if ((Normalize-PathString $rootSaved) -ine (Normalize-PathString $DetectedExe)) {
+        $issues += "ak_exe_filepath.txt 未指向当前路径"
     }
 
     return @{
@@ -999,10 +932,7 @@ function Test-PcPatchStatus {
 
 $patchStatus = Test-PcPatchStatus
 if ($patchStatus.Complete) {
-    $descParts = @()
-    if ($NeedFrida) { $descParts += $FridaDllName }
-    if ($NeedNative) { $descParts += "ak_bootstrap.dll + ak_native.ini" }
-    Write-Host "[OK] PC 客户端补丁就绪 (Mode=$Mode; $VictimDllName 已导入 $($descParts -join ' + '), .bak 完好)" -ForegroundColor Green
+    Write-Host "[OK] PC 客户端补丁就绪 (Mode=$Mode; $VictimDllName 已导入 ak_bootstrap.dll + ak_native.ini, .bak 完好)" -ForegroundColor Green
 } else {
     $issueText = ($patchStatus.Issues -join "; ")
     if ($CheckOnly) {
@@ -1197,9 +1127,7 @@ try {
         Write-RuntimePortsState -ServerHostVal $ConnectHost -ServerPortVal $ActivePort -AdminPortVal $ActiveAdminPort -AdminEnabledVal (-not $NoAdmin) -ServerPidVal $srvPid -AdminPidVal $admPid
 
         # Sync ak_native.ini if ports fell back or changed (fails fast if write fails)
-        if ($NeedNative) {
-            Sync-NativeIniEndpoints -IniPath $GameIniPath -GameUrl $TargetGameUrl -AdminUrl $TargetAdminUrl -TargetExe $DetectedExe -GameDirPath $GameDir
-        }
+        Sync-NativeIniEndpoints -IniPath $GameIniPath -GameUrl $TargetGameUrl -AdminUrl $TargetAdminUrl -TargetExe $DetectedExe -GameDirPath $GameDir
     } else {
         Write-Host "[SKIP] Standalone 官服独立模式: 跳过启动本地 :8443 游戏服与 :8444 Web GM" -ForegroundColor Cyan
     }
@@ -1222,42 +1150,24 @@ try {
         throw "启动前校验失败：目标不是有效的本地 Arknights.exe ($DetectedExe)"
     }
 
-    if (-not $NeedFrida) {
-        if ($IsStandalone) {
-            Write-Host "==> 正在以官服独立模式启动 Arknights.exe (Mode=Standalone, 无私服重定向)..." -ForegroundColor Cyan
-            $launched = Start-Process -FilePath $DetectedExe -WorkingDirectory $GameDir -PassThru
-            if (-not $launched -or $launched.HasExited) {
-                throw "Arknights.exe 启动失败或立即退出。"
-            }
-            Write-Host "[AK_LAUNCH_READY] mode=$Mode pid=$($launched.Id)" -ForegroundColor Green
-            Write-Host "==> 游戏已启动 (PID $($launched.Id))；直连官服/B服，按 Insert 打开离线战斗修改器/立绘替换/IL2CPP 工具箱，Ctrl+Shift+R 热重载 ak_mod.dll。" -ForegroundColor Green
-        } else {
-            Write-Host "==> 正在以纯原生模式直接启动 Arknights.exe (Mode=Native)..." -ForegroundColor Cyan
-            $launched = Start-Process -FilePath $DetectedExe -WorkingDirectory $GameDir -PassThru
-            if (-not $launched -or $launched.HasExited) {
-                throw "Arknights.exe 启动失败或立即退出。"
-            }
-            Write-Host "[AK_LAUNCH_READY] mode=$Mode pid=$($launched.Id)" -ForegroundColor Green
-            Write-Host "==> 游戏已启动 (PID $($launched.Id))；按 Insert 打开游戏内中文 GM，Ctrl+Shift+R 热重载 ak_mod.dll。" -ForegroundColor Green
+    if ($IsStandalone) {
+        Write-Host "==> 正在以官服独立模式启动 Arknights.exe (Mode=Standalone, 无私服重定向)..." -ForegroundColor Cyan
+        $launched = Start-Process -FilePath $DetectedExe -WorkingDirectory $GameDir -PassThru
+        if (-not $launched -or $launched.HasExited) {
+            throw "Arknights.exe 启动失败或立即退出。"
         }
-        $launched.WaitForExit()
+        Write-Host "[AK_LAUNCH_READY] mode=$Mode pid=$($launched.Id)" -ForegroundColor Green
+        Write-Host "==> 游戏已启动 (PID $($launched.Id))；直连官服/B服，按 Insert 打开离线战斗修改器/立绘替换/IL2CPP 工具箱，Ctrl+Shift+R 热重载 ak_mod.dll。" -ForegroundColor Green
     } else {
-        $clientParams = @{
-            ServerHost = $ConnectHost
-            ServerPort = $ActivePort
+        Write-Host "==> 正在以纯原生模式直接启动 Arknights.exe (Mode=Native)..." -ForegroundColor Cyan
+        $launched = Start-Process -FilePath $DetectedExe -WorkingDirectory $GameDir -PassThru
+        if (-not $launched -or $launched.HasExited) {
+            throw "Arknights.exe 启动失败或立即退出。"
         }
-        if ($NoProxy) { $clientParams.NoProxy = $true }
-        if ($DumpJson) { $clientParams.DumpJson = $true }
-        if ($NoCli) { $clientParams.NoCli = $true }
-        if ($NoIllustFallback) { $clientParams.NoIllustFallback = $true }
-        if ($SelfTestIllust) { $clientParams.SelfTestIllust = $true }
-
-        Write-Host "==> 正在启动 OpenBachelorC PC 客户端启动器 (Mode=$Mode)..." -ForegroundColor Cyan
-        & $StartClientScript @clientParams
-        if ($LASTEXITCODE -ne 0) {
-            exit $LASTEXITCODE
-        }
+        Write-Host "[AK_LAUNCH_READY] mode=$Mode pid=$($launched.Id)" -ForegroundColor Green
+        Write-Host "==> 游戏已启动 (PID $($launched.Id))；按 Insert 打开游戏内中文 GM，Ctrl+Shift+R 热重载 ak_mod.dll。" -ForegroundColor Green
     }
+    $launched.WaitForExit()
 } finally {
     # Step 7: Cleanup spawned server process tree unless -KeepServer
     if ($KeepServer -and ($spawnedAdmin -or $spawnedServer)) {

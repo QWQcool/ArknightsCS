@@ -26,7 +26,7 @@
 
 > 仓库根目录直接双击 **[ArknightsCS.exe](ArknightsCS.exe)** 即可运行，无需进入子目录寻找（Rust + Win10/11 系统 WebView2，约 830 KB 单文件，静态链接 WebView2Loader 零外部 DLL 依赖，100% 离线零外部 CDN，内置 Spine 3.8 WebGL 运行时），采用 **`1120 × 640` 全画幅无边框 Win11 原生圆角窗口（零顶部白边）**：
 > - **开箱即见真动态立绘 + 方案 A 直控交互 + 本机零配置按需全量解锁**：随仓预置 1 套轻量默认体验包（**医疗升变阿米娅 · 寰宇独奏** `char_1037_amiya3_sale#13` Spine 2D + **拉特兰「澄空」/ 孤星「星迹」** WebP，位于 `ak-launcher-ui/assets/bundled_cache/`，仅 6.86 MB），首次打开即可零等待体验全画幅动态立绘与浅/深自适应磨砂玻璃；立绘舞台支持 **方案 A 直接操控**（鼠标直接拖拽移动位置、滚轮无级缩放、双击或按 `R` 键一键复位构图，短点戳一戳即可触发互动动作与语音台词字幕）。探测到本机官服 / B 服 `Arknights.exe` 后自动毫秒级按需提取并缓存至 `%LOCALAPPDATA%\ArknightsCS\asset_cache\`，完整解锁 **101 套官方动态 Spine 立绘**、**475 位全干员高清静态立绘**、**35 套官方泰拉主界面场景** 与 **中 / 日干员语音互动及台词字幕**。
-> - **三档极简显隐 & 全功能一体化**：默认进入 **沉浸精简态**（右侧控制台默认收起，将 **92%+ 纯净画面** 完整留给干员与泰拉场景，仅在边缘保留轻透毛玻璃顶栏、紧凑干员名牌与右下角 `私服 / 官服` 快切及发光启动按钮）；点击右上角 **`☰ 控制台`** 丝滑滑出完整控制栏（运行模式、2×2 环境自检、存档槽位快切、Web GM / 伴侣 HUD / 自动贴靠侧栏与原版备份还原）；点击 **`👁`** 或按 **`H`** 键进入 **100% 纯净壁纸赏鉴模式**（隐去全部 UI 仍可自由拖拽、滚轮缩放与戳一戳互动，`H` / `Esc` 随时恢复）。未配置本地客户端时自动优雅回退至原创免版权 **晴空学园 / 樱吹雪 / 星夜晴港** 3 套高清主题，并支持拖入本地 PNG/JPG/WebP/GIF/MP4/WebM 换装与无黑窗流式彩色日志。
+> - **三档极简显隐 & 全功能一体化**：默认进入 **沉浸精简态**（右侧控制台默认收起，将 **92%+ 纯净画面** 完整留给干员与泰拉场景，仅在边缘保留轻透毛玻璃顶栏、紧凑干员名牌与右下角 `私服 / 官服` 快切及发光启动按钮）；点击右上角 **`☰ 控制台`** 丝滑滑出完整控制栏（纯原生 `Native` / 官服 `Standalone` 双模式、2×2 环境自检、**内置官服版本检查 / 一键同步数据表 / IL2CPP 符号哨兵**、存档槽位快切、Web GM / 伴侣 HUD / 自动贴靠侧栏与原版备份还原）；点击 **`👁`** 或按 **`H`** 键进入 **100% 纯净壁纸赏鉴模式**（隐去全部 UI 仍可自由拖拽、滚轮缩放与戳一戳互动，`H` / `Esc` 随时恢复）。未配置本地客户端时自动优雅回退至原创免版权 **晴空学园 / 樱吹雪 / 星夜晴港** 3 套高清主题，并支持拖入本地 PNG/JPG/WebP/GIF/MP4/WebM 换装与无黑窗流式彩色日志。
 
 <table>
   <tr>
@@ -128,7 +128,7 @@ flowchart LR
 
   Game --> Boot
   Boot -- "Shadow Copy 热重载" --> Mod
-  Game -- "本地代理 / 原生重定向 (:8443)" --> GameSrv
+  Game -- "纯原生网络重定向 (:8443)" --> GameSrv
   Mod -- "非阻塞 WinHTTP (:8444)" --> AdminSrv
   WebGM -- "同源 REST API" --> AdminSrv
   GameSrv --> Excel
@@ -175,23 +175,20 @@ ArknightsCS/
 │   ├── lan_and_android_guide.md       # MuMu 12 / 安卓局域网联机与 :8444 安全说明
 │   └── ak_native_extension_guide.md   # ak-native 双 DLL 架构、热重载与扩展指南
 ├── .github/workflows/ci.yml           # 轻量 CI：ak-web-ui 与 ak-launcher-ui 语法/离线零外链扫描 / 离线单测 / PS AST + Zig 双 DLL 编译与 PE 校验
-├── patches/                           # Frida 侧客户端包装与立绘兜底（仅 -Mode Frida 时启用）
-├── client/                            # submodule -> pfyy/OpenBachelorC（保留作为 PC 本地代理启动基线）
 ├── scripts/
-│   ├── setup.ps1                      # 一键安装 ak-server/.venv、复用/校验预编译双 DLL 与数据表（缺失时自动同步/编译）、初始化 client
-│   ├── sync-gamedata.py               # 独立拉取最新官服 res/excel 数据表、版本检查(--check-live)与变更分析(--analyze)
-│   ├── verify-client-symbols.py       # 大版本离线符号哨兵（扫描 Qt5/libcurl 与 IL2CPP global-metadata.dat v29）
+│   ├── setup.ps1                      # 一键安装 ak-server/.venv、复用/校验预编译双 DLL 与数据表（零子模块，缺失时自动同步/编译）
+│   ├── sync-gamedata.py               # 独立拉取最新官服 res/excel 数据表、版本检查(--check-live)、变更分析(--analyze)与结构化输出(--json)
+│   ├── verify-client-symbols.py       # 大版本离线符号哨兵（扫描 Qt5/libcurl 与 IL2CPP global-metadata.dat v29，已集成进启动器）
 │   ├── import-save.py                 # 离线智能存档导入/预览/备份回滚 CLI（支持 B服/官服/森空岛/MAA）
 │   ├── setup-toolchain.ps1            # 自动探测本地 Zig 0.17.0 / MinGW-w64，缺失时下载便携 Zig 至 tools/
 │   ├── build-native.ps1               # 一键编译 ak_bootstrap.dll + ak_mod.dll（支持 -Target Mod 增量重编）
 │   ├── start-server.ps1               # 启动游戏服 (:8443) + 隔离 Web GM (:8444)
-│   ├── setup-pc.ps1 / restore-pc.ps1  # 注入/还原 PC 客户端（支持 -Mode Both|Frida|Native 与 -ExePath / -DisableImgui）
+│   ├── setup-pc.ps1 / restore-pc.ps1  # 注入/还原 PC 客户端（纯原生零 Frida：-Mode Native|Standalone 与 -ExePath / -DisableImgui）
 │   ├── start-launcher.ps1             # 一键启动全画幅极简统一 GUI 启动器（优先调用仓库根目录 ArknightsCS.exe）
 │   ├── extract-ak-assets.py           # 跨机零配置本机官方资源按需解包器（LZ4AK + Spine 3.8 + 静态高清立绘 + 35 泰拉场景拼接 + 中/日语音）
 │   ├── build-companion.ps1 / launch-companion.ps1  # 编译/拉起统一启动器与伴侣壳（支持 -Mode Launcher|Console|Rail|Hud）
-│   ├── launch-pc.ps1 / start-pc.ps1   # 智能一键启动器（自动发现游戏路径/UAC 提权/端口回退/-CheckOnly/-CheckSymbols）
+│   ├── launch-pc.ps1 / start-pc.ps1   # 智能一键启动器（纯原生启动、自动发现游戏路径/UAC 提权/端口回退/-CheckOnly/-CheckSymbols）
 │   ├── setup-lan.ps1                  # 局域网联机配置开关（-Status / -Enable / -Disable / -ExposeAdmin）
-│   ├── start-client-pc.ps1            # 仅启动 PC 客户端（支持 -ServerHost / -ServerPort）
 │   ├── test-roguelike.ps1 / test-all.ps1  # 肉鸽回归与全量验收（支持 -NativeSmoke 无头热重载冒烟）
 │   └── generate-placeholder-illust.py # 纯 Python 标准库生成 _placeholder.png
 ├── start-pc.bat / restore-pc.bat      # Windows 一键双击启动 / 还原原版客户端
@@ -231,12 +228,12 @@ ArknightsCS/
 - **`ak_bootstrap.dll` + `ak_mod.dll`**：由系统加载器随 `hgdownloadsdk.dll` 导入表启动（零手动映射限制、零外部 MinGW/GCC 动态运行库依赖），通过 Shadow Copy 副本加载支持游戏内 **`Ctrl+Alt+Shift+R` 秒级热重载 `ak_mod.dll`**。
 - **游戏内 6 页中文 ImGui 菜单（`Insert` 开关）**：总览与联动（含全关卡三星、无限货币、多存档槽位切换与干员魔改徽标）/ 肉鸽构筑（含隐藏结局一键锁定）/ 藏品与套装（含自定义藏品预设）/ 特殊干员 & SL / 立绘替换 / 内置 IL2CPP 工具箱——全部通过后台非阻塞 WinHTTP 线程直连 `:8444`，绝不卡顿渲染线程。
 - **原生立绘兜底与本地 PNG 替换**：当“暴躁铁皮”（`char_618_acrbot`）等特殊干员在客户端 AB 清单中缺失立绘时，自动回退至 **阿米娅**（`char_002_amiya` 精一/精二）防止换装页 `NullReferenceException` 卡死，并支持在 [assets/custom_illusts/](assets/custom_illusts/) 放入 `<illustId>.png` 或 `<charId>.png` 运行时替换贴图（内置 `1024×1024` 透明底 `_placeholder.png`，默认映射给 `illust_char_618_acrbot_2`）。
-- **Wave 2 纯原生网络重定向（去 Frida，`AK_ABI_VERSION=3`）**：`ak_bootstrap.dll` 内置 `Qt5Network.dll` + `libcurl.dll` 早期 inline detour，`ak_mod.dll` 内置 `UnityWebRequest.InternalSetUrl` 与证书校验旁路钩子；支持 `redirect_asset=0` 自动放行静态资源 CDN、`net_bypass_hosts` 自定义直连域名与 ACE/遥测域名默认豁免，使用 `-Mode Native` 时自动启用 `enable_net_redirect=1` 脱离 Frida；使用 **`-Mode Standalone`**（或 `.\scripts\start-pc.ps1 -Standalone`）可在**官服/B服独立模式**下关闭网络重定向与 `:8444` 轮询，仅保留离线战斗修改器、立绘替换与 IL2CPP 工具箱。
+- **纯原生零 Frida 架构（`AK_ABI_VERSION=3`，零子模块依赖）**：`ak_bootstrap.dll` 内置 `Qt5Network.dll` + `libcurl.dll` 早期 inline detour，`ak_mod.dll` 内置 `UnityWebRequest.InternalSetUrl` 与证书校验旁路钩子；支持 `redirect_asset=0` 自动放行静态资源 CDN、`net_bypass_hosts` 自定义直连域名与 ACE/遥测域名默认豁免。默认 **`-Mode Native`** 启用纯原生私服重定向与 `:8444` Web GM 联动（从旧版升级时自动安全清理遗留 `florida-17.9.1.dll`）；使用 **`-Mode Standalone`**（或 `.\scripts\start-pc.ps1 -Standalone`）可在**官服/B服独立模式**下关闭网络重定向与 `:8444` 轮询，仅保留离线战斗修改器、立绘替换与 IL2CPP 工具箱。
 - **M4 局内 IL2CPP 战斗训练器 & Studio S1/S3/S5 原生热注入**：与 `:8444` `TrainerState` 及游戏内 ImGui 面板双向联动，通过纯反射 IL2CPP detour 提供零费用/无限部署/全地形部署/零再部署冷却/无限技力与弹药/无敌/秒杀/伤害倍率/倍速/全图射程/对空/全图视野/自动开技能及 `kill_all_enemies`、`win_battle` 即时指令；支持从 `/api/admin/mods/active` 实时拉取并在 `OnUnitBorn` 注入干员倍率面板、从 `/api/admin/studio/runtime` 异步热替换肉鸽事件/选项文案（`story_injector`）与自定义干员名、从 `/api/admin/studio/levels/runtime` 热注入自制关卡至官方真引擎 `LevelUtils::LoadLevel`（`level_injector`），并提供可拖拽 **`F6` 实时 DPS / 治疗 / 承伤浮窗**（内存直读干员中文名、游戏逻辑时钟暂停自动冻结、全场/在场/近5秒口径与召唤物合拆切换、有效/溢出伤害与技能期统计）与战后本地离线战绩存档 / `:8444` 上报；内置局内快捷热键（**`F6`** DPS 浮窗 / **`F7`** 总开关 / **`F8`** 倍速轮换 / **`F9`** 清场秒杀 / **`F10`** 直接胜利）。
 - **官方 Spine 2D 全画幅极简启动器 & 轻量 WebView2 桌面伴侣壳（根目录 `ArknightsCS.exe`，官服 Standalone / 私服通用）**：
   - 统一原生单文件入口 **[ArknightsCS.exe](ArknightsCS.exe)** 直接位于仓库根目录双击即用（约 830 KB，Win10/11 系统自带 WebView2，静态链接 WebView2Loader 零外部 DLL 依赖，同步保留 [ak-companion/build/ArknightsCS.exe](ak-companion/build/ArknightsCS.exe) 与向后兼容副本 [ak-companion.exe](ak-companion/build/ak-companion.exe)；100% 离线自定义 `aklauncher` 协议并支持 `/cache/` 安全路由与 HTTP `Range` 音频/视频流式播放）。
   - **跨机零配置本机官方资源解包（[scripts/extract-ak-assets.py](scripts/extract-ak-assets.py)）**：不随仓分发任何版权美术/音频，直接读取本机 `Arknights.exe`（支持 `StreamingAssets` + `PersistentData/Bundles` 热更覆盖与 LZ4AK 解压），点选即刻解包并缓存至 `%LOCALAPPDATA%\ArknightsCS\asset_cache\`，二次启动 `<1ms` 秒开；默认启用 **医疗升变阿米娅 · 寰宇独奏**（`char_1037_amiya3_sale#13`）动态 Spine + **拉特兰「澄空」**（`bg_laterano_1`）明昼场景，完整覆盖 **101 动态 Spine / 475 静态立绘 / 35 泰拉场景 / 中日语音与字幕**。
-  - **泰拉明昼轻透玻璃全画幅启动器（[ak-launcher-ui/](ak-launcher-ui/)）**：**`1120 × 640` 全画幅无边框 Win11 原生圆角窗口（零顶部白边）** + Spine 3.8 WebGL 舞台；支持 **方案 A 立绘直控**（鼠标直接拖拽移动、滚轮无级缩放、双击 / `R` 键一键复位构图，短点戳一戳触发互动动画与自动淡出语音台词）与 **三档极简显隐**（默认收起右侧控制台把 92%+ 画面还给干员、`☰` 丝滑滑出完整控制栏、`👁` / `H` 键切换 100% 纯净壁纸赏鉴模式）；按场景亮度自动适配浅云 / 烟熏双玻璃质感，并集成 3 标签页 **看板娘与泰拉场景工坊**（官方干员 / 泰拉场景 / 原创 3 主题与拖入本地图片/MP4 动态壁纸、动画倍速与音量微调）、本地素材缓存管理、环境自检、在线/离线存档槽位快切与无黑窗流式日志抽屉。
+  - **泰拉明昼轻透玻璃全画幅启动器（[ak-launcher-ui/](ak-launcher-ui/)）**：**`1120 × 640` 全画幅无边框 Win11 原生圆角窗口（零顶部白边）** + Spine 3.8 WebGL 舞台；支持 **方案 A 立绘直控**（鼠标直接拖拽移动、滚轮无级缩放、双击 / `R` 键一键复位构图，短点戳一戳触发互动动画与自动淡出语音台词）与 **三档极简显隐**（默认收起右侧控制台把 92%+ 画面还给干员、`☰` 丝滑滑出完整控制栏、`👁` / `H` 键切换 100% 纯净壁纸赏鉴模式）；按场景亮度自动适配浅云 / 烟熏双玻璃质感，并集成 **版本更新检测 / 一键同步最新官服数据表 / IL2CPP 符号哨兵**、3 标签页 **看板娘与泰拉场景工坊**（官方干员 / 泰拉场景 / 原创 3 主题与拖入本地图片/MP4 动态壁纸、动画倍速与音量微调）、本地素材缓存管理、环境自检、在线/离线存档槽位快切与无黑窗流式日志抽屉。
   - **伴侣分析台 / 侧栏 / 透明 HUD 一体化联动**：与 `ak_mod.dll` 内嵌本地实时桥（`http://127.0.0.1:18445`，HTTP + SSE）无缝衔接，一键开关 **主分析台（[ak-ui/](ak-ui/)）**、**游戏外侧自动贴靠侧栏（SideRail）** 与 **可拖出游戏窗/副屏的透明鼠标穿透 HUD**（全局热键 `Ctrl+Shift+L` 锁定穿透 / `Ctrl+Shift+H` HUD / `Ctrl+Shift+R` 侧栏；支持 `--mode launcher|console|rail|hud`）。
 - **ACE / DX11 安全降级开关**：若本机环境不希望使用游戏内 DX11 覆盖层，可在游戏目录 `ak_native.ini` 中将 `enable_imgui=0`（或安装时传 `-DisableImgui`），即可完全跳过 DX11 Hook，继续通过浏览器 `http://127.0.0.1:8444` 使用全部肉鸽构筑/SL/特殊干员功能。
 
@@ -246,23 +243,24 @@ ArknightsCS/
 
 ### 1. 克隆并一键初始化
 ```powershell
-git clone --recursive https://github.com/QWQcool/ArknightsCS.git
+git clone https://github.com/QWQcool/ArknightsCS.git
 cd ArknightsCS
 .\scripts\setup.ps1
 ```
-`setup.ps1` 会自动创建并更新 `ak-server/.venv`（含用于自动提取官方语音、Spine 2D 与泰拉场景的 `UnityPy`、`Pillow` 依赖）与 `client/.venv`，并直接复用随仓内置的 `ak-server/res/excel/` 与预编译 `ak_bootstrap.dll` + `ak_mod.dll`（免编译器开箱直玩）；仅在缺失或传入 `-RebuildNative` 时才会自动同步数据表或下载便携 Zig 0.17.0 重新编译。
+仓库已完全去子模块、去 Frida，`setup.ps1` 仅需创建并更新 `ak-server/.venv`（含用于自动提取官方语音、Spine 2D 与泰拉场景的 `UnityPy`、`Pillow` 依赖），并直接复用随仓内置的 `ak-server/res/excel/` 与预编译 `ak_bootstrap.dll` + `ak_mod.dll`（免编译器开箱直玩）；仅在缺失或传入 `-RebuildNative` 时才会自动同步数据表或下载便携 Zig 0.17.0 重新编译。
 
-> **老用户 / 多机同步提示**：通过 `git pull` 拉取更新后，请再次执行 `.\scripts\setup.ps1`（若仅补装 Python 依赖可运行 `.\scripts\setup.ps1 -SkipGamedata -SkipNative -SkipClient`）。未安装 `UnityPy` / `Pillow` 时，启动器仍可正常显示内置阿米娅 Spine，但无法自动提取干员语音与其他官方立绘/场景（语音与全量资源均在首次使用时自动按需提取到 `%LOCALAPPDATA%\ArknightsCS\asset_cache\`，**无需手动执行解包命令**）。
+> **老用户 / 多机同步提示**：通过 `git pull` 拉取更新后，请再次执行 `.\scripts\setup.ps1`（若仅补装 Python 依赖可运行 `.\scripts\setup.ps1 -SkipGamedata -SkipNative`）。未安装 `UnityPy` / `Pillow` 时，启动器仍可正常显示内置阿米娅 Spine，但无法自动提取干员语音与其他官方立绘/场景（语音与全量资源均在首次使用时自动按需提取到 `%LOCALAPPDATA%\ArknightsCS\asset_cache\`，**无需手动执行解包命令**）。
 
 ### 2. 为官服 / B 服 PC 客户端打补丁（可逆，自动备份 `.bak`）
 ```powershell
-# 默认 -Mode Both：本地代理 + 原生 C++ ImGui/肉鸽联动/立绘兜底（弹窗选 Arknights.exe 或传 -ExePath）
+# 默认 -Mode Native：纯原生零 Frida 双 DLL（网络重定向 + ImGui/肉鸽联动/立绘兜底，弹窗选 Arknights.exe 或传 -ExePath）
 .\scripts\setup-pc.ps1 -ExePath "D:\path\to\Arknights\Arknights.exe"
 
 # 如仅需无 DX11 覆盖层的纯网页 GM 模式，可加 -DisableImgui
 .\scripts\setup-pc.ps1 -ExePath "D:\path\to\Arknights\Arknights.exe" -DisableImgui
 
-# 也可按需切换纯 Frida 代理 (-Mode Frida) 或纯原生 DLL (-Mode Native)
+# 官服/B服独立模式（直连官服，不重定向网络 / 不连接 :8444，仅启用离线战斗修改器与工具箱）
+.\scripts\setup-pc.ps1 -ExePath "D:\path\to\Arknights\Arknights.exe" -Mode Standalone
 ```
 > 随时还原原版客户端：先关闭游戏，双击 `restore-pc.bat` 或运行 `.\scripts\restore-pc.ps1` 即可从 `hgdownloadsdk.dll.bak` 干净还原。
 
@@ -287,13 +285,12 @@ cd ArknightsCS
   # 保持服务端窗口常驻 / 禁用游戏内 DX11 覆盖层
   .\scripts\launch-pc.ps1 -KeepServer -DisableImgui
   ```
-- 也可分终端启动：
+- 也可分终端启动（纯原生模式下打完补丁后直接启动 `Arknights.exe` 即可）：
   ```powershell
   # 终端 1：游戏服 http://127.0.0.1:8443 + 隔离 Web GM http://127.0.0.1:8444
   .\scripts\start-server.ps1
 
-  # 终端 2：拉起 PC 客户端
-  .\scripts\start-client-pc.ps1
+  # 随后直接运行打过补丁的 Arknights.exe（或使用 .\scripts\launch-pc.ps1 自动联动）
   ```
 - 进入游戏后：
   - 按 **`Insert`** 开关游戏内中文 ImGui 肉鸽/GM 菜单；

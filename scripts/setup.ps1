@@ -2,14 +2,12 @@ param(
     [switch]$SkipServer,
     [switch]$SkipGamedata,
     [switch]$SkipNative,
-    [switch]$SkipClient,
     [switch]$RebuildNative
 )
 
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
 $ServerDir = Join-Path $Root "ak-server"
-$ClientDir = Join-Path $Root "client"
 
 function Setup-Venv([string]$Dir, [string]$Label) {
     $VenvDir = Join-Path $Dir ".venv"
@@ -62,16 +60,6 @@ if (-not $SkipNative) {
         & (Join-Path $Root "scripts\build-native.ps1")
         if ($LASTEXITCODE -ne 0) { throw "build-native.ps1 failed" }
     }
-}
-
-# 4. Optional OpenBachelorC client submodule (for local proxy launch)
-if (-not $SkipClient) {
-    if (-not (Test-Path (Join-Path $ClientDir "pyproject.toml"))) {
-        Write-Host "==> Initializing client submodule..." -ForegroundColor Cyan
-        git -C $Root submodule update --init --recursive client
-        if ($LASTEXITCODE -ne 0) { throw "git submodule update client failed" }
-    }
-    Setup-Venv -Dir $ClientDir -Label "client"
 }
 
 Write-Host "==> ArknightsCS setup complete!" -ForegroundColor Green

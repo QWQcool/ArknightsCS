@@ -46,6 +46,11 @@ use crate::protocol::{
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const MAX_IMPORT_BYTES: u64 = 200 * 1024 * 1024; // 200 MiB safety limit
 const MAX_HTTP_RESPONSE_BYTES: usize = 4 * 1024 * 1024; // 4 MiB cap for local JSON HTTP responses
+const MAX_JSON_STDOUT_BYTES: usize = 8 * 1024 * 1024; // 8 MiB cap for helper JSON stdout
+const MAX_STDERR_LINE_BYTES: u64 = 64 * 1024; // 64 KiB per stderr line read chunk
+const MAX_STDERR_TAIL_LINES: usize = 12;
+const MAX_STDERR_LINE_CHARS: usize = 512;
+const MAX_STDERR_LOG_LINES: usize = 2000;
 const DROP_TOKEN_TTL: Duration = Duration::from_secs(600);
 const MAX_PENDING_DROPS: usize = 64;
 
@@ -286,6 +291,9 @@ pub struct LauncherContext {
     pub asset_key_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
     pub child_tracker: Arc<ChildProcessTracker>,
     pub runtime_ports: Arc<Mutex<Option<(u16, u16)>>>,
+    pub version_check_running: Arc<AtomicBool>,
+    pub verify_symbols_running: Arc<AtomicBool>,
+    pub cached_version_status: Arc<Mutex<Option<Value>>>,
     pending_drops: Arc<Mutex<HashMap<String, (Vec<PathBuf>, Instant)>>>,
     next_drop_id: Arc<AtomicU64>,
 }
@@ -327,6 +335,9 @@ impl LauncherContext {
             asset_key_locks: Arc::new(Mutex::new(HashMap::new())),
             child_tracker: Arc::new(ChildProcessTracker::new()),
             runtime_ports: Arc::new(Mutex::new(None)),
+            version_check_running: Arc::new(AtomicBool::new(false)),
+            verify_symbols_running: Arc::new(AtomicBool::new(false)),
+            cached_version_status: Arc::new(Mutex::new(None)),
             pending_drops: Arc::new(Mutex::new(HashMap::new())),
             next_drop_id: Arc::new(AtomicU64::new(1)),
         }
@@ -684,6 +695,27 @@ pub fn is_allowed_companion_external_url(url: &str, server_port: u16, admin_port
     (server_port != 0 && port == server_port) || (admin_port != 0 && port == admin_port)
 }
 
+pub fn is_companion_allowlisted_action(kind: &str) -> bool {
+    matches!(
+        kind,
+        "toggle_rail"
+            | "toggle_hud"
+            | "toggle_hud_lock"
+            | "set_hud_lock"
+            | "drag_hud"
+            | "start_drag"
+            | "set_rail_side"
+            | "snap_rail"
+            | "show_console"
+            | "open_console"
+            | "show_launcher"
+            | "open_launcher"
+            | "set_theme"
+            | "set_hud_opacity"
+            | "open_external_url"
+    )
+}
+
 pub fn discover_bridge_url(cli_override: &Option<String>) -> String {
     if let Some(u) = cli_override {
         if let Some(clean) = normalize_loopback_origin(u) {
@@ -840,20 +872,62 @@ fn sanitize_hero_transform(raw: Option<&Value>, base: Option<&Value>) -> Value {
     })
 }
 
+/// Strictly resolves launch mode to `"Native"` or `"Standalone"`.
+/// Legacy `"Both"` / `"Frida"` and any unrecognized value normalize to `"Native"`.
+fn resolve_launch_mode(raw: Option<&str>) -> &'static str {
+    match raw.map(str::trim) {
+        Some(s) if s.eq_ignore_ascii_case("Standalone") => "Standalone",
+        _ => "Native",
+    }
+}
+
+/// Silently migrates legacy Frida/Both launch settings and strips deprecated `frida_compat`.
+fn normalize_settings_mode(settings: &mut Map<String, Value>, prefer_launch_mode: bool) {
+    settings.remove("frida_compat");
+    let raw = if prefer_launch_mode {
+        settings
+            .get("launch_mode")
+            .and_then(|v| v.as_str())
+            .or_else(|| settings.get("mode").and_then(|v| v.as_str()))
+    } else {
+        settings
+            .get("mode")
+            .and_then(|v| v.as_str())
+            .or_else(|| settings.get("launch_mode").and_then(|v| v.as_str()))
+    };
+    let normalized = resolve_launch_mode(raw);
+    settings.insert("mode".into(), json!(normalized));
+    if settings.contains_key("launch_mode") {
+        settings.insert("launch_mode".into(), json!(normalized));
+    }
+}
+
 fn merge_settings_with_defaults(existing: Option<Map<String, Value>>) -> Map<String, Value> {
     let mut merged = default_settings_map();
+    let mut has_explicit_mode = false;
+    let mut has_legacy_launch_mode = false;
     if let Some(obj) = existing {
+        has_explicit_mode = obj.contains_key("mode");
+        has_legacy_launch_mode = obj.contains_key("launch_mode");
         for (k, v) in obj {
+            if k == "frida_compat" {
+                continue;
+            }
             merged.insert(k, v);
         }
     }
+    normalize_settings_mode(&mut merged, !has_explicit_mode && has_legacy_launch_mode);
     let sanitized_ht = sanitize_hero_transform(merged.get("hero_transform"), None);
     merged.insert("hero_transform".into(), sanitized_ht);
     merged
 }
 
 fn apply_settings_patch(mut base: Map<String, Value>, patch: &Map<String, Value>) -> Map<String, Value> {
+    let prefer_launch_mode = patch.contains_key("launch_mode") && !patch.contains_key("mode");
     for (k, v) in patch {
+        if k == "frida_compat" {
+            continue;
+        }
         if k == "hero_transform" {
             let sanitized_ht = sanitize_hero_transform(Some(v), base.get("hero_transform"));
             base.insert(k.clone(), sanitized_ht);
@@ -861,6 +935,7 @@ fn apply_settings_patch(mut base: Map<String, Value>, patch: &Map<String, Value>
             base.insert(k.clone(), v.clone());
         }
     }
+    normalize_settings_mode(&mut base, prefer_launch_mode);
     let sanitized_ht = sanitize_hero_transform(base.get("hero_transform"), None);
     base.insert("hero_transform".into(), sanitized_ht);
     base
@@ -1098,14 +1173,10 @@ fn discover_exe_path(repo_root: &Path, settings: &Map<String, Value>) -> (String
         }
     }
 
-    for txt in [
-        repo_root.join("ak_exe_filepath.txt"),
-        repo_root.join("client").join("ak_exe_filepath.txt"),
-    ] {
-        if let Some(p) = read_trimmed_file(&txt) {
-            if let Ok(valid) = validate_arknights_exe_path(&p) {
-                return (valid.to_string_lossy().to_string(), true);
-            }
+    let txt = repo_root.join("ak_exe_filepath.txt");
+    if let Some(p) = read_trimmed_file(&txt) {
+        if let Ok(valid) = validate_arknights_exe_path(&p) {
+            return (valid.to_string_lossy().to_string(), true);
         }
     }
 
@@ -1397,6 +1468,20 @@ pub fn build_state_payload(
     }
 
     let client_type = classify_client_type(&exe_path, exe_exists);
+    let server_venv_ok = ctx
+        .repo_root
+        .join("ak-server")
+        .join(".venv")
+        .join("Scripts")
+        .join("python.exe")
+        .is_file();
+    let gamedata_ok = ctx
+        .repo_root
+        .join("ak-server")
+        .join("res")
+        .join("excel")
+        .join("character_table.json")
+        .is_file();
     let native_build = ctx.repo_root.join("ak-native").join("build");
     let dll_boot_ok = native_build.join("ak_bootstrap.dll").is_file();
     let dll_mod_ok = native_build.join("ak_mod.dll").is_file();
@@ -1425,6 +1510,12 @@ pub fn build_state_payload(
         .lock()
         .ok()
         .and_then(|g| g.as_ref().map(|t| t.name.clone()));
+    let cached_version_status = ctx
+        .cached_version_status
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .unwrap_or(Value::Null);
 
     let custom_media = scan_custom_media(&ctx.repo_root);
     let illust_gallery = scan_illust_gallery(&ctx.repo_root);
@@ -1438,6 +1529,8 @@ pub fn build_state_payload(
         "exe_path": exe_path,
         "exe_exists": exe_exists,
         "client_type": client_type,
+        "server_venv_ok": server_venv_ok,
+        "gamedata_ok": gamedata_ok,
         "dll_boot_ok": dll_boot_ok,
         "dll_mod_ok": dll_mod_ok,
         "dll_patched_in_game": dll_patched_in_game,
@@ -1449,6 +1542,7 @@ pub fn build_state_payload(
         "bridge_running": bridge_running,
         "game_running": game_running,
         "active_task": active_task,
+        "version_status": cached_version_status,
         "ak_cache_bytes": ak_cache_bytes,
         "ak_client_assets_ready": ak_client_assets_ready,
         "ak_bundled_assets_ready": ak_bundled_assets_ready,
@@ -2252,9 +2346,11 @@ fn classify_log_level(line: &str, is_stderr: bool) -> &'static str {
     let upper = line.to_ascii_uppercase();
     if is_stderr
         || upper.contains("[ERROR]")
+        || upper.contains("[FAIL]")
         || upper.contains("[MISSING]")
         || upper.contains("FAILED")
         || upper.contains("EXCEPTION")
+        || upper.contains("TRACEBACK")
     {
         "error"
     } else if upper.contains("[WARN]") || upper.contains("WARNING") {
@@ -2268,13 +2364,12 @@ fn classify_log_level(line: &str, is_stderr: bool) -> &'static str {
 
 fn detect_launch_progress(line: &str) -> Option<(u8, &'static str, bool)> {
     let trimmed = line.trim();
-    if trimmed.starts_with("[AK_LAUNCH_READY]")
-        || trimmed.eq_ignore_ascii_case("info: game started")
-        || trimmed.contains("info: non-interactive mode, keeping Frida attached")
-    {
+    if trimmed.starts_with("[AK_LAUNCH_READY]") {
         Some((100, "游戏已启动", true))
-    } else if line.contains("OpenBachelorC PC 客户端启动器") {
-        Some((92, "正在启动 OpenBachelorC 客户端...", false))
+    } else if line.contains("正在以纯原生模式直接启动 Arknights.exe")
+        || line.contains("正在以官服独立模式启动 Arknights.exe")
+    {
+        Some((94, "正在启动 Arknights.exe...", false))
     } else if line.contains("虚拟环境") {
         Some((20, "虚拟环境检查完成", false))
     } else if line.contains("游戏数据表") || line.contains("sync-gamedata") {
@@ -3120,6 +3215,263 @@ fn run_asset_extractor(
 }
 
 // ---------------------------------------------------------------------------
+// Bounded JSON Subprocess Runner (Version Status, Gamedata Sync & Symbol Sentinel)
+// ---------------------------------------------------------------------------
+
+struct AtomicFlagGuard {
+    flag: Arc<AtomicBool>,
+}
+
+impl Drop for AtomicFlagGuard {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::SeqCst);
+    }
+}
+
+struct TaskLockGuard {
+    ctx: LauncherContext,
+    task_id: u64,
+    released: bool,
+}
+
+impl TaskLockGuard {
+    fn new(ctx: LauncherContext, task_id: u64) -> Self {
+        Self {
+            ctx,
+            task_id,
+            released: false,
+        }
+    }
+
+    fn release_now(&mut self) {
+        if !self.released {
+            self.released = true;
+            release_task(&self.ctx, self.task_id);
+        }
+    }
+}
+
+impl Drop for TaskLockGuard {
+    fn drop(&mut self) {
+        self.release_now();
+    }
+}
+
+fn resolve_python_exe(repo_root: &Path, allow_system_fallback: bool) -> Result<PathBuf, String> {
+    let venv_py = repo_root
+        .join("ak-server")
+        .join(".venv")
+        .join("Scripts")
+        .join("python.exe");
+    if venv_py.is_file() {
+        return Ok(venv_py);
+    }
+    if allow_system_fallback {
+        Ok(PathBuf::from("python"))
+    } else {
+        Err("未找到 ak-server/.venv Python 环境，请先运行初始化脚本".to_string())
+    }
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for (i, ch) in s.chars().enumerate() {
+        if i >= max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Safely parses a JSON object from subprocess stdout, tolerating UTF-8 BOM,
+/// leading/trailing whitespace, or leading progress noise before the JSON payload.
+fn parse_json_stdout(stdout_str: &str) -> Result<Value, String> {
+    let cleaned = stdout_str.trim_start_matches('\u{feff}').trim();
+    if cleaned.is_empty() {
+        return Err("脚本未输出任何 JSON 数据".to_string());
+    }
+    if let Ok(val) = serde_json::from_str::<Value>(cleaned) {
+        if val.is_object() {
+            return Ok(val);
+        }
+        return Err("脚本输出不是 JSON 对象".to_string());
+    }
+
+    // Probe suffix slices starting at lines beginning with '{' (handles pretty-printed JSON after noise)
+    let mut candidate_offsets: Vec<usize> = Vec::new();
+    let mut offset = 0usize;
+    for line in cleaned.split('\n') {
+        let trimmed_start = line.trim_start();
+        if trimmed_start.starts_with('{') {
+            let leading_ws = line.len() - trimmed_start.len();
+            candidate_offsets.push(offset + leading_ws);
+        }
+        offset += line.len() + 1;
+    }
+
+    for start in candidate_offsets.into_iter().rev().take(64) {
+        if let Some(slice) = cleaned.get(start..) {
+            if let Ok(val) = serde_json::from_str::<Value>(slice.trim()) {
+                if val.is_object() {
+                    return Ok(val);
+                }
+            }
+        }
+    }
+
+    // Probe single-line JSON objects from bottom up (handles trailing non-JSON lines)
+    for line in cleaned.lines().rev().take(64) {
+        let l = line.trim();
+        if l.starts_with('{') && l.ends_with('}') {
+            if let Ok(val) = serde_json::from_str::<Value>(l) {
+                if val.is_object() {
+                    return Ok(val);
+                }
+            }
+        }
+    }
+
+    Err("脚本输出不是有效的 JSON 格式".to_string())
+}
+
+struct SubprocessJsonOutput {
+    exit_code: i32,
+    stdout: String,
+    stderr_tail: Vec<String>,
+}
+
+fn run_json_subprocess<F>(
+    ctx: &LauncherContext,
+    mut cmd: Command,
+    stream_task: Option<(&str, &Arc<F>)>,
+    max_stdout_bytes: usize,
+) -> Result<SubprocessJsonOutput, String>
+where
+    F: Fn(LauncherEffect) + Send + Sync + 'static,
+{
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("启动子进程失败: {e}"))?;
+    let child_pid = child.id();
+    ctx.child_tracker.register_transient(&child);
+
+    let stderr_pipe = child.stderr.take();
+    let stdout_pipe = child.stdout.take();
+
+    let stderr_handle = stderr_pipe.map(|stderr| {
+        let task_emit = stream_task.map(|(name, f)| (name.to_string(), Arc::clone(f)));
+        thread::spawn(move || {
+            let mut reader = BufReader::new(stderr);
+            let mut raw_line = Vec::<u8>::new();
+            let mut tail: Vec<String> = Vec::new();
+            let mut emitted_count = 0usize;
+            loop {
+                raw_line.clear();
+                match (&mut reader)
+                    .take(MAX_STDERR_LINE_BYTES)
+                    .read_until(b'\n', &mut raw_line)
+                {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        let line_str = String::from_utf8_lossy(&raw_line);
+                        let clean = line_str.trim_end_matches(&['\r', '\n'][..]).trim();
+                        if clean.is_empty() {
+                            continue;
+                        }
+                        let clipped = truncate_chars(clean, MAX_STDERR_LINE_CHARS);
+                        if tail.len() >= MAX_STDERR_TAIL_LINES {
+                            tail.remove(0);
+                        }
+                        tail.push(clipped.clone());
+                        if let Some((ref task_name, ref emit_fn)) = task_emit {
+                            if emitted_count < MAX_STDERR_LOG_LINES {
+                                emitted_count += 1;
+                                let level = classify_log_level(&clipped, false);
+                                emit_fn(LauncherEffect::Push(json!({
+                                    "type": "task_log",
+                                    "task": task_name,
+                                    "line": clipped,
+                                    "level": level,
+                                })));
+                            }
+                        }
+                    }
+                }
+            }
+            tail
+        })
+    });
+
+    let mut stdout_buf = Vec::<u8>::new();
+    let mut stdout_overflow = false;
+    if let Some(mut stdout) = stdout_pipe {
+        let mut chunk = [0u8; 16384];
+        loop {
+            match stdout.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if stdout_buf.len().saturating_add(n) > max_stdout_bytes {
+                        stdout_overflow = true;
+                        drop(stdout);
+                        let _ = child.kill();
+                        break;
+                    }
+                    stdout_buf.extend_from_slice(&chunk[..n]);
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+    }
+
+    let wait_res = child.wait();
+    ctx.child_tracker.unregister_transient(child_pid);
+
+    let stderr_tail = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    if stdout_overflow {
+        return Err(format!(
+            "子进程 JSON 输出超过安全大小上限 ({} MiB)",
+            max_stdout_bytes / (1024 * 1024)
+        ));
+    }
+
+    let status = wait_res.map_err(|e| format!("等待子进程结束失败: {e}"))?;
+    let exit_code = status.code().unwrap_or(-1);
+    let stdout = String::from_utf8_lossy(&stdout_buf).into_owned();
+
+    Ok(SubprocessJsonOutput {
+        exit_code,
+        stdout,
+        stderr_tail,
+    })
+}
+
+fn extract_json_error(val: &Value) -> Option<String> {
+    val.get("error")
+        .and_then(|v| v.as_str())
+        .or_else(|| val.get("message").and_then(|v| v.as_str()))
+        .or_else(|| {
+            val.get("errors")
+                .and_then(|v| v.as_array())
+                .and_then(|arr| arr.first())
+                .and_then(|v| v.as_str())
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+}
+
+// ---------------------------------------------------------------------------
 // Async Dispatcher for Launcher IPC Commands
 // ---------------------------------------------------------------------------
 
@@ -3138,6 +3490,7 @@ pub fn dispatch_launcher_ipc<F>(
         .to_string();
     let req_id = msg
         .get("reqId")
+        .or_else(|| msg.get("req_id"))
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
 
@@ -3497,12 +3850,8 @@ pub fn dispatch_launcher_ipc<F>(
                 .get("mode")
                 .and_then(|v| v.as_str())
                 .or_else(|| settings.get("mode").and_then(|v| v.as_str()))
-                .or_else(|| settings.get("launch_mode").and_then(|v| v.as_str()))
-                .unwrap_or("Native");
-            let mode = match mode_raw {
-                "Native" | "Both" | "Standalone" | "Frida" => mode_raw,
-                _ => "Native",
-            };
+                .or_else(|| settings.get("launch_mode").and_then(|v| v.as_str()));
+            let mode = resolve_launch_mode(mode_raw);
 
             let opts = msg.get("options").and_then(|v| v.as_object());
             let opt_bool = |key: &str| -> bool {
@@ -3654,12 +4003,11 @@ pub fn dispatch_launcher_ipc<F>(
 
                     let cmd_opt: Result<Command, String> = match action.as_str() {
                         "setup_pc" => {
-                            let mode = settings
+                            let mode_raw = settings
                                 .get("mode")
                                 .and_then(|v| v.as_str())
-                                .or_else(|| settings.get("launch_mode").and_then(|v| v.as_str()))
-                                .filter(|m| matches!(*m, "Native" | "Both" | "Standalone" | "Frida"))
-                                .unwrap_or("Native");
+                                .or_else(|| settings.get("launch_mode").and_then(|v| v.as_str()));
+                            let mode = resolve_launch_mode(mode_raw);
                             let mut params = Map::new();
                             params.insert("Mode".into(), json!(mode));
                             if exe_exists {
@@ -4414,6 +4762,497 @@ pub fn dispatch_launcher_ipc<F>(
                 }
             });
         }
+        "check_version_status" | "ak_check_version_status" => {
+            if ctx.version_check_running.swap(true, Ordering::SeqCst) {
+                emit(LauncherEffect::Push(json!({
+                    "type": "version_status_result",
+                    "reqId": req_id,
+                    "req_id": req_id,
+                    "ok": false,
+                    "busy": true,
+                    "data": Value::Null,
+                    "error": "正在检查版本状态，请稍候",
+                    "message": "正在检查版本状态，请稍候",
+                })));
+                return;
+            }
+            let flag_guard = AtomicFlagGuard {
+                flag: Arc::clone(&ctx.version_check_running),
+            };
+            let emit = Arc::new(emit);
+            thread::spawn(move || {
+                let _flag_guard = flag_guard;
+                let script = ctx.repo_root.join("scripts").join("sync-gamedata.py");
+                if !script.is_file() {
+                    let err = "未找到 scripts/sync-gamedata.py 脚本".to_string();
+                    emit(LauncherEffect::Push(json!({
+                        "type": "version_status_result",
+                        "reqId": req_id,
+                        "req_id": req_id,
+                        "ok": false,
+                        "data": Value::Null,
+                        "error": err,
+                        "message": err,
+                    })));
+                    return;
+                }
+                let py_exe = match resolve_python_exe(&ctx.repo_root, true) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        emit(LauncherEffect::Push(json!({
+                            "type": "version_status_result",
+                            "reqId": req_id,
+                            "req_id": req_id,
+                            "ok": false,
+                            "data": Value::Null,
+                            "error": err,
+                            "message": err,
+                        })));
+                        return;
+                    }
+                };
+                let mut cmd = Command::new(&py_exe);
+                cmd.current_dir(&ctx.repo_root)
+                    .env("PYTHONIOENCODING", "utf-8")
+                    .env("PYTHONUTF8", "1")
+                    .arg("-u")
+                    .arg(&script)
+                    .args(["--check", "--check-live", "--json"]);
+
+                match run_json_subprocess(
+                    &ctx,
+                    cmd,
+                    Some(("check_version_status", &emit)),
+                    MAX_JSON_STDOUT_BYTES,
+                ) {
+                    Ok(out) => match parse_json_stdout(&out.stdout) {
+                        Ok(parsed) => {
+                            let ok = parsed
+                                .get("ok")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(out.exit_code == 0);
+                            let err_opt = if ok {
+                                None
+                            } else {
+                                extract_json_error(&parsed)
+                                    .or_else(|| out.stderr_tail.last().cloned())
+                                    .or_else(|| {
+                                        if out.exit_code != 0 {
+                                            Some(format!("版本检查返回退出码 {}", out.exit_code))
+                                        } else {
+                                            None
+                                        }
+                                    })
+                            };
+                            if let Ok(mut cache) = ctx.cached_version_status.lock() {
+                                *cache = Some(parsed.clone());
+                            }
+                            emit(LauncherEffect::Push(json!({
+                                "type": "version_status_result",
+                                "reqId": req_id,
+                                "req_id": req_id,
+                                "ok": ok,
+                                "exit_code": out.exit_code,
+                                "data": parsed,
+                                "error": err_opt,
+                            })));
+                        }
+                        Err(parse_err) => {
+                            let err_msg = out
+                                .stderr_tail
+                                .last()
+                                .cloned()
+                                .unwrap_or_else(|| {
+                                    if out.exit_code != 0 {
+                                        format!("版本检查失败 (exit {}): {parse_err}", out.exit_code)
+                                    } else {
+                                        parse_err
+                                    }
+                                });
+                            emit(LauncherEffect::Push(json!({
+                                "type": "version_status_result",
+                                "reqId": req_id,
+                                "req_id": req_id,
+                                "ok": false,
+                                "exit_code": out.exit_code,
+                                "data": Value::Null,
+                                "error": err_msg,
+                                "message": err_msg,
+                            })));
+                        }
+                    },
+                    Err(err_msg) => {
+                        emit(LauncherEffect::Push(json!({
+                            "type": "version_status_result",
+                            "reqId": req_id,
+                            "req_id": req_id,
+                            "ok": false,
+                            "data": Value::Null,
+                            "error": err_msg,
+                            "message": err_msg,
+                        })));
+                    }
+                }
+            });
+        }
+        "sync_gamedata" | "ak_sync_gamedata" => {
+            let task_id = match try_acquire_task(&ctx, "sync_gamedata") {
+                Ok(id) => id,
+                Err(busy) => {
+                    emit(LauncherEffect::Push(json!({
+                        "type": "sync_gamedata_result",
+                        "reqId": req_id,
+                        "req_id": req_id,
+                        "ok": false,
+                        "busy": true,
+                        "data": Value::Null,
+                        "error": busy,
+                        "message": busy,
+                    })));
+                    return;
+                }
+            };
+            let emit = Arc::new(emit);
+            thread::spawn(move || {
+                let mut task_guard = TaskLockGuard::new(ctx.clone(), task_id);
+                emit(LauncherEffect::Push(json!({
+                    "type": "task_progress",
+                    "task": "sync_gamedata",
+                    "percent": 15,
+                    "label": "正在同步最新游戏数据表...",
+                })));
+
+                let script = ctx.repo_root.join("scripts").join("sync-gamedata.py");
+                if !script.is_file() {
+                    let err = "未找到 scripts/sync-gamedata.py 脚本".to_string();
+                    emit(LauncherEffect::Push(json!({
+                        "type": "task_log",
+                        "task": "sync_gamedata",
+                        "line": err,
+                        "level": "error",
+                    })));
+                    task_guard.release_now();
+                    emit(LauncherEffect::RefreshState);
+                    emit(LauncherEffect::Push(json!({
+                        "type": "sync_gamedata_result",
+                        "reqId": req_id,
+                        "req_id": req_id,
+                        "ok": false,
+                        "data": Value::Null,
+                        "error": err,
+                        "message": err,
+                    })));
+                    return;
+                }
+
+                let py_exe = match resolve_python_exe(&ctx.repo_root, true) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        emit(LauncherEffect::Push(json!({
+                            "type": "task_log",
+                            "task": "sync_gamedata",
+                            "line": err,
+                            "level": "error",
+                        })));
+                        task_guard.release_now();
+                        emit(LauncherEffect::RefreshState);
+                        emit(LauncherEffect::Push(json!({
+                            "type": "sync_gamedata_result",
+                            "reqId": req_id,
+                            "req_id": req_id,
+                            "ok": false,
+                            "data": Value::Null,
+                            "error": err,
+                            "message": err,
+                        })));
+                        return;
+                    }
+                };
+
+                let mut cmd = Command::new(&py_exe);
+                cmd.current_dir(&ctx.repo_root)
+                    .env("PYTHONIOENCODING", "utf-8")
+                    .env("PYTHONUTF8", "1")
+                    .arg("-u")
+                    .arg(&script)
+                    .args(["--from-github", "--update-version", "--analyze", "--json"]);
+
+                match run_json_subprocess(
+                    &ctx,
+                    cmd,
+                    Some(("sync_gamedata", &emit)),
+                    MAX_JSON_STDOUT_BYTES,
+                ) {
+                    Ok(out) => match parse_json_stdout(&out.stdout) {
+                        Ok(parsed) => {
+                            let ok = parsed
+                                .get("ok")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(out.exit_code == 0)
+                                && out.exit_code == 0;
+                            let err_opt = if ok {
+                                None
+                            } else {
+                                extract_json_error(&parsed)
+                                    .or_else(|| out.stderr_tail.last().cloned())
+                                    .or_else(|| Some(format!("数据表同步失败 (exit {})", out.exit_code)))
+                            };
+                            if ok {
+                                if let Ok(mut cache) = ctx.cached_version_status.lock() {
+                                    *cache = None;
+                                }
+                            }
+                            task_guard.release_now();
+                            emit(LauncherEffect::RefreshState);
+                            emit(LauncherEffect::Push(json!({
+                                "type": "sync_gamedata_result",
+                                "reqId": req_id,
+                                "req_id": req_id,
+                                "ok": ok,
+                                "exit_code": out.exit_code,
+                                "data": parsed,
+                                "error": err_opt,
+                            })));
+                        }
+                        Err(parse_err) => {
+                            let err_msg = out
+                                .stderr_tail
+                                .last()
+                                .cloned()
+                                .unwrap_or_else(|| {
+                                    if out.exit_code != 0 {
+                                        format!("数据表同步失败 (exit {}): {parse_err}", out.exit_code)
+                                    } else {
+                                        parse_err
+                                    }
+                                });
+                            task_guard.release_now();
+                            emit(LauncherEffect::RefreshState);
+                            emit(LauncherEffect::Push(json!({
+                                "type": "sync_gamedata_result",
+                                "reqId": req_id,
+                                "req_id": req_id,
+                                "ok": false,
+                                "exit_code": out.exit_code,
+                                "data": Value::Null,
+                                "error": err_msg,
+                                "message": err_msg,
+                            })));
+                        }
+                    },
+                    Err(err_msg) => {
+                        emit(LauncherEffect::Push(json!({
+                            "type": "task_log",
+                            "task": "sync_gamedata",
+                            "line": err_msg,
+                            "level": "error",
+                        })));
+                        task_guard.release_now();
+                        emit(LauncherEffect::RefreshState);
+                        emit(LauncherEffect::Push(json!({
+                            "type": "sync_gamedata_result",
+                            "reqId": req_id,
+                            "req_id": req_id,
+                            "ok": false,
+                            "data": Value::Null,
+                            "error": err_msg,
+                            "message": err_msg,
+                        })));
+                    }
+                }
+            });
+        }
+        "verify_client_symbols" | "ak_verify_client_symbols" => {
+            if ctx.verify_symbols_running.swap(true, Ordering::SeqCst) {
+                emit(LauncherEffect::Push(json!({
+                    "type": "verify_symbols_result",
+                    "reqId": req_id,
+                    "req_id": req_id,
+                    "ok": false,
+                    "busy": true,
+                    "data": Value::Null,
+                    "error": "正在校验客户端符号，请稍候",
+                    "message": "正在校验客户端符号，请稍候",
+                })));
+                return;
+            }
+            let explicit_exe = msg
+                .get("exe_path")
+                .or_else(|| msg.get("path"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let flag_guard = AtomicFlagGuard {
+                flag: Arc::clone(&ctx.verify_symbols_running),
+            };
+            let emit = Arc::new(emit);
+            thread::spawn(move || {
+                let _flag_guard = flag_guard;
+                let missing_exe_err = "请先在控制台选择本机 Arknights.exe 路径".to_string();
+                let validated_exe: PathBuf = if let Some(raw) = explicit_exe {
+                    match validate_arknights_exe_path(&raw) {
+                        Ok(p) => p,
+                        Err(err) => {
+                            emit(LauncherEffect::Push(json!({
+                                "type": "verify_symbols_result",
+                                "reqId": req_id,
+                                "req_id": req_id,
+                                "ok": false,
+                                "data": Value::Null,
+                                "error": err,
+                                "message": err,
+                            })));
+                            return;
+                        }
+                    }
+                } else {
+                    let settings = load_settings_map(&ctx);
+                    let (exe_path, exe_exists) = discover_exe_path(&ctx.repo_root, &settings);
+                    if !exe_exists || exe_path.trim().is_empty() {
+                        emit(LauncherEffect::Push(json!({
+                            "type": "verify_symbols_result",
+                            "reqId": req_id,
+                            "req_id": req_id,
+                            "ok": false,
+                            "data": Value::Null,
+                            "error": missing_exe_err,
+                            "message": missing_exe_err,
+                        })));
+                        return;
+                    }
+                    match validate_arknights_exe_path(&exe_path) {
+                        Ok(p) => p,
+                        Err(_) => {
+                            emit(LauncherEffect::Push(json!({
+                                "type": "verify_symbols_result",
+                                "reqId": req_id,
+                                "req_id": req_id,
+                                "ok": false,
+                                "data": Value::Null,
+                                "error": missing_exe_err,
+                                "message": missing_exe_err,
+                            })));
+                            return;
+                        }
+                    }
+                };
+
+                let script = ctx
+                    .repo_root
+                    .join("scripts")
+                    .join("verify-client-symbols.py");
+                if !script.is_file() {
+                    let err = "未找到 scripts/verify-client-symbols.py 脚本".to_string();
+                    emit(LauncherEffect::Push(json!({
+                        "type": "verify_symbols_result",
+                        "reqId": req_id,
+                        "req_id": req_id,
+                        "ok": false,
+                        "data": Value::Null,
+                        "error": err,
+                        "message": err,
+                    })));
+                    return;
+                }
+
+                let py_exe = match resolve_python_exe(&ctx.repo_root, false) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        emit(LauncherEffect::Push(json!({
+                            "type": "verify_symbols_result",
+                            "reqId": req_id,
+                            "req_id": req_id,
+                            "ok": false,
+                            "data": Value::Null,
+                            "error": err,
+                            "message": err,
+                        })));
+                        return;
+                    }
+                };
+
+                let mut cmd = Command::new(&py_exe);
+                cmd.current_dir(&ctx.repo_root)
+                    .env("PYTHONIOENCODING", "utf-8")
+                    .env("PYTHONUTF8", "1")
+                    .arg("-u")
+                    .arg(&script)
+                    .arg("--exe")
+                    .arg(&validated_exe)
+                    .arg("--json");
+
+                match run_json_subprocess(
+                    &ctx,
+                    cmd,
+                    Some(("verify_client_symbols", &emit)),
+                    MAX_JSON_STDOUT_BYTES,
+                ) {
+                    Ok(out) => {
+                        if out.exit_code == 0 || out.exit_code == 1 {
+                            match parse_json_stdout(&out.stdout) {
+                                Ok(parsed) => {
+                                    let ok = parsed
+                                        .get("ok")
+                                        .and_then(|v| v.as_bool())
+                                        .unwrap_or(out.exit_code == 0);
+                                    emit(LauncherEffect::Push(json!({
+                                        "type": "verify_symbols_result",
+                                        "reqId": req_id,
+                                        "req_id": req_id,
+                                        "ok": ok,
+                                        "exit_code": out.exit_code,
+                                        "data": parsed,
+                                        "error": Value::Null,
+                                    })));
+                                }
+                                Err(parse_err) => {
+                                    let err_msg = out
+                                        .stderr_tail
+                                        .last()
+                                        .cloned()
+                                        .unwrap_or(parse_err);
+                                    emit(LauncherEffect::Push(json!({
+                                        "type": "verify_symbols_result",
+                                        "reqId": req_id,
+                                        "req_id": req_id,
+                                        "ok": false,
+                                        "exit_code": out.exit_code,
+                                        "data": Value::Null,
+                                        "error": err_msg,
+                                        "message": err_msg,
+                                    })));
+                                }
+                            }
+                        } else {
+                            let err_msg = out.stderr_tail.last().cloned().unwrap_or_else(|| {
+                                format!("符号哨兵执行失败 (exit {})", out.exit_code)
+                            });
+                            emit(LauncherEffect::Push(json!({
+                                "type": "verify_symbols_result",
+                                "reqId": req_id,
+                                "req_id": req_id,
+                                "ok": false,
+                                "exit_code": out.exit_code,
+                                "data": Value::Null,
+                                "error": err_msg,
+                                "message": err_msg,
+                            })));
+                        }
+                    }
+                    Err(err_msg) => {
+                        emit(LauncherEffect::Push(json!({
+                            "type": "verify_symbols_result",
+                            "reqId": req_id,
+                            "req_id": req_id,
+                            "ok": false,
+                            "data": Value::Null,
+                            "error": err_msg,
+                            "message": err_msg,
+                        })));
+                    }
+                }
+            });
+        }
         _ => {}
     }
 }
@@ -4465,9 +5304,9 @@ mod tests {
         legacy.insert("popout_enabled".into(), json!(false));
 
         let upgraded = merge_settings_with_defaults(Some(legacy));
-        // Preserves legacy fields
+        // Preserves legacy fields while normalizing legacy "Both" mode to "Native"
         assert_eq!(upgraded["exe_path"], json!(r"D:\Games\Arknights.exe"));
-        assert_eq!(upgraded["mode"], json!("Both"));
+        assert_eq!(upgraded["mode"], json!("Native"));
         assert_eq!(upgraded["theme"], json!("sakura_breeze"));
         assert_eq!(upgraded["popout_enabled"], json!(false));
         // Fills all new official Spine & voice defaults
@@ -4848,18 +5687,32 @@ mod tests {
     }
 
     #[test]
-    fn frida_launch_announcement_does_not_trigger_ready_before_client_start() {
-        let (_, _, live_announce) =
-            detect_launch_progress("==> 正在启动 OpenBachelorC PC 客户端启动器 (Mode=Both)...")
+    fn native_and_standalone_launch_progress_excludes_legacy_frida_markers() {
+        let (pct_native, _, live_native_pre) =
+            detect_launch_progress("==> 正在以纯原生模式直接启动 Arknights.exe (Mode=Native)...")
                 .unwrap();
-        assert!(!live_announce);
+        assert_eq!(pct_native, 94);
+        assert!(!live_native_pre);
+
+        let (pct_sa, _, live_sa_pre) = detect_launch_progress(
+            "==> 正在以官服独立模式启动 Arknights.exe (Mode=Standalone, 无私服重定向)...",
+        )
+        .unwrap();
+        assert_eq!(pct_sa, 94);
+        assert!(!live_sa_pre);
 
         let (_, _, live_native) =
             detect_launch_progress("[AK_LAUNCH_READY] mode=Native pid=4242").unwrap();
         assert!(live_native);
 
-        let (_, _, live_frida) = detect_launch_progress("info: game started").unwrap();
-        assert!(live_frida);
+        let (_, _, live_standalone) =
+            detect_launch_progress("[AK_LAUNCH_READY] mode=Standalone pid=5151").unwrap();
+        assert!(live_standalone);
+
+        // Legacy Frida / OpenBachelorC markers must no longer match launch progress
+        assert!(detect_launch_progress("==> 正在启动 OpenBachelorC PC 客户端启动器 (Mode=Both)...").is_none());
+        assert!(detect_launch_progress("info: game started").is_none());
+        assert!(detect_launch_progress("info: non-interactive mode, keeping Frida attached").is_none());
 
         assert_eq!(
             parse_runtime_ports_line("[AK_RUNTIME_PORTS] server=18443 admin=18444"),
@@ -4869,6 +5722,100 @@ mod tests {
             parse_runtime_ports_line("[AK_RUNTIME_PORTS] server=8443 admin=0"),
             Some((8443, 0))
         );
+    }
+
+    #[test]
+    fn migrates_legacy_both_and_frida_settings_to_native() {
+        assert_eq!(resolve_launch_mode(Some("Native")), "Native");
+        assert_eq!(resolve_launch_mode(Some("Standalone")), "Standalone");
+        assert_eq!(resolve_launch_mode(Some("standalone")), "Standalone");
+        assert_eq!(resolve_launch_mode(Some("Both")), "Native");
+        assert_eq!(resolve_launch_mode(Some("Frida")), "Native");
+        assert_eq!(resolve_launch_mode(Some("unknown")), "Native");
+        assert_eq!(resolve_launch_mode(None), "Native");
+
+        // Legacy `mode: "Frida"` + `frida_compat: true`
+        let mut legacy_frida = Map::new();
+        legacy_frida.insert("mode".into(), json!("Frida"));
+        legacy_frida.insert("frida_compat".into(), json!(true));
+        let migrated_frida = merge_settings_with_defaults(Some(legacy_frida));
+        assert_eq!(migrated_frida["mode"], json!("Native"));
+        assert!(!migrated_frida.contains_key("frida_compat"));
+
+        // Legacy `launch_mode: "Both"` + `frida_compat: true` (without `mode`)
+        let mut legacy_both = Map::new();
+        legacy_both.insert("launch_mode".into(), json!("Both"));
+        legacy_both.insert("frida_compat".into(), json!(true));
+        let migrated_both = merge_settings_with_defaults(Some(legacy_both));
+        assert_eq!(migrated_both["mode"], json!("Native"));
+        assert_eq!(migrated_both["launch_mode"], json!("Native"));
+        assert!(!migrated_both.contains_key("frida_compat"));
+
+        // Legacy `launch_mode: "Standalone"` without `mode` preserves Standalone
+        let mut legacy_sa = Map::new();
+        legacy_sa.insert("launch_mode".into(), json!("Standalone"));
+        legacy_sa.insert("frida_compat".into(), json!(true));
+        let migrated_sa = merge_settings_with_defaults(Some(legacy_sa));
+        assert_eq!(migrated_sa["mode"], json!("Standalone"));
+        assert_eq!(migrated_sa["launch_mode"], json!("Standalone"));
+        assert!(!migrated_sa.contains_key("frida_compat"));
+
+        // Patching with legacy Both / frida_compat normalizes cleanly
+        let mut bad_patch = Map::new();
+        bad_patch.insert("mode".into(), json!("Both"));
+        bad_patch.insert("frida_compat".into(), json!(true));
+        let patched = apply_settings_patch(migrated_sa, &bad_patch);
+        assert_eq!(patched["mode"], json!("Native"));
+        assert_eq!(patched["launch_mode"], json!("Native"));
+        assert!(!patched.contains_key("frida_compat"));
+    }
+
+    #[test]
+    fn parses_json_stdout_safely_across_whitespace_noise_and_errors() {
+        // Plain compact JSON
+        let ok1 = parse_json_stdout(r#"{"ok":true,"stale":false}"#).unwrap();
+        assert_eq!(ok1["ok"], json!(true));
+        assert_eq!(ok1["stale"], json!(false));
+
+        // Leading/trailing whitespace, UTF-8 BOM, and multi-line pretty JSON
+        let ok2 = parse_json_stdout("\u{feff}  \r\n{\n  \"ok\": false,\n  \"summary\": {\n    \"passed\": 10,\n    \"required_missed\": 1\n  }\n}\r\n  \t").unwrap();
+        assert_eq!(ok2["ok"], json!(false));
+        assert_eq!(ok2["summary"]["required_missed"], json!(1));
+
+        // Leading progress noise before pretty-printed JSON
+        let ok3 = parse_json_stdout("warn: fallback mirror\n{\n  \"ok\": true,\n  \"version\": \"2.8.01\"\n}\n").unwrap();
+        assert_eq!(ok3["ok"], json!(true));
+        assert_eq!(ok3["version"], json!("2.8.01"));
+
+        // Malformed / empty / non-object outputs must fail cleanly
+        assert!(parse_json_stdout("").is_err());
+        assert!(parse_json_stdout("   \r\n\t  ").is_err());
+        assert!(parse_json_stdout("not json at all").is_err());
+        assert!(parse_json_stdout(r#"{"ok": true"#).is_err());
+        assert!(parse_json_stdout(r#"[1, 2, 3]"#).is_err());
+        assert!(parse_json_stdout("true").is_err());
+    }
+
+    #[test]
+    fn companion_allowlist_rejects_version_sync_and_symbol_commands() {
+        for forbidden in [
+            "check_version_status",
+            "ak_check_version_status",
+            "sync_gamedata",
+            "ak_sync_gamedata",
+            "verify_client_symbols",
+            "ak_verify_client_symbols",
+            "launch_game",
+            "run_action",
+            "save_settings",
+        ] {
+            assert!(
+                !is_companion_allowlisted_action(forbidden),
+                "{forbidden} must NOT be allowed on CompanionIpc"
+            );
+        }
+        assert!(is_companion_allowlisted_action("toggle_hud"));
+        assert!(is_companion_allowlisted_action("open_launcher"));
     }
 
     #[test]

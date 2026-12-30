@@ -612,3 +612,50 @@ def test_method_stride_36_disambiguated_when_288_bytes_divisible_by_32():
     assert meta.method_stride == 36
     assert meta.find_method("Torappu.Test.Alpha", "M2", 2)[0] is True
     assert meta.find_method("Torappu.Test.Beta", "N2", 3)[0] is True
+
+
+def test_summary_hooks_counts_and_legacy_frida_detection(tmp_path: Path, monkeypatch):
+    # discover_game_dir must ignore removed client/ak_exe_filepath.txt
+    legacy_dir = tmp_path / "client"
+    legacy_dir.mkdir()
+    fake_game = tmp_path / "game"
+    fake_game.mkdir()
+    (fake_game / "Arknights.exe").write_bytes(b"")
+    (legacy_dir / "ak_exe_filepath.txt").write_text(str(fake_game / "Arknights.exe"), encoding="utf-8")
+    assert sentinel.discover_game_dir(tmp_path) is None
+
+    # inspect_patch_dll separates ak_bootstrap.dll from legacy florida-17.9.1.dll
+    fake_dll = fake_game / "hgdownloadsdk.dll"
+    fake_dll.write_bytes(b"MZ")
+
+    class _FakeImp:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+    class _FakePe:
+        imports = [_FakeImp("KERNEL32.dll"), _FakeImp("ak_bootstrap.dll"), _FakeImp("florida-17.9.1.dll")]
+
+    class _FakePEModule:
+        @staticmethod
+        def parse(_path):
+            return _FakePe()
+
+    class _FakeLief:
+        PE = _FakePEModule
+
+    monkeypatch.setattr(sentinel, "lief", _FakeLief)
+    dll_info = sentinel.inspect_patch_dll(fake_dll)
+    assert dll_info["highlighted_imports"] == ["ak_bootstrap.dll"]
+    assert dll_info["legacy_imports"] == ["florida-17.9.1.dll"]
+
+    # hooks_passed / hooks_total reflect all items with "hook" in role (hook & helper+hook)
+    report = sentinel.verify_game_dir(fake_game)
+    expected_hooks_total = sum(
+        1
+        for specs in sentinel.IL2CPP_SPECS.values()
+        for sp in specs
+        if "hook" in sp["role"]
+    )
+    assert report["summary"]["hooks_total"] == expected_hooks_total
+    assert report["summary"]["hooks_passed"] == 0
+    assert report["summary"]["total"] == report["summary"]["passed"] + report["summary"]["missed"]

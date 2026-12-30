@@ -39,9 +39,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use launcher::{
     discover_bridge_status, dispatch_launcher_ipc, find_arknights_pids,
-    is_allowed_companion_external_url, is_trusted_companion_uri, is_trusted_launcher_uri,
-    local_app_data_dir, normalize_loopback_origin, resolve_active_ports, shell_open_target,
-    CompanionSnapshot, LauncherContext, LauncherEffect,
+    is_allowed_companion_external_url, is_companion_allowlisted_action, is_trusted_companion_uri,
+    is_trusted_launcher_uri, local_app_data_dir, normalize_loopback_origin, resolve_active_ports,
+    shell_open_target, CompanionSnapshot, LauncherContext, LauncherEffect,
 };
 use protocol::ProtocolWorkerPool;
 
@@ -666,27 +666,6 @@ fn is_supported_drop_media(path: &Path) -> bool {
     matches!(
         ext.as_str(),
         "png" | "jpg" | "jpeg" | "webp" | "gif" | "mp4" | "webm"
-    )
-}
-
-fn is_companion_allowlisted_action(kind: &str) -> bool {
-    matches!(
-        kind,
-        "toggle_rail"
-            | "toggle_hud"
-            | "toggle_hud_lock"
-            | "set_hud_lock"
-            | "drag_hud"
-            | "start_drag"
-            | "set_rail_side"
-            | "snap_rail"
-            | "show_console"
-            | "open_console"
-            | "show_launcher"
-            | "open_launcher"
-            | "set_theme"
-            | "set_hud_opacity"
-            | "open_external_url"
     )
 }
 
@@ -1321,7 +1300,10 @@ fn main() {
                 }
                 if let Ok(v) = serde_json::from_str::<Value>(&body) {
                     let kind = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
-                    let req_id = v.get("reqId").and_then(|x| x.as_str());
+                    let req_id = v
+                        .get("reqId")
+                        .or_else(|| v.get("req_id"))
+                        .and_then(|x| x.as_str());
                     match kind {
                         // --- Window management for frameless launcher ---
                         "window_drag" => {
@@ -1390,6 +1372,12 @@ fn main() {
                         | "activate_slot"
                         | "launch_game"
                         | "run_action"
+                        | "check_version_status"
+                        | "ak_check_version_status"
+                        | "sync_gamedata"
+                        | "ak_sync_gamedata"
+                        | "verify_client_symbols"
+                        | "ak_verify_client_symbols"
                         | "ak_assets_catalog"
                         | "ak_extract_dynchar"
                         | "ak_extract_charart"
@@ -1565,6 +1553,12 @@ mod icon_tests {
             "delete_custom_media",
             "ak_clear_cache",
             "activate_slot",
+            "check_version_status",
+            "ak_check_version_status",
+            "sync_gamedata",
+            "ak_sync_gamedata",
+            "verify_client_symbols",
+            "ak_verify_client_symbols",
             "window_close",
         ] {
             assert!(!is_companion_allowlisted_action(forbidden), "{forbidden} must NOT be allowlisted");

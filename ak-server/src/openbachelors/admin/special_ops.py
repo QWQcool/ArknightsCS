@@ -48,8 +48,6 @@ def _load_illust_fallback_overrides() -> set[str]:
     candidates = [
         repo_root / "assets" / "custom_illusts" / "illust_fallback.json",
         Path("../assets/custom_illusts/illust_fallback.json"),
-        repo_root / "patches" / "illust_fallback.json",
-        Path("../patches/illust_fallback.json"),
     ]
     for path in candidates:
         if path.is_file():

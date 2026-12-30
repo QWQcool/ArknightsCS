@@ -42,7 +42,8 @@ Remove-NetFirewallRule -DisplayName "ArknightsCS Game (8443)"
 2. **连通性自检**：在设备浏览器打开 `http://192.168.1.100:8443/openapi.json`，应能看到 FastAPI 接口定义 JSON。
 3. **客户端重定向**：
    - **OpenBachelorG / 定制 APK**：将目标服务端地址指向 `http://192.168.1.100:8443`（`redirect_asset` 保持 `false`，让静态资源仍走官方 CDN）。
-   - **代理 / Frida 方案**：在本地代理脚本或 `OpenBachelorC` 客户端配置中，将 `server_host` 设为 `192.168.1.100`、`server_port` 设为 `8443`，并将 Android 系统代理指向运行代理的 PC。
+   - **局域网内其他 Windows PC 客户端**：运行 `.\scripts\setup-pc.ps1 -Mode Native -ServerUrl "http://192.168.1.100:8443"` 即可通过纯原生网络重定向直连宿主机私服（零 Frida、无需代理工具）。
+   - **Android 第三方代理方案**：如使用第三方局域网代理脚本将 Android 流量转发至宿主机，请将目标游戏服设为 `192.168.1.100:8443` 并放行官方静态资源 CDN。
 4. **存档与多用户**：`ak-server/conf/config.json` 中默认开启 `multi_user: true`，PC 端与移动端可使用各自 UID/账号互不干扰，也可在 Web GM 中管理。
 
 ## 4. `:8444` Admin / Web GM 安全说明

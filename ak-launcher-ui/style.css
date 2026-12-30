@@ -1658,16 +1658,6 @@ button {
   box-shadow: 0 3px 10px rgba(2, 132, 199, 0.26);
 }
 
-.mini-both-badge {
-  font-family: var(--font-mono);
-  font-size: 9px;
-  font-weight: 800;
-  padding: 0 4px;
-  border-radius: 999px;
-  background: rgba(251, 191, 36, 0.28);
-  color: #fef3c7;
-}
-
 /* ============================================================================
  * Live Colored Log Drawer
  * ============================================================================ */
@@ -1997,31 +1987,6 @@ button {
   text-overflow: ellipsis;
 }
 
-.mini-check-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  font-size: 11px;
-  font-weight: 700;
-  color: var(--ink-secondary);
-  padding: 2px 8px;
-  border-radius: 999px;
-  background: var(--surface-glass-soft);
-  border: 1px solid var(--rim-divider);
-  cursor: pointer;
-  flex-shrink: 0;
-}
-
-.mini-check-pill input {
-  margin: 0;
-  accent-color: var(--accent-1);
-}
-
-.mini-check-pill.is-disabled {
-  opacity: 0.4;
-  pointer-events: none;
-}
-
 /* --- Card 2: Environment 2×2 Pills --- */
 .env-grid {
   display: grid;
@@ -2071,6 +2036,17 @@ button {
   background: var(--idle);
 }
 
+.env-dot.is-err {
+  background: var(--err);
+  box-shadow: 0 0 8px rgba(225, 29, 72, 0.56);
+}
+
+.env-dot.is-busy {
+  background: var(--accent-1);
+  box-shadow: 0 0 8px rgba(56, 189, 248, 0.62);
+  animation: dot-pulse 1.2s ease-in-out infinite;
+}
+
 .env-key {
   font-size: 11.5px;
   font-weight: 700;
@@ -2086,6 +2062,428 @@ button {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+/* --- Card 2.5: Version Tracking & Symbol Sentinel --- */
+.sentinel-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.sentinel-head-row {
+  margin-bottom: 0;
+  gap: 8px;
+}
+
+.sentinel-status-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 19px;
+  padding: 0 8px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.02em;
+  flex-shrink: 0;
+  border: 1px solid transparent;
+  transition: background 0.16s ease, color 0.16s ease, border-color 0.16s ease;
+}
+
+.sentinel-status-pill.is-idle,
+.sentinel-mini-badge.is-idle {
+  background: rgba(148, 163, 184, 0.16);
+  color: var(--ink-muted);
+  border-color: rgba(148, 163, 184, 0.22);
+}
+
+.sentinel-status-pill.is-ok,
+.sentinel-mini-badge.is-ok {
+  background: rgba(16, 185, 129, 0.16);
+  color: #047857;
+  border-color: rgba(16, 185, 129, 0.30);
+}
+
+.launcher-viewport[data-glass="dark"] .sentinel-status-pill.is-ok,
+.launcher-viewport[data-glass="dark"] .sentinel-mini-badge.is-ok {
+  color: #6ee7b7;
+}
+
+.sentinel-status-pill.is-warn,
+.sentinel-mini-badge.is-warn {
+  background: var(--amber-soft);
+  color: var(--tag-amber-ink);
+  border-color: rgba(245, 158, 11, 0.34);
+}
+
+.sentinel-status-pill.is-err,
+.sentinel-mini-badge.is-err {
+  background: var(--coral-soft);
+  color: #be123c;
+  border-color: rgba(225, 29, 72, 0.34);
+}
+
+.launcher-viewport[data-glass="dark"] .sentinel-status-pill.is-err,
+.launcher-viewport[data-glass="dark"] .sentinel-mini-badge.is-err {
+  color: #fda4af;
+}
+
+.sentinel-status-pill.is-busy,
+.sentinel-mini-badge.is-busy {
+  background: var(--accent-soft-strong);
+  color: var(--tag-ink);
+  border-color: var(--rim-subtle);
+}
+
+.sentinel-telemetry {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.sentinel-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  padding: 5px 8px;
+  border-radius: 9px;
+  border: 1px solid var(--rim-divider);
+  background: var(--surface-glass);
+  min-width: 0;
+}
+
+.sentinel-row .env-dot {
+  margin-top: 4px;
+}
+
+.sentinel-row-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.sentinel-row-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+
+.sentinel-row-label {
+  font-size: 10.5px;
+  font-weight: 700;
+  color: var(--ink-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sentinel-mini-badge {
+  font-size: 9.5px;
+  font-weight: 800;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  flex-shrink: 0;
+  line-height: 1.35;
+}
+
+.sentinel-row-main {
+  font-size: 11px;
+  font-weight: 800;
+  color: var(--ink-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-family: var(--font-mono);
+}
+
+.sentinel-row-sub {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--ink-secondary);
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.sentinel-alert-box {
+  padding: 5px 8px;
+  border-radius: 9px;
+  border: 1px solid rgba(245, 158, 11, 0.36);
+  background: var(--amber-soft);
+  color: var(--tag-amber-ink);
+  font-size: 10.5px;
+  font-weight: 700;
+  line-height: 1.38;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.sentinel-alert-box.is-err {
+  border-color: rgba(225, 29, 72, 0.38);
+  background: var(--coral-soft);
+  color: #be123c;
+}
+
+.launcher-viewport[data-glass="dark"] .sentinel-alert-box.is-err {
+  color: #fda4af;
+}
+
+.sentinel-details-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.sentinel-details-toggle {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--rim-divider);
+  background: var(--surface-glass);
+  color: var(--ink-secondary);
+  font-size: 10.5px;
+  font-weight: 700;
+  text-align: left;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.sentinel-details-toggle:hover {
+  background: var(--surface-hover);
+  border-color: var(--accent-2);
+  color: var(--ink-primary);
+}
+
+.sentinel-details-chevron {
+  display: inline-block;
+  font-size: 10px;
+  transition: transform 0.16s ease;
+  flex-shrink: 0;
+}
+
+.sentinel-details-toggle[aria-expanded="true"] .sentinel-details-chevron {
+  transform: rotate(90deg);
+}
+
+.sentinel-details-body {
+  max-height: 126px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 6px 7px;
+  border-radius: 9px;
+  border: 1px solid var(--rim-divider);
+  background: var(--surface-glass);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  user-select: text;
+}
+
+.sentinel-details-body::-webkit-scrollbar {
+  width: 4px;
+}
+
+.sentinel-details-body::-webkit-scrollbar-thumb {
+  border-radius: 999px;
+  background: var(--accent-soft-strong);
+}
+
+.sentinel-groups-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  min-width: 0;
+}
+
+.sentinel-group-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 6px;
+  border-radius: 6px;
+  border: 1px solid var(--rim-divider);
+  background: var(--surface-glass-soft);
+  font-size: 10px;
+  font-weight: 700;
+  font-family: var(--font-mono);
+  color: var(--ink-secondary);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sentinel-group-chip.is-ok {
+  border-color: rgba(16, 185, 129, 0.28);
+  color: #047857;
+}
+
+.launcher-viewport[data-glass="dark"] .sentinel-group-chip.is-ok {
+  color: #6ee7b7;
+}
+
+.sentinel-group-chip.is-warn {
+  border-color: rgba(245, 158, 11, 0.34);
+  background: var(--amber-soft);
+  color: var(--tag-amber-ink);
+}
+
+.sentinel-group-chip.is-err {
+  border-color: rgba(225, 29, 72, 0.38);
+  background: var(--coral-soft);
+  color: #be123c;
+}
+
+.launcher-viewport[data-glass="dark"] .sentinel-group-chip.is-err {
+  color: #fda4af;
+}
+
+.sentinel-miss-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.sentinel-miss-item {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: 4px 6px;
+  border-radius: 7px;
+  border: 1px solid var(--rim-divider);
+  background: var(--surface-glass-soft);
+  min-width: 0;
+}
+
+.sentinel-miss-head {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.sentinel-miss-tag {
+  font-size: 9px;
+  font-weight: 800;
+  padding: 0 4px;
+  border-radius: 4px;
+  flex-shrink: 0;
+  line-height: 1.5;
+}
+
+.sentinel-miss-tag.is-err {
+  background: var(--coral-soft);
+  color: #be123c;
+}
+
+.launcher-viewport[data-glass="dark"] .sentinel-miss-tag.is-err {
+  color: #fda4af;
+}
+
+.sentinel-miss-tag.is-warn {
+  background: var(--amber-soft);
+  color: var(--tag-amber-ink);
+}
+
+.sentinel-miss-target {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  color: var(--ink-primary);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  min-width: 0;
+}
+
+.sentinel-miss-detail {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  color: var(--ink-muted);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.sentinel-actions {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 5px;
+  min-width: 0;
+}
+
+.sentinel-btn {
+  min-width: 0;
+  height: 29px;
+  padding: 0 6px;
+  border-radius: 9px;
+  border: 1px solid var(--rim-divider);
+  background: var(--surface-glass);
+  color: var(--ink-primary);
+  font-size: 11px;
+  font-weight: 800;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  overflow: hidden;
+  white-space: nowrap;
+  transition: transform 0.14s ease, border-color 0.14s ease, background 0.14s ease, color 0.14s ease;
+}
+
+.sentinel-btn:hover:not(:disabled) {
+  background: var(--surface-hover);
+  border-color: var(--accent-2);
+  transform: translateY(-1px);
+}
+
+.sentinel-btn.is-accent {
+  background: var(--accent-soft-strong);
+  border-color: var(--rim-subtle);
+  color: var(--tag-ink);
+}
+
+.sentinel-btn.is-accent:hover:not(:disabled) {
+  background: var(--accent-1);
+  border-color: var(--accent-1);
+  color: #ffffff;
+}
+
+.sentinel-btn:disabled {
+  opacity: 0.62;
+  cursor: wait;
+}
+
+.sentinel-btn-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sentinel-btn-spinner {
+  display: none;
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  border: 1.8px solid currentColor;
+  border-top-color: transparent;
+  animation: slow-spin 0.75s linear infinite;
+  flex-shrink: 0;
+}
+
+.sentinel-btn.is-loading .sentinel-btn-spinner {
+  display: inline-block;
 }
 
 /* --- Card 3: Save Slot Switcher --- */

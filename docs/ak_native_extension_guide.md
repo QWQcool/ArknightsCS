@@ -20,8 +20,12 @@
 
 - `server_url`：本地游戏服地址（默认 `http://127.0.0.1:8443`）
 - `admin_url`：隔离管理/Web GM 端口（默认 `http://127.0.0.1:8444`）
+- `standalone_mode`：`1` 启用官服/B服独立模式（关闭网络重定向与 `:8444` 轮询），`0` 为私服模式
+- `enable_admin_sync`：`1` 启用 `:8444` 后台同步，`0` 关闭（`Standalone` 模式下自动为 `0`）
+- `enable_net_redirect`：`1` 启用纯原生 `Qt5Network`/`libcurl`/`UnityWebRequest` 网络重定向至 `server_url`（`Native` 模式下自动为 `1`）
 - `enable_imgui`：`1` 启用游戏内 DX11 ImGui 覆盖层（按 `Insert` 开关）；**若 AntiCheatExpert 或显卡驱动与 DX11 Present Hook 冲突，改为 `0` 即可完全关闭 DX11 Hook**，此时原生立绘兜底与 `:8444` 网页端 Web GM 仍可正常使用
 - `enable_illust_fallback`：`1` 启用原生立绘缺失回退（默认回退阿米娅 `char_002_amiya`）与本地 `.png` 替换
+- `enable_battle_trainer`：`1` 启用局内 IL2CPP 战斗修改器与实时 DPS 统计，`0` 禁用（传 `-NoBattleTrainer`）
 - `mod_dll_path`：指向 `D:\ArknightsCS\ak-native\build\ak_mod.dll`（加载时自动拷贝到 `%TEMP%\ak_mod_<pid>_<gen>.dll`，因此在游戏运行时直接重编 `ak-native/build/ak_mod.dll` 不会触发文件锁冲突）
 - `custom_illust_dir`：指向 `D:\ArknightsCS\assets\custom_illusts`
 - `toggle_key`：虚拟键码，默认 `45`（`VK_INSERT`）
@@ -36,12 +40,13 @@
 .\scripts\build-native.ps1 -Target Mod
 ```
 
-## 4. 与本地代理模式共存说明
+## 4. 运行模式说明（纯原生零 Frida 架构）
 
-`scripts/setup-pc.ps1` 支持三种安装模式：
-- `-Mode Both`（默认）：同时注入本地代理 `florida-17.9.1.dll` 与 `ak_bootstrap.dll`。`patches/client_launcher.py` 会自动检测 `ak_bootstrap.dll` + `enable_illust_fallback=1` 并跳过 Frida 侧 `illust_fallback.js`，避免重复 Hook 同一 IL2CPP 函数。
-- `-Mode Frida`：仅注入代理与 Frida 脚本，不加载 `ak_bootstrap.dll`。
-- `-Mode Native`：仅注入 `ak_bootstrap.dll`（零 Frida，适合配合自定义网络环境或纯本地工具箱研究）。
+`scripts/setup-pc.ps1` 与 `scripts/launch-pc.ps1` 全面采用纯原生双 DLL 架构（无 Frida、无 `client/` 子模块），支持两种运行模式：
+- `-Mode Native`（默认）：仅向 `hgdownloadsdk.dll` 注入 `ak_bootstrap.dll`，自动开启 `enable_net_redirect=1` 与 `enable_admin_sync=1`，通过纯原生 `Qt5Network` / `libcurl` / `UnityWebRequest` Hook 连接本地私服 `:8443` 与隔离 Web GM `:8444`。
+- `-Mode Standalone`：官服 / B 服独立模式，同样仅注入 `ak_bootstrap.dll`，但设置 `standalone_mode=1`、`enable_net_redirect=0`、`enable_admin_sync=0`，直连官方服务器，仅保留离线局内战斗修改器、实时 DPS、立绘替换与 IL2CPP 工具箱。
+
+> **升级提示**：旧版 `-Mode Both` / `-Mode Frida` 已移除；从旧版本升级时直接重新运行 `.\scripts\setup-pc.ps1`，脚本会自动从干净 `.bak` 重建仅导入 `ak_bootstrap.dll` 的 `hgdownloadsdk.dll`，并按旧 `.ak_patch_manifest.json` 的 SHA-256 记录安全移除残留的 `florida-17.9.1.dll`。
 
 ## 5. 自定义研究扩展点
 

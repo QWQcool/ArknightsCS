@@ -1062,7 +1062,13 @@ def parse_pe_exports(dll_path: Path) -> set[str]:
 
 
 def inspect_patch_dll(path: Path) -> dict[str, Any]:
-    info: dict[str, Any] = {"path": str(path), "exists": path.is_file(), "imports": [], "highlighted_imports": []}
+    info: dict[str, Any] = {
+        "path": str(path),
+        "exists": path.is_file(),
+        "imports": [],
+        "highlighted_imports": [],
+        "legacy_imports": [],
+    }
     if not path.is_file() or lief is None:
         return info
     pe = lief.PE.parse(path)
@@ -1072,24 +1078,28 @@ def inspect_patch_dll(path: Path) -> dict[str, Any]:
     imports = [imp.name for imp in pe.imports if imp.name]
     info["imports"] = imports
     info["highlighted_imports"] = [
-        name for name in imports if name.lower() in ("florida-17.9.1.dll", "ak_bootstrap.dll")
+        name for name in imports if name.lower() == "ak_bootstrap.dll"
+    ]
+    info["legacy_imports"] = [
+        name
+        for name in imports
+        if name.lower().startswith("florida-") or name.lower().startswith("frida-")
     ]
     return info
 
 
 def discover_game_dir(repo_root: Path) -> Optional[Path]:
-    for rel in ("ak_exe_filepath.txt", "client/ak_exe_filepath.txt"):
-        candidate_file = repo_root / rel
-        if not candidate_file.is_file():
-            continue
-        raw = candidate_file.read_text(encoding="utf-8", errors="ignore").strip().strip('"')
-        if not raw:
-            continue
-        p = Path(raw)
-        if p.is_file():
-            return p.parent
-        if p.is_dir():
-            return p
+    candidate_file = repo_root / "ak_exe_filepath.txt"
+    if not candidate_file.is_file():
+        return None
+    raw = candidate_file.read_text(encoding="utf-8", errors="ignore").strip().strip('"')
+    if not raw:
+        return None
+    p = Path(raw)
+    if p.is_file():
+        return p.parent
+    if p.is_dir():
+        return p
     return None
 
 
@@ -1193,6 +1203,9 @@ def verify_game_dir(game_dir: Path) -> dict[str, Any]:
     total_passed = sum(g["passed"] for g in groups.values())
     total_missed = sum(g["missed"] for g in groups.values())
     required_missed = sum(g["required_missed"] for g in groups.values())
+    hook_items = [r for r in results if "hook" in r.role]
+    hooks_passed = sum(1 for r in hook_items if r.ok)
+    hooks_total = len(hook_items)
 
     return {
         "game_dir": str(game_dir),
@@ -1202,6 +1215,8 @@ def verify_game_dir(game_dir: Path) -> dict[str, Any]:
             "missed": total_missed,
             "required_missed": required_missed,
             "total": total_passed + total_missed,
+            "hooks_passed": hooks_passed,
+            "hooks_total": hooks_total,
         },
         "patch_info": patch_info,
         "metadata": meta_info,
@@ -1239,7 +1254,9 @@ def format_text(report: dict[str, Any], quiet: bool = False) -> str:
         info = report["patch_info"][name]
         if info["exists"]:
             hi = info["highlighted_imports"] or ["(stock / none)"]
-            lines.append(f"  [INFO] {name}: present | injected={', '.join(hi)} | total_imports={len(info['imports'])}")
+            legacy = info.get("legacy_imports") or []
+            legacy_note = f" | legacy_frida={', '.join(legacy)}" if legacy else ""
+            lines.append(f"  [INFO] {name}: present | injected={', '.join(hi)}{legacy_note} | total_imports={len(info['imports'])}")
         else:
             lines.append(f"  [INFO] {name}: absent")
 
@@ -1279,7 +1296,10 @@ def format_markdown(report: dict[str, Any]) -> str:
     lines.extend(["", "## Patch Files", "", "| File | Present | Injected Imports | Total Imports |", "| :--- | :--- | :--- | ---: |"])
     for name in ("hgdownloadsdk.dll", "hgdownloadsdk.dll.bak"):
         info = report["patch_info"][name]
-        hi = ", ".join(info["highlighted_imports"]) if info["highlighted_imports"] else "—"
+        hi_list = list(info["highlighted_imports"])
+        for leg in info.get("legacy_imports") or []:
+            hi_list.append(f"{leg} (legacy)")
+        hi = ", ".join(hi_list) if hi_list else "—"
         lines.append(f"| `{name}` | {'yes' if info['exists'] else 'no'} | {hi} | {len(info['imports'])} |")
 
     lines.extend(["", "## Summary by Group", "", "| Group | Pass | Miss | Req Miss | Total |", "| :--- | ---: | ---: | ---: | ---: |"])
@@ -1296,7 +1316,18 @@ def format_markdown(report: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _ensure_utf8_stdio() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        reconf = getattr(stream, "reconfigure", None)
+        if callable(reconf):
+            try:
+                reconf(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
 def main(argv: Optional[list[str]] = None) -> int:
+    _ensure_utf8_stdio()
     parser = argparse.ArgumentParser(description="Verify Arknights PC client native & IL2CPP symbols offline.")
     parser.add_argument("--exe", type=Path, help="Path to Arknights.exe")
     parser.add_argument("--game-dir", type=Path, help="Path to Arknights game directory")

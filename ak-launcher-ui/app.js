@@ -58,10 +58,6 @@
       desc: "本地私服 + Web GM + 肉鸽导演 + 修改器",
       ctaSub: "私服 · Native"
     },
-    Both: {
-      desc: "私服双通道 · Native + Frida 兼容模式",
-      ctaSub: "私服 · Both (Frida)"
-    },
     Standalone: {
       desc: "不改官服联网 · 仅挂 DPS 监视 / 修改器 / 伴侣 HUD",
       ctaSub: "官服 · Standalone"
@@ -73,6 +69,8 @@
     setup_pc: "安装/更新客户端注入",
     restore_pc: "还原原版备份",
     check_symbols: "客户端符号自检",
+    check_version_status: "检测版本状态",
+    verify_client_symbols: "客户端符号体检",
     sync_gamedata: "同步最新数据表",
     build_native: "重编 Native DLL",
     open_web_gm: "打开 Web GM 控制台",
@@ -220,7 +218,20 @@
     loadingHomebgId: "",
     activeSpineBaseKey: "",
     pendingSpineBaseKey: "",
-    activeHomebgSuggestedGlass: ""
+    activeHomebgSuggestedGlass: "",
+    sentinel: {
+      checkingVersion: false,
+      syncingGamedata: false,
+      verifyingSymbols: false,
+      versionReqId: "",
+      syncReqId: "",
+      symbolReqId: "",
+      lastSyncDoneReqId: "",
+      lastSyncDoneAt: 0,
+      versionState: null, // { ok, data, error, diffSummary, clientVersionChanged }
+      symbolState: null,  // { ok, data, error, legacyImports }
+      detailsExpanded: false
+    }
   };
 
   // Cached DOM references
@@ -289,9 +300,17 @@
     const gTone =
       s.glass_tone === "light" || s.glass_tone === "dark" ? s.glass_tone : "auto";
 
+    const rawMode =
+      typeof s.mode === "string" && s.mode.trim()
+        ? s.mode.trim()
+        : typeof s.launch_mode === "string" && s.launch_mode.trim()
+          ? s.launch_mode.trim()
+          : "";
+    const normalizedMode = rawMode.toLowerCase() === "standalone" ? "Standalone" : "Native";
+
     return {
       exe_path: typeof s.exe_path === "string" ? s.exe_path : DEFAULT_SETTINGS.exe_path,
-      mode: s.mode === "Both" || s.mode === "Standalone" ? s.mode : "Native",
+      mode: normalizedMode,
       theme:
         typeof s.theme === "string" && THEMES && THEMES.map[s.theme]
           ? s.theme
@@ -435,6 +454,29 @@
     }
     handleMockIpc(msg);
     return msg.reqId;
+  }
+
+  function sendSentinelIpc(cmdName, extra) {
+    const id = `req_${++reqSeq}`;
+    const msg = Object.assign(
+      {
+        type: cmdName,
+        cmd: cmdName,
+        reqId: id,
+        req_id: id
+      },
+      extra || {}
+    );
+    if (HAS_NATIVE_IPC) {
+      try {
+        global.ipc.postMessage(JSON.stringify(msg));
+      } catch (err) {
+        appendLog("ipc", `IPC 发送失败: ${String(err)}`, "error");
+      }
+      return id;
+    }
+    handleMockIpc(msg);
+    return id;
   }
 
   function dispatchMockEvent(detail) {
@@ -716,7 +758,7 @@
   };
 
   function handleMockIpc(req) {
-    switch (req.type) {
+    switch (req.type || req.cmd) {
       case "get_state": {
         mockStore.settings.exe_path = mockStore.exe_path;
         dispatchMockEvent({
@@ -1080,6 +1122,117 @@
         ]);
         break;
       }
+      case "check_version_status": {
+        const rid = req.req_id || req.reqId || "";
+        global.setTimeout(() => {
+          dispatchMockEvent({
+            type: "version_status_result",
+            req_id: rid,
+            reqId: rid,
+            ok: true,
+            data: {
+              local_data_version_short: "80.4.0",
+              local_windows: { clientVersion: "2.8.01", resVersion: "26-04-07-15-07-08-mock" },
+              live_windows: { clientVersion: "2.8.01", resVersion: "26-04-07-15-07-08-mock" },
+              live_b_windows: { clientVersion: "2.8.01", resVersion: "26-04-07-15-07-08-mock" },
+              stale: false,
+              version_stale: false,
+              excel_stale: false,
+              client_version_changed: false,
+              excel_count: 58,
+              summary: "本地数据表与官服最新版本已同步（预览模拟）",
+              mirrors: {}
+            }
+          });
+        }, 360);
+        break;
+      }
+      case "sync_gamedata": {
+        const rid = req.req_id || req.reqId || "";
+        const steps = [
+          { t: 220, line: "正在拉取最新社区数据表镜像...", level: "info" },
+          { t: 540, line: "已校验 58 张核心 Excel 数据表并更新官服版本号", level: "ok" },
+          { t: 840, line: "完成变更差异分析 (新增干员 +2 · 皮肤 +5)", level: "ok" }
+        ];
+        steps.forEach((st) => {
+          global.setTimeout(() => {
+            dispatchMockEvent({
+              type: "task_log",
+              task: "sync_gamedata",
+              line: st.line,
+              level: st.level
+            });
+          }, st.t);
+        });
+        global.setTimeout(() => {
+          dispatchMockEvent({
+            type: "sync_gamedata_result",
+            req_id: rid,
+            reqId: rid,
+            ok: true,
+            data: {
+              local_data_version_short: "80.4.0",
+              local_windows: { clientVersion: "2.8.01", resVersion: "26-04-07-15-07-08-mock" },
+              excel_count: 58,
+              diff: {
+                added_chars_count: 2,
+                added_special_ops_count: 0,
+                added_skins_count: 5,
+                added_rlv2_themes: [],
+                client_version_changed: false
+              }
+            }
+          });
+        }, 980);
+        break;
+      }
+      case "verify_client_symbols": {
+        const rid = req.req_id || req.reqId || "";
+        global.setTimeout(() => {
+          dispatchMockEvent({
+            type: "verify_symbols_result",
+            req_id: rid,
+            reqId: rid,
+            ok: true,
+            data: {
+              ok: true,
+              summary: {
+                passed: 168,
+                missed: 0,
+                required_missed: 0,
+                total: 168,
+                hooks_passed: 63,
+                hooks_total: 63
+              },
+              metadata: {
+                version: 29,
+                typedef_layout: "v29_264",
+                type_count: 14820,
+                method_count: 112430
+              },
+              patch_info: {
+                "hgdownloadsdk.dll": {
+                  exists: true,
+                  highlighted_imports: ["ak_bootstrap.dll"],
+                  legacy_imports: []
+                },
+                "hgdownloadsdk.dll.bak": {
+                  exists: true,
+                  highlighted_imports: [],
+                  legacy_imports: []
+                }
+              },
+              groups: {
+                "Qt5/libcurl": { passed: 6, missed: 0, required_missed: 0, total: 6, items: [] },
+                "Network & Login": { passed: 24, missed: 0, required_missed: 0, total: 24, items: [] },
+                "Battle & Trainer": { passed: 82, missed: 0, required_missed: 0, total: 82, items: [] },
+                "Roguelike & UI": { passed: 56, missed: 0, required_missed: 0, total: 56, items: [] }
+              }
+            }
+          });
+        }, 420);
+        break;
+      }
       case "window_minimize":
       case "window_close":
       case "window_drag": {
@@ -1281,6 +1434,19 @@
           appState.active_task = null;
         }
 
+        const isDuplicateSyncDone =
+          taskName === "sync_gamedata" &&
+          (appState.sentinel.syncingGamedata ||
+            (msg.reqId && appState.sentinel.lastSyncDoneReqId === msg.reqId) ||
+            (msg.req_id && appState.sentinel.lastSyncDoneReqId === msg.req_id) ||
+            Date.now() - appState.sentinel.lastSyncDoneAt < 1800);
+
+        if (isDuplicateSyncDone) {
+          renderTaskProgress();
+          renderEnvAndStatus();
+          break;
+        }
+
         if (msg.ok) {
           appendLog(taskName || "task", `${taskLabel} 完成 (exit 0)`, "ok");
           showToast(`${taskLabel} 完成！`, "ok");
@@ -1297,6 +1463,18 @@
         renderTaskProgress();
         renderEnvAndStatus();
         global.setTimeout(() => sendIpc({ type: "get_state" }), 450);
+        break;
+      }
+      case "version_status_result": {
+        handleVersionStatusResult(msg);
+        break;
+      }
+      case "sync_gamedata_result": {
+        handleSyncGamedataResult(msg);
+        break;
+      }
+      case "verify_symbols_result": {
+        handleVerifySymbolsResult(msg);
         break;
       }
       case "companion_state": {
@@ -1385,6 +1563,21 @@
     if (s.companion && typeof s.companion === "object") {
       appState.companion = Object.assign({}, appState.companion, s.companion);
     }
+    if (
+      s.version_status &&
+      typeof s.version_status === "object" &&
+      !appState.sentinel.versionState &&
+      !appState.sentinel.checkingVersion &&
+      !appState.sentinel.syncingGamedata
+    ) {
+      appState.sentinel.versionState = {
+        ok: s.version_status.ok !== false,
+        data: s.version_status,
+        error: s.version_status.error || "",
+        diffSummary: "",
+        clientVersionChanged: Boolean(s.version_status.client_version_changed)
+      };
+    }
 
     if (settingsApplied) {
       renderAll();
@@ -1397,6 +1590,7 @@
       renderCatalogCounts();
       renderCatalogOnboardingState();
       renderCacheSizeBadge();
+      renderSentinelCard();
     }
 
     // Honor settings.sidebar_default_open (default false) once on initial state hydration
@@ -2682,6 +2876,7 @@
     renderOperatorCatalog();
     renderSceneCatalog();
     renderCacheSizeBadge();
+    renderSentinelCard();
   }
 
   function renderVisualStage() {
@@ -3013,7 +3208,6 @@
   function renderControlsFromSettings() {
     const s = appState.settings;
     const isStandalone = s.mode === "Standalone";
-    const isBoth = s.mode === "Both";
 
     dom.btnModeNative.classList.toggle("is-active", !isStandalone);
     dom.btnModeNative.setAttribute("aria-selected", String(!isStandalone));
@@ -3024,12 +3218,8 @@
     dom.btnMiniModeNative.setAttribute("aria-selected", String(!isStandalone));
     dom.btnMiniModeStandalone.classList.toggle("is-active", isStandalone);
     dom.btnMiniModeStandalone.setAttribute("aria-selected", String(isStandalone));
-    dom.miniBothBadge.classList.toggle("is-hidden", !isBoth);
 
-    dom.chkBothMode.checked = isBoth;
-    dom.fridaCompatWrap.classList.toggle("is-disabled", isStandalone);
-
-    const meta = MODE_META[s.mode] || MODE_META.Native;
+    const meta = isStandalone ? MODE_META.Standalone : MODE_META.Native;
     dom.modeDesc.textContent = meta.desc;
     if (!appState.active_task) {
       dom.ctaSubLabel.textContent = meta.ctaSub;
@@ -4022,6 +4212,811 @@
   }
 
   /* ==========================================================================
+   * Version Tracking & Client Symbol Sentinel
+   * ========================================================================== */
+  function formatWinVersion(val) {
+    if (!val) return "";
+    if (typeof val === "string") return val.trim();
+    if (typeof val === "object") {
+      const inner = val.version && typeof val.version === "object" ? val.version : val;
+      const cv = inner.clientVersion || inner.client_version || "";
+      const rv = inner.resVersion || inner.res_version || "";
+      if (cv) return String(cv).trim();
+      if (rv) return String(rv).trim().slice(0, 14);
+    }
+    return "";
+  }
+
+  function formatDataVersionShort(raw) {
+    const s = String(raw || "").trim();
+    if (!s || s === "unknown") return "";
+    const m = s.match(/VersionControl\s*[:=]\s*([^\s|,]+)/i);
+    if (m && m[1]) return m[1].trim();
+    const first = s.split(/[|\r\n]/)[0].trim();
+    return first.replace(/^VersionControl\s*[:=]\s*/i, "").trim().slice(0, 24);
+  }
+
+  function countDiffField(numVal, collVal) {
+    if (typeof numVal === "number" && Number.isFinite(numVal)) return numVal;
+    if (Array.isArray(collVal)) return collVal.length;
+    if (collVal && typeof collVal === "object") return Object.keys(collVal).length;
+    return 0;
+  }
+
+  function computeSymbolHookStats(data) {
+    const summary = data && data.summary && typeof data.summary === "object" ? data.summary : {};
+    if (
+      typeof summary.hooks_passed === "number" &&
+      typeof summary.hooks_total === "number" &&
+      summary.hooks_total > 0
+    ) {
+      return { passed: summary.hooks_passed, total: summary.hooks_total };
+    }
+    let hookPassed = 0;
+    let hookTotal = 0;
+    const groups = data && data.groups && typeof data.groups === "object" ? data.groups : {};
+    Object.keys(groups).forEach((gname) => {
+      const g = groups[gname];
+      if (!g || !Array.isArray(g.items)) return;
+      g.items.forEach((item) => {
+        if (!item || typeof item !== "object") return;
+        if (String(item.role || "").toLowerCase() === "hook") {
+          hookTotal += 1;
+          if (item.ok) hookPassed += 1;
+        }
+      });
+    });
+    return { passed: hookPassed, total: hookTotal };
+  }
+
+  function detectLegacyImports(data) {
+    const found = [];
+    const seen = new Set();
+    const pushEntry = (source, name) => {
+      const cleanName = String(name || "").trim();
+      if (!cleanName) return;
+      const key = `${source}|${cleanName.toLowerCase()}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      found.push({ source: String(source || "patch"), name: cleanName });
+    };
+
+    if (!data || typeof data !== "object") return found;
+
+    if (Array.isArray(data.legacy_imports)) {
+      data.legacy_imports.forEach((item) => {
+        if (typeof item === "string") {
+          pushEntry("patch", item);
+        } else if (item && typeof item === "object") {
+          pushEntry(item.file || item.dll || "patch", item.import || item.name || "");
+        }
+      });
+    }
+
+    const pi = data.patch_info && typeof data.patch_info === "object" ? data.patch_info : null;
+    if (pi) {
+      if (Array.isArray(pi.legacy_imports)) {
+        pi.legacy_imports.forEach((name) => pushEntry("patch", name));
+      }
+      Object.keys(pi).forEach((dllName) => {
+        const info = pi[dllName];
+        if (!info || typeof info !== "object") return;
+        if (Array.isArray(info.legacy_imports)) {
+          info.legacy_imports.forEach((name) => pushEntry(dllName, name));
+        }
+        const scanList = []
+          .concat(Array.isArray(info.highlighted_imports) ? info.highlighted_imports : [])
+          .concat(Array.isArray(info.imports) ? info.imports : []);
+        scanList.forEach((name) => {
+          if (/florida/i.test(String(name || ""))) {
+            pushEntry(dllName, name);
+          }
+        });
+      });
+    }
+    return found;
+  }
+
+  function triggerCheckVersionStatus() {
+    const st = appState.sentinel;
+    if (st.checkingVersion || st.syncingGamedata) return;
+    st.checkingVersion = true;
+    st.versionReqId = sendSentinelIpc("check_version_status");
+    appendLog("check_version_status", "正在检测本地数据表与官服最新版本...", "info");
+    renderSentinelCard();
+  }
+
+  function triggerSyncGamedata() {
+    const st = appState.sentinel;
+    if (st.syncingGamedata) return;
+    st.syncingGamedata = true;
+    st.syncReqId = sendSentinelIpc("sync_gamedata");
+    setLogDrawerOpen(true);
+    appendLog("sync_gamedata", "开始同步最新社区数据表并更新官服版本号...", "info");
+    renderSentinelCard();
+  }
+
+  function triggerVerifyClientSymbols() {
+    const st = appState.sentinel;
+    if (st.verifyingSymbols) return;
+    if (!appState.exe_exists && HAS_NATIVE_IPC) {
+      showToast("请先选择 Arknights.exe 客户端路径", "warn");
+      sendIpc({ type: "pick_exe_file" });
+      return;
+    }
+    st.verifyingSymbols = true;
+    st.symbolReqId = sendSentinelIpc("verify_client_symbols");
+    appendLog("verify_client_symbols", "正在扫描客户端 DLL 导出与 IL2CPP global-metadata.dat...", "info");
+    renderSentinelCard();
+  }
+
+  function handleVersionStatusResult(msg) {
+    const st = appState.sentinel;
+    const reqId = msg.req_id || msg.reqId || "";
+    if (reqId && st.versionReqId && reqId !== st.versionReqId) return;
+    st.checkingVersion = false;
+    st.versionReqId = "";
+
+    const ok = msg.ok !== false;
+    const data = msg.data && typeof msg.data === "object" ? msg.data : {};
+    const error = msg.error || msg.message || data.error || "";
+
+    if (!ok) {
+      if (msg.busy) {
+        showToast(error || "正在检查版本状态，请稍候", "warn");
+        renderSentinelCard();
+        return;
+      }
+      st.versionState = {
+        ok: false,
+        data,
+        error: error || "版本检测失败",
+        diffSummary: "",
+        clientVersionChanged: false
+      };
+      appendLog("check_version_status", `版本检测失败: ${st.versionState.error}`, "error");
+      showToast(`版本检测失败: ${st.versionState.error}`, "err", 4200);
+      renderSentinelCard();
+      return;
+    }
+
+    const isStale = Boolean(
+      data.stale || data.version_stale || data.excel_stale || data.client_version_changed
+    );
+    const clientVerChanged = Boolean(data.client_version_changed);
+    const prevDiff =
+      st.versionState && st.versionState.ok && !isStale ? st.versionState.diffSummary : "";
+
+    st.versionState = {
+      ok: true,
+      data,
+      error: "",
+      diffSummary: prevDiff,
+      clientVersionChanged: clientVerChanged
+    };
+
+    const localWin = formatWinVersion(data.local_windows);
+    const dataVer = formatDataVersionShort(
+      data.local_data_version_short || data.local_data_version || data.data_version
+    );
+    const verTag = [localWin ? `Win ${localWin}` : "", dataVer ? `表 ${dataVer}` : ""]
+      .filter(Boolean)
+      .join(" · ");
+
+    if (clientVerChanged) {
+      appendLog(
+        "check_version_status",
+        `发现客户端大版本变更 (${verTag || "本地"})，建议同步数据表后执行符号体检`,
+        "warn"
+      );
+      showToast("发现官服客户端大版本变更，建议同步数据表并点击「符号体检」", "warn", 5200);
+    } else if (isStale) {
+      appendLog(
+        "check_version_status",
+        `发现数据表或版本号更新 (${verTag || "本地"})${data.summary ? " · " + data.summary : ""}`,
+        "warn"
+      );
+      showToast("发现数据表或官服版本更新，可点击「同步数据表」", "warn", 4200);
+    } else {
+      appendLog(
+        "check_version_status",
+        `版本检测通过 (${verTag || "已同步"})${data.summary ? " · " + data.summary : ""}`,
+        "ok"
+      );
+      showToast(verTag ? `版本已同步 (${verTag})` : "本地数据表与官服版本已同步", "ok");
+    }
+
+    renderSentinelCard();
+  }
+
+  function handleSyncGamedataResult(msg) {
+    const st = appState.sentinel;
+    const reqId = msg.req_id || msg.reqId || "";
+    if (reqId && st.syncReqId && reqId !== st.syncReqId) return;
+    st.syncingGamedata = false;
+    st.syncReqId = "";
+    st.lastSyncDoneReqId = reqId;
+    st.lastSyncDoneAt = Date.now();
+
+    if (appState.active_task && appState.active_task.task === "sync_gamedata") {
+      appState.active_task = null;
+      renderTaskProgress();
+    }
+
+    const ok = msg.ok !== false;
+    const data = msg.data && typeof msg.data === "object" ? msg.data : {};
+    const error = msg.error || msg.message || data.error || "";
+
+    if (!ok) {
+      const errText = error || "数据表同步失败";
+      if (msg.busy) {
+        appendLog("sync_gamedata", errText, "warn");
+        showToast(errText, "warn", 3800);
+        renderSentinelCard();
+        return;
+      }
+      st.versionState = Object.assign({}, st.versionState || {}, {
+        ok: false,
+        error: errText
+      });
+      appendLog("sync_gamedata", `同步数据表失败: ${errText}`, "error");
+      showToast(`同步数据表失败: ${errText}`, "err", 4800);
+      setLogDrawerOpen(true);
+      renderSentinelCard();
+      return;
+    }
+
+    const diff = data.diff && typeof data.diff === "object" ? data.diff : {};
+    const addedChars = countDiffField(diff.added_chars_count, diff.added_chars);
+    const addedSpecial = countDiffField(diff.added_special_ops_count, diff.added_special_ops);
+    const addedSkins = countDiffField(diff.added_skins_count, diff.added_skins);
+    const addedRl = countDiffField(diff.added_rlv2_themes_count, diff.added_rlv2_themes);
+    const clientVerChanged = Boolean(diff.client_version_changed || data.client_version_changed);
+
+    const diffParts = [];
+    if (addedChars > 0) diffParts.push(`新增干员 +${addedChars}`);
+    if (addedSpecial > 0) diffParts.push(`特殊干员 +${addedSpecial}`);
+    if (addedSkins > 0) diffParts.push(`皮肤 +${addedSkins}`);
+    if (addedRl > 0) diffParts.push(`肉鸽主题 +${addedRl}`);
+    const diffSummary =
+      diffParts.length > 0 ? diffParts.join(" · ") : "数据表已同步至最新（无新增条目）";
+
+    const prevData =
+      st.versionState && st.versionState.data && typeof st.versionState.data === "object"
+        ? st.versionState.data
+        : {};
+    const mergedData = Object.assign({}, prevData, data, {
+      local_data_version_short:
+        data.local_data_version_short ||
+        formatDataVersionShort(diff.new_data_version || data.data_version) ||
+        prevData.local_data_version_short ||
+        "",
+      local_windows:
+        data.local_windows ||
+        diff.new_windows_version ||
+        data.windows_version ||
+        prevData.local_windows,
+      stale: false,
+      version_stale: false,
+      excel_stale: false,
+      client_version_changed: clientVerChanged
+    });
+
+    st.versionState = {
+      ok: true,
+      data: mergedData,
+      error: "",
+      diffSummary,
+      clientVersionChanged: clientVerChanged
+    };
+
+    appendLog("sync_gamedata", `数据表同步完成: ${diffSummary}`, "ok");
+    showToast(`数据表同步完成 · ${diffSummary}`, "ok", 4600);
+
+    if (clientVerChanged) {
+      appendLog(
+        "sync_gamedata",
+        "检测到客户端大版本变更，建议立即点击「符号体检」校验 IL2CPP 与 Hook 兼容性",
+        "warn"
+      );
+      showToast("客户端大版本已变更，请点击「符号体检」复核 DLL 与 IL2CPP 符号！", "warn", 6200);
+    }
+
+    renderSentinelCard();
+    global.setTimeout(() => sendIpc({ type: "get_state" }), 450);
+  }
+
+  function handleVerifySymbolsResult(msg) {
+    const st = appState.sentinel;
+    const reqId = msg.req_id || msg.reqId || "";
+    if (reqId && st.symbolReqId && reqId !== st.symbolReqId) return;
+    st.verifyingSymbols = false;
+    st.symbolReqId = "";
+
+    const ipcOk = msg.ok !== false;
+    const data = msg.data && typeof msg.data === "object" ? msg.data : {};
+    const error = msg.error || msg.message || data.error || "";
+    const hasSummary = Boolean(data.summary && typeof data.summary === "object");
+
+    if (!ipcOk && !hasSummary) {
+      const errText = error || "客户端符号体检失败";
+      if (msg.busy) {
+        showToast(errText, "warn");
+        renderSentinelCard();
+        return;
+      }
+      st.symbolState = {
+        ok: false,
+        data,
+        error: errText,
+        legacyImports: []
+      };
+      appendLog("verify_client_symbols", `符号体检失败: ${errText}`, "error");
+      showToast(`符号体检失败: ${errText}`, "err", 4600);
+      renderSentinelCard();
+      return;
+    }
+
+    const summary = data.summary || {};
+    const passed = Number(summary.passed) || 0;
+    const total = Number(summary.total) || 0;
+    const requiredMissed = Number(summary.required_missed) || 0;
+    const missed =
+      typeof summary.missed === "number" ? summary.missed : Math.max(0, total - passed);
+    const hookStats = computeSymbolHookStats(data);
+    const legacyImports = detectLegacyImports(data);
+    const reportOk = data.ok !== undefined ? Boolean(data.ok) : requiredMissed === 0;
+
+    st.symbolState = {
+      ok: reportOk && ipcOk,
+      data,
+      error: ipcOk ? "" : error,
+      legacyImports
+    };
+
+    if (requiredMissed > 0 || !reportOk || legacyImports.length > 0) {
+      st.detailsExpanded = true;
+    } else if (missed === 0) {
+      st.detailsExpanded = false;
+    }
+
+    const hookText =
+      hookStats.total > 0 ? ` · ${hookStats.passed}/${hookStats.total} Hook` : "";
+    if (requiredMissed > 0 || !reportOk) {
+      appendLog(
+        "verify_client_symbols",
+        `符号体检告警: ${passed}/${total} 符号${hookText}，缺失必需项 ${requiredMissed}`,
+        "error"
+      );
+      showToast(`符号体检发现 ${requiredMissed || missed} 项缺失，请展开明细查看`, "err", 5200);
+    } else if (legacyImports.length > 0) {
+      const names = legacyImports.map((x) => `${x.source}:${x.name}`).join(", ");
+      appendLog(
+        "verify_client_symbols",
+        `符号通过 (${passed}/${total})，但检测到残留旧版导入: ${names}`,
+        "warn"
+      );
+      showToast("检测到残留旧版 florida 导入，建议先「还原原版备份」再重新注入", "warn", 5600);
+    } else {
+      appendLog(
+        "verify_client_symbols",
+        `符号体检通过: ${passed}/${total} 符号${hookText} 全部就绪`,
+        "ok"
+      );
+      showToast(`符号体检通过 · ${passed}/${total} 符号${hookText} 就绪`, "ok");
+    }
+
+    renderSentinelCard();
+  }
+
+  function setStatusPillClass(el, cls) {
+    if (!el) return;
+    el.classList.remove("is-idle", "is-ok", "is-warn", "is-err", "is-busy");
+    el.classList.add(cls);
+  }
+
+  function renderSentinelDetails(symState) {
+    if (!dom.sentinelDetailsWrap || !dom.sentinelDetailsBody) return;
+    const st = appState.sentinel;
+    const data = symState && symState.data && typeof symState.data === "object" ? symState.data : null;
+    const groups = data && data.groups && typeof data.groups === "object" ? data.groups : null;
+    const groupNames = groups ? Object.keys(groups) : [];
+    const legacyImports = symState && Array.isArray(symState.legacyImports) ? symState.legacyImports : [];
+
+    if (groupNames.length === 0 && legacyImports.length === 0) {
+      dom.sentinelDetailsWrap.classList.add("is-hidden");
+      dom.sentinelDetailsBody.textContent = "";
+      return;
+    }
+
+    const missedItems = [];
+    groupNames.forEach((gname) => {
+      const g = groups[gname];
+      if (!g || !Array.isArray(g.items)) return;
+      g.items.forEach((item) => {
+        if (item && item.ok === false) {
+          missedItems.push({
+            group: gname,
+            target: String(item.target || ""),
+            detail: String(item.detail || ""),
+            required: item.required !== false
+          });
+        }
+      });
+    });
+
+    dom.sentinelDetailsWrap.classList.remove("is-hidden");
+    const expanded = Boolean(st.detailsExpanded);
+    dom.btnToggleSentinelDetails.setAttribute("aria-expanded", String(expanded));
+    dom.sentinelDetailsBody.classList.toggle("is-hidden", !expanded);
+
+    const summaryParts = [];
+    if (groupNames.length > 0) summaryParts.push(`${groupNames.length} 个分组`);
+    if (missedItems.length > 0) summaryParts.push(`${missedItems.length} 项缺失`);
+    if (legacyImports.length > 0) summaryParts.push(`${legacyImports.length} 项旧导入`);
+    dom.sentinelDetailsSummary.textContent =
+      summaryParts.length > 0
+        ? `符号明细 (${summaryParts.join(" · ")})`
+        : "查看符号分组与缺失明细";
+
+    const body = dom.sentinelDetailsBody;
+    body.textContent = "";
+
+    if (groupNames.length > 0) {
+      const chipsWrap = document.createElement("div");
+      chipsWrap.className = "sentinel-groups-chips";
+      groupNames.forEach((gname) => {
+        const g = groups[gname] || {};
+        const gp = Number(g.passed) || 0;
+        const gt = Number(g.total) || 0;
+        const gReqMiss = Number(g.required_missed) || 0;
+        const gMiss = Number(g.missed) || 0;
+        const chip = document.createElement("span");
+        chip.className =
+          "sentinel-group-chip " +
+          (gReqMiss > 0 ? "is-err" : gMiss > 0 ? "is-warn" : "is-ok");
+        chip.textContent = `${gname} ${gp}/${gt}`;
+        chip.title = `${gname}: ${gp}/${gt} 通过${gReqMiss > 0 ? `，必需缺失 ${gReqMiss}` : ""}`;
+        chipsWrap.appendChild(chip);
+      });
+      body.appendChild(chipsWrap);
+    }
+
+    if (legacyImports.length > 0 || missedItems.length > 0) {
+      const list = document.createElement("div");
+      list.className = "sentinel-miss-list";
+
+      legacyImports.forEach((entry) => {
+        const row = document.createElement("div");
+        row.className = "sentinel-miss-item";
+
+        const head = document.createElement("div");
+        head.className = "sentinel-miss-head";
+
+        const tag = document.createElement("span");
+        tag.className = "sentinel-miss-tag is-warn";
+        tag.textContent = "残留";
+
+        const target = document.createElement("span");
+        target.className = "sentinel-miss-target";
+        target.textContent = `${entry.source} → ${entry.name}`;
+
+        head.append(tag, target);
+
+        const detail = document.createElement("div");
+        detail.className = "sentinel-miss-detail";
+        detail.textContent = "检测到已废弃的旧版导入，请先还原原版备份后重新注入";
+
+        row.append(head, detail);
+        list.appendChild(row);
+      });
+
+      missedItems.forEach((item) => {
+        const row = document.createElement("div");
+        row.className = "sentinel-miss-item";
+
+        const head = document.createElement("div");
+        head.className = "sentinel-miss-head";
+
+        const tag = document.createElement("span");
+        tag.className = `sentinel-miss-tag ${item.required ? "is-err" : "is-warn"}`;
+        tag.textContent = item.required ? "必需" : "可选";
+
+        const target = document.createElement("span");
+        target.className = "sentinel-miss-target";
+        target.textContent = `${item.group} · ${item.target}`;
+
+        head.append(tag, target);
+        row.appendChild(head);
+
+        if (item.detail) {
+          const detail = document.createElement("div");
+          detail.className = "sentinel-miss-detail";
+          detail.textContent = item.detail;
+          row.appendChild(detail);
+        }
+        list.appendChild(row);
+      });
+
+      body.appendChild(list);
+    }
+  }
+
+  function renderSentinelCard() {
+    if (!dom.sentinelCard) return;
+    const st = appState.sentinel;
+    const ver = st.versionState;
+    const sym = st.symbolState;
+
+    // 1. Action buttons busy states
+    dom.btnCheckVersion.disabled = st.checkingVersion || st.syncingGamedata;
+    dom.btnCheckVersion.classList.toggle("is-loading", st.checkingVersion);
+    dom.btnSyncGamedata.disabled = st.syncingGamedata;
+    dom.btnSyncGamedata.classList.toggle("is-loading", st.syncingGamedata);
+    dom.btnVerifySymbols.disabled = st.verifyingSymbols;
+    dom.btnVerifySymbols.classList.toggle("is-loading", st.verifyingSymbols);
+
+    // 2. Row 1: Gamedata & Official Version
+    let verLevel = "idle";
+    if (st.syncingGamedata) {
+      verLevel = "busy";
+      setDotClass(dom.sentinelVerDot, "is-busy");
+      setStatusPillClass(dom.sentinelVerBadge, "is-busy");
+      dom.sentinelVerBadge.textContent = "同步中";
+      dom.sentinelVerMain.textContent = "正在同步社区数据表并更新官服版本...";
+      dom.sentinelVerSub.classList.add("is-hidden");
+    } else if (st.checkingVersion) {
+      verLevel = "busy";
+      setDotClass(dom.sentinelVerDot, "is-busy");
+      setStatusPillClass(dom.sentinelVerBadge, "is-busy");
+      dom.sentinelVerBadge.textContent = "检测中";
+      dom.sentinelVerMain.textContent = "正在拉取官服与数据表镜像版本...";
+      dom.sentinelVerSub.classList.add("is-hidden");
+    } else if (!ver) {
+      setDotClass(dom.sentinelVerDot, "is-idle");
+      setStatusPillClass(dom.sentinelVerBadge, "is-idle");
+      dom.sentinelVerBadge.textContent = "未检测";
+      dom.sentinelVerMain.textContent = "点击「检测版本」对比本地与官服状态";
+      dom.sentinelVerSub.textContent = "";
+      dom.sentinelVerSub.classList.add("is-hidden");
+    } else if (!ver.ok) {
+      verLevel = "err";
+      setDotClass(dom.sentinelVerDot, "is-err");
+      setStatusPillClass(dom.sentinelVerBadge, "is-err");
+      dom.sentinelVerBadge.textContent = "失败";
+      dom.sentinelVerMain.textContent = ver.error || "版本检测失败";
+      dom.sentinelVerSub.textContent = "";
+      dom.sentinelVerSub.classList.add("is-hidden");
+    } else {
+      const d = ver.data || {};
+      const localWin = formatWinVersion(d.local_windows);
+      const liveWin = formatWinVersion(d.live_windows);
+      const liveBWin = formatWinVersion(d.live_b_windows);
+      const dataVer = formatDataVersionShort(
+        d.local_data_version_short || d.local_data_version || d.data_version
+      );
+      const isStale = Boolean(
+        d.stale || d.version_stale || d.excel_stale || d.client_version_changed
+      );
+      const hasLive = Boolean(
+        liveWin ||
+          liveBWin ||
+          (d.mirrors && typeof d.mirrors === "object" && Object.keys(d.mirrors).length > 0)
+      );
+
+      const mainParts = [];
+      if (localWin && liveWin && localWin !== liveWin) {
+        mainParts.push(`Win ${localWin} → ${liveWin}`);
+      } else if (localWin) {
+        mainParts.push(`Win ${localWin}`);
+      } else if (liveWin) {
+        mainParts.push(`官服 Win ${liveWin}`);
+      }
+      if (dataVer) mainParts.push(`表 ${dataVer}`);
+      dom.sentinelVerMain.textContent =
+        mainParts.length > 0 ? mainParts.join(" · ") : "本地数据表已就绪";
+      dom.sentinelVerMain.title = dom.sentinelVerMain.textContent;
+
+      const subParts = [];
+      if (ver.diffSummary) {
+        subParts.push(ver.diffSummary);
+      } else {
+        if (d.client_version_changed) subParts.push("客户端大版本变更");
+        else if (d.version_stale) subParts.push("官服版本号待更新");
+        if (d.excel_stale) subParts.push("上游数据表有更新");
+        if (liveBWin && liveWin && liveBWin !== liveWin) {
+          subParts.push(`B服 Win ${liveBWin}`);
+        }
+        if (typeof d.excel_count === "number" && d.excel_count > 0) {
+          subParts.push(`${d.excel_count} 张数据表`);
+        }
+        if (subParts.length === 0 && d.summary) {
+          subParts.push(String(d.summary));
+        }
+      }
+
+      if (subParts.length > 0) {
+        dom.sentinelVerSub.textContent = subParts.join(" · ");
+        dom.sentinelVerSub.classList.remove("is-hidden");
+      } else {
+        dom.sentinelVerSub.textContent = "";
+        dom.sentinelVerSub.classList.add("is-hidden");
+      }
+
+      if (isStale) {
+        verLevel = "warn";
+        setDotClass(dom.sentinelVerDot, "is-warn");
+        setStatusPillClass(dom.sentinelVerBadge, "is-warn");
+        dom.sentinelVerBadge.textContent = "有新版本";
+      } else if (hasLive || ver.diffSummary) {
+        verLevel = "ok";
+        setDotClass(dom.sentinelVerDot, "is-ok");
+        setStatusPillClass(dom.sentinelVerBadge, "is-ok");
+        dom.sentinelVerBadge.textContent = "已同步";
+      } else {
+        verLevel = "ok";
+        setDotClass(dom.sentinelVerDot, "is-ok");
+        setStatusPillClass(dom.sentinelVerBadge, "is-idle");
+        dom.sentinelVerBadge.textContent = "本地就绪";
+      }
+    }
+
+    // 3. Row 2: Client Symbol Verification
+    let symLevel = "idle";
+    let symReqMissed = 0;
+    let legacyList = [];
+
+    if (st.verifyingSymbols) {
+      symLevel = "busy";
+      setDotClass(dom.sentinelSymDot, "is-busy");
+      setStatusPillClass(dom.sentinelSymBadge, "is-busy");
+      dom.sentinelSymBadge.textContent = "扫描中";
+      dom.sentinelSymMain.textContent = "正在扫描 GameAssembly 与 global-metadata...";
+      dom.sentinelSymSub.classList.add("is-hidden");
+    } else if (!sym) {
+      setDotClass(dom.sentinelSymDot, "is-idle");
+      setStatusPillClass(dom.sentinelSymBadge, "is-idle");
+      dom.sentinelSymBadge.textContent = "未体检";
+      dom.sentinelSymMain.textContent = "点击「符号体检」校验导出与 IL2CPP 符号";
+      dom.sentinelSymSub.textContent = "";
+      dom.sentinelSymSub.classList.add("is-hidden");
+    } else if (!sym.ok && !(sym.data && sym.data.summary)) {
+      symLevel = "err";
+      setDotClass(dom.sentinelSymDot, "is-err");
+      setStatusPillClass(dom.sentinelSymBadge, "is-err");
+      dom.sentinelSymBadge.textContent = "失败";
+      dom.sentinelSymMain.textContent = sym.error || "客户端符号体检失败";
+      dom.sentinelSymSub.textContent = "";
+      dom.sentinelSymSub.classList.add("is-hidden");
+    } else {
+      const d = sym.data || {};
+      const summary = d.summary || {};
+      const meta = d.metadata || {};
+      const passed = Number(summary.passed) || 0;
+      const total = Number(summary.total) || 0;
+      const missed =
+        typeof summary.missed === "number" ? summary.missed : Math.max(0, total - passed);
+      symReqMissed = Number(summary.required_missed) || 0;
+      legacyList = Array.isArray(sym.legacyImports) ? sym.legacyImports : [];
+      const hookStats = computeSymbolHookStats(d);
+
+      const symMainParts = [`${passed}/${total} 符号`];
+      if (hookStats.total > 0) {
+        const hookSuffix =
+          hookStats.passed === hookStats.total && symReqMissed === 0 ? " Hook 就绪" : " Hook";
+        symMainParts.push(`${hookStats.passed}/${hookStats.total}${hookSuffix}`);
+      } else if (symReqMissed === 0 && total > 0) {
+        symMainParts[0] = `${passed}/${total} 符号就绪`;
+      }
+      dom.sentinelSymMain.textContent = symMainParts.join(" · ");
+      dom.sentinelSymMain.title = dom.sentinelSymMain.textContent;
+
+      const symSubParts = [];
+      if (meta.version !== undefined && meta.version !== null) {
+        symSubParts.push(`IL2CPP v${meta.version}`);
+      } else if (meta.error) {
+        symSubParts.push(`Metadata 异常: ${meta.error}`);
+      }
+      if (typeof meta.type_count === "number" && meta.type_count > 0) {
+        symSubParts.push(`${meta.type_count} 类`);
+      }
+      if (missed > 0 && symReqMissed === 0) {
+        symSubParts.push(`可选缺失 ${missed}`);
+      }
+      if (symSubParts.length > 0) {
+        dom.sentinelSymSub.textContent = symSubParts.join(" · ");
+        dom.sentinelSymSub.classList.remove("is-hidden");
+      } else {
+        dom.sentinelSymSub.textContent = "";
+        dom.sentinelSymSub.classList.add("is-hidden");
+      }
+
+      if (symReqMissed > 0 || !sym.ok) {
+        symLevel = "err";
+        setDotClass(dom.sentinelSymDot, "is-err");
+        setStatusPillClass(dom.sentinelSymBadge, "is-err");
+        dom.sentinelSymBadge.textContent =
+          symReqMissed > 0 ? `缺失 ${symReqMissed} 项` : "未通过";
+      } else if (legacyList.length > 0) {
+        symLevel = "warn";
+        setDotClass(dom.sentinelSymDot, "is-warn");
+        setStatusPillClass(dom.sentinelSymBadge, "is-warn");
+        dom.sentinelSymBadge.textContent = "旧导入告警";
+      } else {
+        symLevel = "ok";
+        setDotClass(dom.sentinelSymDot, "is-ok");
+        setStatusPillClass(dom.sentinelSymBadge, "is-ok");
+        dom.sentinelSymBadge.textContent = missed > 0 ? `就绪(-${missed})` : "全部就绪";
+      }
+    }
+
+    // 4. Combined Alert Box (required_missed / legacy florida import / client_version_changed)
+    const alerts = [];
+    let alertSevere = false;
+    if (symReqMissed > 0) {
+      alertSevere = true;
+      alerts.push(`缺失 ${symReqMissed} 个必需符号，请更新符号适配或重编 Native DLL`);
+    } else if (sym && !sym.ok && sym.data && sym.data.summary) {
+      alertSevere = true;
+      const metaErr = sym.data.metadata && sym.data.metadata.error ? String(sym.data.metadata.error) : "";
+      alerts.push(sym.error || metaErr || "客户端符号体检未通过，请展开明细排查");
+    }
+    if (legacyList.length > 0) {
+      const legacyNames = legacyList.map((x) => `${x.source}(${x.name})`).join("、");
+      alerts.push(`检测到旧版 florida 残留导入: ${legacyNames}，建议还原原版备份后重新注入`);
+    }
+    if (ver && ver.ok && ver.clientVersionChanged && !sym) {
+      alerts.push("官服客户端大版本已变更，请点击「符号体检」复核兼容性");
+    }
+
+    if (alerts.length > 0) {
+      dom.sentinelAlertText.textContent = `⚠ ${alerts.join("；")}`;
+      dom.sentinelAlertBox.classList.toggle("is-err", alertSevere);
+      dom.sentinelAlertBox.classList.remove("is-hidden");
+    } else {
+      dom.sentinelAlertText.textContent = "";
+      dom.sentinelAlertBox.classList.add("is-hidden");
+      dom.sentinelAlertBox.classList.remove("is-err");
+    }
+
+    // 5. Expandable Symbol Group & Missing Breakdown
+    renderSentinelDetails(sym);
+
+    // 6. Top-Right Card Status Pill
+    if (st.syncingGamedata) {
+      setStatusPillClass(dom.sentinelStatusPill, "is-busy");
+      dom.sentinelStatusPill.textContent = "同步中...";
+    } else if (st.checkingVersion) {
+      setStatusPillClass(dom.sentinelStatusPill, "is-busy");
+      dom.sentinelStatusPill.textContent = "检测中...";
+    } else if (st.verifyingSymbols) {
+      setStatusPillClass(dom.sentinelStatusPill, "is-busy");
+      dom.sentinelStatusPill.textContent = "体检中...";
+    } else if (symLevel === "err") {
+      setStatusPillClass(dom.sentinelStatusPill, "is-err");
+      dom.sentinelStatusPill.textContent = "符号异常";
+    } else if (verLevel === "err") {
+      setStatusPillClass(dom.sentinelStatusPill, "is-err");
+      dom.sentinelStatusPill.textContent = "检测失败";
+    } else if (verLevel === "warn") {
+      setStatusPillClass(dom.sentinelStatusPill, "is-warn");
+      dom.sentinelStatusPill.textContent = "发现更新";
+    } else if (symLevel === "warn") {
+      setStatusPillClass(dom.sentinelStatusPill, "is-warn");
+      dom.sentinelStatusPill.textContent = "旧注入告警";
+    } else if (verLevel === "ok") {
+      setStatusPillClass(dom.sentinelStatusPill, "is-ok");
+      dom.sentinelStatusPill.textContent = "已同步";
+    } else if (symLevel === "ok") {
+      setStatusPillClass(dom.sentinelStatusPill, "is-ok");
+      dom.sentinelStatusPill.textContent = "符号就绪";
+    } else {
+      setStatusPillClass(dom.sentinelStatusPill, "is-idle");
+      dom.sentinelStatusPill.textContent = "未检测";
+    }
+  }
+
+  /* ==========================================================================
    * 3D Mouse-Follow Parallax Loop (Drives Static Cutout + Spine Stage + Particles)
    * ========================================================================== */
   function setupParallax() {
@@ -4279,9 +5274,9 @@
       renderLogList();
     });
 
-    // Mode Segmented Switch (both Drawer & Bottom-Right Inline Mini-Pill)
+    // Mode Segmented Switch (Drawer & Bottom-Right Inline Mini-Pill)
     const switchToPrivateMode = () => {
-      appState.settings.mode = dom.chkBothMode.checked ? "Both" : "Native";
+      appState.settings.mode = "Native";
       persistSettings(true);
       renderControlsFromSettings();
     };
@@ -4294,12 +5289,14 @@
     dom.btnMiniModeNative.addEventListener("click", switchToPrivateMode);
     dom.btnModeStandalone.addEventListener("click", switchToStandaloneMode);
     dom.btnMiniModeStandalone.addEventListener("click", switchToStandaloneMode);
-    dom.chkBothMode.addEventListener("change", () => {
-      if (appState.settings.mode !== "Standalone") {
-        appState.settings.mode = dom.chkBothMode.checked ? "Both" : "Native";
-        persistSettings(true);
-        renderControlsFromSettings();
-      }
+
+    // Version Tracking & Symbol Sentinel Card
+    dom.btnCheckVersion.addEventListener("click", triggerCheckVersionStatus);
+    dom.btnSyncGamedata.addEventListener("click", triggerSyncGamedata);
+    dom.btnVerifySymbols.addEventListener("click", triggerVerifyClientSymbols);
+    dom.btnToggleSentinelDetails.addEventListener("click", () => {
+      appState.sentinel.detailsExpanded = !appState.sentinel.detailsExpanded;
+      renderSentinelDetails(appState.sentinel.symbolState);
     });
 
     // Environment Status Pills
@@ -4799,7 +5796,6 @@
       "log-count-badge",
       "stage-launch-cluster",
       "btn-mini-mode-native",
-      "mini-both-badge",
       "btn-mini-mode-standalone",
       "log-drawer",
       "log-task-badge",
@@ -4811,8 +5807,6 @@
       "btn-mode-native",
       "btn-mode-standalone",
       "mode-desc",
-      "frida-compat-wrap",
-      "chk-both-mode",
       "btn-refresh-state",
       "pill-client",
       "dot-client",
@@ -4826,6 +5820,26 @@
       "pill-bridge",
       "dot-bridge",
       "env-bridge-val",
+      "sentinel-card",
+      "sentinel-status-pill",
+      "sentinel-ver-dot",
+      "sentinel-ver-badge",
+      "sentinel-ver-main",
+      "sentinel-ver-sub",
+      "sentinel-sym-dot",
+      "sentinel-sym-badge",
+      "sentinel-sym-main",
+      "sentinel-sym-sub",
+      "sentinel-alert-box",
+      "sentinel-alert-text",
+      "sentinel-details-wrap",
+      "btn-toggle-sentinel-details",
+      "sentinel-details-chevron",
+      "sentinel-details-summary",
+      "sentinel-details-body",
+      "btn-check-version",
+      "btn-sync-gamedata",
+      "btn-verify-symbols",
       "slot-player-badge",
       "btn-refresh-slots",
       "slot-select",

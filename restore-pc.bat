@@ -16,7 +16,6 @@ if %ERRORLEVEL%==0 (
 
 set "HAS_SAVED_EXE=0"
 if exist "%ROOT%\ak_exe_filepath.txt" set "HAS_SAVED_EXE=1"
-if exist "%ROOT%\client\ak_exe_filepath.txt" set "HAS_SAVED_EXE=1"
 
 if "%HAS_SAVED_EXE%"=="0" if "%~1"=="" (
     echo [INFO] ak_exe_filepath.txt not found.
