@@ -12,7 +12,7 @@
 ![Web%20GM](https://img.shields.io/badge/Web%20GM-React%2019%20%7C%20100%25%20Offline-10b981)
 ![Symbols](https://img.shields.io/badge/IL2CPP%20Symbols-168%2F168%20Verified-a78bfa)
 
-[实机画面](#实机画面展示) · [系统架构](#系统架构一览) · [目录结构](#目录结构) · [核心特性](#核心特性) · [快速上手](#快速上手windows-pc) · [数据同步与自检](#数据同步与全量自检)
+[实机画面](#实机画面展示) · [系统架构](#系统架构一览) · [目录结构](#目录结构) · [核心特性](#核心特性) · [快速上手](#快速上手windows-pc) · [数据同步与自检](#数据同步与全量自检) · [致谢与引用](#致谢与开源引用)
 
 </div>
 
@@ -332,3 +332,25 @@ ak-server\.venv\Scripts\python.exe scripts\verify-client-symbols.py
 | `ak-server` 管理端 / Web GM | `http://127.0.0.1:8444` | 隔离肉鸽构筑器、SL 快照、特殊干员入队、Web GM 与 `ak_mod.dll` 联动 |
 
 更多架构细节、Studio 蓝图、数据同步方法论、局域网联机与扩展开发请查阅 [docs/STUDIO_PLAN.md](docs/STUDIO_PLAN.md)、[docs/gamedata_sync_and_analysis_methodology.md](docs/gamedata_sync_and_analysis_methodology.md)、[docs/lan_and_android_guide.md](docs/lan_and_android_guide.md)、[docs/ak_native_extension_guide.md](docs/ak_native_extension_guide.md) 与 [docs/special_operators_audit.md](docs/special_operators_audit.md)。
+
+---
+
+## 致谢与开源引用
+
+`ArknightsCS` 的诞生与持续演进离不开以下优秀开源项目与社区作者的奠基工作，在此致以诚挚感谢：
+
+### 核心上游基础
+| 模块 | 上游项目 | 说明与协议 |
+| :--- | :--- | :--- |
+| **S 端（服务端框架）** | [**pfyy/OpenBachelorS**](https://github.com/pfyy/OpenBachelorS) | 构成 `ak-server/` 主服务端协议与框架基础；已联系原作者并获得明确授权进行自主维护与公开迭代 |
+| **C 端（早期客户端代理 / 启动器基线）** | [**pfyy/OpenBachelorC**](https://github.com/pfyy/OpenBachelorC) | 构成项目早期 Windows PC / 模拟器 / 移动端 Frida 客户端代理与启动器基线（现已演进为纯原生双 DLL `ak-native/` 并移除子模块，仍保留诚挚致谢） |
+| **肉鸽加强补丁（集成战略增强）** | [**DDD27433/openbachelors-roguelike**](https://github.com/DDD27433/openbachelors-roguelike) | 构成 `ak-server/` 六期集成战略（`rogue_1`–`rogue_5`）完整肉鸽玩法与测试增强（[GPL-3.0](ak-server/LICENSE.roguelike-GPLv3)） |
+| **原生 C++ DLL 框架** | [**Mr-Courage/il2cpp-mod-template**](https://github.com/Mr-Courage/il2cpp-mod-template) | 构成 `ak-native/` 的 `il2cpp_core`、DX11 `Present` Hook、跨线程队列与内置 IL2CPP 工具箱基础（[MIT](ak-native/LICENSE.il2cpp-mod-template)） |
+
+### 数据源、核心依赖与设计参考
+- [**Kengxxiao/ArknightsGameData**](https://github.com/Kengxxiao/ArknightsGameData)：为 `scripts/sync-gamedata.py` 提供官服数据表与版本追平社区镜像支持。
+- [**ocornut/imgui**](https://github.com/ocornut/imgui)（v1.91.0，[MIT](ak-native/third_party/imgui/imgui-1.91.0/LICENSE.txt)）：驱动 `ak-native/` 游戏内中文菜单与 DPS 浮窗界面。
+- [**K0lb3/UnityPy**](https://github.com/K0lb3/UnityPy)（MIT）与 [**EsotericSoftware/spine-runtimes**](https://github.com/EsotericSoftware/spine-runtimes)（Spine 3.8 WebGL）：驱动本机官方资源按需解包（立绘 / 场景 / 语音）及启动器动态 Spine 2D 渲染。
+- [**ChildeRolando/ArkDPS**](https://github.com/ChildeRolando/ArkDPS)：为实时 DPS 统计口径（全场 / 在场 / 近5秒、有效与溢出伤害、召唤物归属归并、暂停冻结）与独立伴侣展示形态提供了重要参考。
+
+完整上游授权声明、许可证归属与免责声明详见 [NOTICE.md](NOTICE.md)。
